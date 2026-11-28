@@ -3,6 +3,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -39,6 +40,11 @@ type Server struct {
 	bars      barsCache
 	public    publicCache
 	trafficAt time.Time
+
+	// resolve answers DNS for the public API's target check (see
+	// checks.PublicTarget); tests replace it.
+	resolve   func(ctx context.Context, host string) ([]netip.Addr, error)
+	apiLimits *tokenLimiter // per API token: runs at once and per hour
 }
 
 type Options struct {
@@ -59,7 +65,8 @@ type Options struct {
 func New(a *app.App, opt Options) *Server {
 	s := &Server{app: a, log: a.Log, ui: opt.UI, agentDir: opt.AgentDir, limiter: newLimiter(10, time.Minute),
 		setupToken: opt.SetupToken, setupLimit: newLimiter(10, time.Minute), userLimit: newLimiter(10, 5*time.Minute), bearerLimit: newLimiter(10, time.Minute),
-		joinLimit: newLimiter(10, time.Minute), trust: newTrust(opt.TrustedProxies), metricsToken: opt.MetricsToken, rollout: a.Hub}
+		joinLimit: newLimiter(10, time.Minute), trust: newTrust(opt.TrustedProxies), metricsToken: opt.MetricsToken, rollout: a.Hub,
+		resolve: defaultResolve, apiLimits: newTokenLimiter()}
 	if opt.AgentDir != "" {
 		// What the hub can hand its agents decides whether it rolls out at
 		// all, and to whom.
@@ -163,6 +170,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /install.sh", s.installScript)
 	mux.HandleFunc("GET /join.sh", s.joinScript)
 	mux.HandleFunc("GET /download/{file}", s.download)
+
+	// The public Checks API: API tokens only (see public.go).
+	mux.Handle("GET /api/v1/public/locations", s.apiToken(s.publicAPILocations))
+	mux.Handle("POST /api/v1/public/detect", s.apiToken(s.publicAPIDetect))
+	mux.Handle("POST /api/v1/public/checks", s.apiToken(s.publicAPIChecks))
 
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, errors.New("no such endpoint"))

@@ -1,0 +1,470 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/wh3r3ar3you/uptimeforge/internal/app"
+	"github.com/wh3r3ar3you/uptimeforge/internal/checks"
+	"github.com/wh3r3ar3you/uptimeforge/internal/hub"
+	"github.com/wh3r3ar3you/uptimeforge/internal/xray"
+)
+
+// The public Checks API: one-off checks from the check points, for anyone
+// holding an API token (Settings → API). A token opens these routes only, and
+// they take nothing but a token: no session, no UF_ADMIN_TOKEN. What a client
+// sends is never logged, and no answer repeats its target, which may carry a
+// VPN link or a password.
+
+const (
+	apiTokenPrefix  = "uf_"
+	publicBodyLimit = 16 << 10
+	// busyRetry is the Retry-After of a run past the token's concurrent
+	// limit: runs take seconds, so a client should look again soon.
+	busyRetry = 2 * time.Second
+	// publicResolveTimeout bounds the DNS lookups of the target check.
+	publicResolveTimeout = 10 * time.Second
+	publicDetailLen      = 120
+	publicReasonLen      = 40
+)
+
+var (
+	errNoAPIToken     = errors.New("an API token is required: Authorization: Bearer uf_…")
+	errTokenStore     = errors.New("tokens cannot be checked right now, try again later")
+	errPublicBody     = errors.New("send a JSON body (at most 16 KiB) with a target")
+	errPublicTarget   = errors.New("target not understood: send a share link (vless://, vmess://, trojan://, ss://, hy2://), an http(s) URL, a tg://proxy link or host:port")
+	errTokenNoSecrets = errors.New("this token may not run checks that carry secrets (VPN links, proxy secrets, logins)")
+	errLocationsArg   = errors.New(`locations must be "all" or a list of location ids`)
+	errNoLocation     = errors.New("no location can run this check now")
+)
+
+type apiTokenCtxKey struct{}
+
+func apiTokenFrom(ctx context.Context) app.APIToken {
+	t, _ := ctx.Value(apiTokenCtxKey{}).(app.APIToken)
+	return t
+}
+
+// apiToken lets through requests that carry a valid API token in
+// Authorization: Bearer, and puts the token in the context. A cookie or the
+// admin token is no API token.
+func (s *Server) apiToken(next http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok || !strings.HasPrefix(raw, apiTokenPrefix) {
+			writeError(w, http.StatusUnauthorized, errNoAPIToken)
+			return
+		}
+		tok, found, err := s.app.AuthAPIToken(r.Context(), raw)
+		if err != nil {
+			s.log.Error("public api: token lookup", "err", err)
+			writeError(w, http.StatusServiceUnavailable, errTokenStore)
+			return
+		}
+		if !found {
+			writeError(w, http.StatusUnauthorized, errNoAPIToken)
+			return
+		}
+		next(w, r.WithContext(context.WithValue(r.Context(), apiTokenCtxKey{}, tok)))
+	})
+}
+
+// defaultResolve is what the target check asks: the system resolver.
+func defaultResolve(ctx context.Context, host string) ([]netip.Addr, error) {
+	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+}
+
+// decodePublic reads a small JSON body; its error says nothing of what was
+// sent.
+func decodePublic(w http.ResponseWriter, r *http.Request, v any) error {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, publicBodyLimit))
+	if err := dec.Decode(v); err != nil {
+		return errPublicBody
+	}
+	return nil
+}
+
+// publicSpec turns a target into the check to run. Its errors never repeat
+// the target.
+func publicSpec(target string) (checks.Spec, error) {
+	if strings.TrimSpace(target) == "" {
+		return checks.Spec{}, errPublicBody
+	}
+	spec, err := SpecFor(target)
+	if err != nil {
+		return checks.Spec{}, errPublicTarget
+	}
+	if spec, err = typedSpec(spec); err != nil {
+		return checks.Spec{}, errPublicTarget
+	}
+	return spec, nil
+}
+
+// publicDisplay names a check without its secrets: the protocol and endpoint
+// of a VPN link or an MTProxy, the target of anything else with any login
+// and token-like parts taken out.
+func publicDisplay(spec *checks.Spec) string {
+	switch spec.Type {
+	case "xray":
+		if spec.Xray != nil {
+			if l, err := xray.ParseLink(spec.Xray.Link); err == nil {
+				return strings.ToUpper(l.Protocol) + " · " + l.Endpoint()
+			}
+		}
+		return "Xray"
+	case "mtproto":
+		return "MTProxy · " + spec.Target()
+	}
+	t := spec.Target()
+	if u, err := url.Parse(t); err == nil && u.Scheme != "" && u.Host != "" {
+		u.User = nil
+		return redactLink(u.String())
+	}
+	if i := strings.LastIndex(t, "@"); i >= 0 {
+		t = t[i+1:]
+	}
+	return t
+}
+
+// publicPoint is a location a token may use, with its probe.
+type publicPoint struct {
+	loc   hub.Location
+	probe string
+}
+
+// publicPoints lists the locations tok sees, each resolved to its probe.
+func (s *Server) publicPoints(key []byte, tok app.APIToken) []publicPoint {
+	var out []publicPoint
+	for _, l := range s.app.Hub.Locations(key, tok.Points == "checkers+hub") {
+		if p, ok := s.app.Hub.ProbeOfLocation(key, l.ID); ok {
+			out = append(out, publicPoint{loc: l, probe: p})
+		}
+	}
+	return out
+}
+
+func (s *Server) publicAPILocations(w http.ResponseWriter, r *http.Request) {
+	tok := apiTokenFrom(r.Context())
+	key, err := s.app.LocationKey(r.Context())
+	if err != nil {
+		s.log.Error("public api: location key", "err", err)
+		writeError(w, http.StatusServiceUnavailable, errTokenStore)
+		return
+	}
+	locs := s.app.Hub.Locations(key, tok.Points == "checkers+hub")
+	if locs == nil {
+		locs = []hub.Location{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"locations": locs})
+}
+
+func (s *Server) publicAPIDetect(w http.ResponseWriter, r *http.Request) {
+	tok := apiTokenFrom(r.Context())
+	var req struct {
+		Target string `json:"target"`
+	}
+	if err := decodePublic(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	spec, err := publicSpec(req.Target)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	key, err := s.app.LocationKey(r.Context())
+	if err != nil {
+		s.log.Error("public api: location key", "err", err)
+		writeError(w, http.StatusServiceUnavailable, errTokenStore)
+		return
+	}
+	secret := checks.CarriesSecrets(&spec)
+	ids := []string{}
+	if !secret || tok.Secrets {
+		for _, p := range s.publicPoints(key, tok) {
+			if p.loc.Online && (!secret || p.loc.Secrets) {
+				ids = append(ids, p.loc.ID)
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"type": spec.Type, "display": publicDisplay(&spec), "secret": secret, "locations": ids})
+}
+
+// pickLocations resolves what a run asked for: "all" (or nothing) is every
+// online point the token sees that can run the check; a list is taken as
+// given, once each, and every id in it must be such a point (online or not).
+func (s *Server) pickLocations(key []byte, tok app.APIToken, raw json.RawMessage, secret bool) (ids, probes []string, err error) {
+	all := false
+	var list []string
+	var word string
+	switch t := bytes.TrimSpace(raw); {
+	case len(t) == 0 || string(t) == "null":
+		all = true
+	case json.Unmarshal(t, &word) == nil:
+		if word != "all" {
+			return nil, nil, errLocationsArg
+		}
+		all = true
+	case json.Unmarshal(t, &list) != nil:
+		return nil, nil, errLocationsArg
+	}
+	points := s.publicPoints(key, tok)
+	if all {
+		for _, p := range points {
+			if p.loc.Online && (!secret || p.loc.Secrets) {
+				ids, probes = append(ids, p.loc.ID), append(probes, p.probe)
+			}
+		}
+	} else {
+		byID := make(map[string]publicPoint, len(points))
+		for _, p := range points {
+			byID[p.loc.ID] = p
+		}
+		seen := map[string]bool{}
+		for _, id := range list {
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			p, ok := byID[id]
+			if !ok {
+				return nil, nil, fmt.Errorf("unknown location %q", clipRunes(id, 32))
+			}
+			if secret && !p.loc.Secrets {
+				return nil, nil, fmt.Errorf("location %q does not run checks that carry secrets", id)
+			}
+			ids, probes = append(ids, id), append(probes, p.probe)
+		}
+	}
+	if len(probes) == 0 {
+		// No probes would mean every server of ours to the hub: never.
+		return nil, nil, errNoLocation
+	}
+	return ids, probes, nil
+}
+
+// publicLine is one point's answer in a run's stream.
+type publicLine struct {
+	Location string `json:"location"`
+	Status   string `json:"status"`
+	MS       *int64 `json:"ms,omitempty"`
+	Reason   string `json:"reason"`
+	Detail   string `json:"detail,omitempty"`
+}
+
+// localAddrRe matches the local end of a connection in a Go network error
+// ("read tcp 95.24.1.2:51234->1.2.3.4:443: …"): where a checker sits is not
+// the client's business.
+var localAddrRe = regexp.MustCompile(`(?:\[[0-9A-Za-z:.%_-]*\]|[0-9]{1,3}(?:\.[0-9]{1,3}){3}):[0-9]{1,5}->`)
+
+// publicDetail is a short, secret-free account of a failure.
+func publicDetail(text string, spec *checks.Spec) string {
+	if text == "" {
+		return ""
+	}
+	text = checks.ScrubText(text, spec)
+	text = localAddrRe.ReplaceAllString(text, "")
+	text = strings.Join(strings.Fields(text), " ")
+	return clipRunes(text, publicDetailLen)
+}
+
+func clipRunes(s string, n int) string {
+	if utf8.RuneCountInString(s) <= n {
+		return s
+	}
+	return string([]rune(s)[:n-1]) + "…"
+}
+
+func publicLineOf(id string, o hub.RunOutcome, spec *checks.Spec) publicLine {
+	l := publicLine{Location: id, Status: string(checks.Down)}
+	res := o.Result
+	if res == nil {
+		// No answer: the probe's own words name it, so only the gist goes out.
+		switch o.Error {
+		case "offline":
+			l.Reason = "offline"
+		case "timeout":
+			l.Reason = "timeout"
+		default:
+			l.Reason = "unavailable"
+		}
+		return l
+	}
+	if res.Status != "" {
+		l.Status = clipRunes(string(res.Status), 16)
+	}
+	if res.LatencyMS > 0 && !math.IsInf(res.LatencyMS, 0) {
+		ms := int64(math.Round(res.LatencyMS))
+		l.MS = &ms
+	}
+	l.Reason = clipRunes(res.Reason, publicReasonLen)
+	l.Detail = publicDetail(res.Error, spec)
+	return l
+}
+
+func (s *Server) publicAPIChecks(w http.ResponseWriter, r *http.Request) {
+	tok := apiTokenFrom(r.Context())
+	var req struct {
+		Target    string          `json:"target"`
+		Locations json.RawMessage `json:"locations"`
+	}
+	if err := decodePublic(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	spec, err := publicSpec(req.Target)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	secret := checks.CarriesSecrets(&spec)
+	if secret && !tok.Secrets {
+		writeError(w, http.StatusBadRequest, errTokenNoSecrets)
+		return
+	}
+	key, err := s.app.LocationKey(r.Context())
+	if err != nil {
+		s.log.Error("public api: location key", "err", err)
+		writeError(w, http.StatusServiceUnavailable, errTokenStore)
+		return
+	}
+	ids, probes, err := s.pickLocations(key, tok, req.Locations, secret)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+
+	release, retry, ok := s.apiLimits.acquire(tok)
+	if !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(max(retry, time.Second).Seconds()))))
+		writeError(w, http.StatusTooManyRequests, errors.New("too many runs for this token, see Retry-After"))
+		return
+	}
+	defer release()
+
+	rctx, cancel := context.WithTimeout(r.Context(), publicResolveTimeout)
+	err = checks.PublicTarget(rctx, &spec, s.resolve)
+	cancel()
+	if err != nil {
+		// PublicTarget's refusals carry no part of the target.
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+
+	// A run outlives any server-wide deadline (see liveStream).
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Time{})
+	_ = rc.SetWriteDeadline(time.Time{})
+	h := w.Header()
+	h.Set("Content-Type", "application/x-ndjson")
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	ctx, stop := context.WithCancel(r.Context())
+	defer stop()
+	enc := json.NewEncoder(w)
+	send := func(v any) {
+		if ctx.Err() == nil && (enc.Encode(v) != nil || rc.Flush() != nil) {
+			stop() // the client is gone: so is the run
+		}
+	}
+	send(map[string]any{"check": map[string]string{"type": spec.Type, "display": publicDisplay(&spec)}, "locations": ids})
+
+	locOf := make(map[string]string, len(ids))
+	for i, p := range probes {
+		locOf[p] = ids[i]
+	}
+	answered := map[string]bool{}
+	s.app.Hub.RunStream(ctx, spec, probes, hub.RunOptions{Public: true}, func(o hub.RunOutcome) {
+		id, ok := locOf[o.Probe]
+		if !ok || answered[id] {
+			return
+		}
+		answered[id] = true
+		send(publicLineOf(id, o, &spec))
+	})
+	if ctx.Err() != nil {
+		return
+	}
+	for _, id := range ids { // a probe removed during the run
+		if !answered[id] {
+			send(publicLine{Location: id, Status: string(checks.Down), Reason: "unavailable"})
+		}
+	}
+	send(map[string]bool{"done": true})
+}
+
+// tokenLimiter holds each API token to its limits: runs at once
+// (concurrent) and runs started in the last hour (per_hour, a sliding
+// window). It lives in memory: a hub restart forgets the hour.
+type tokenLimiter struct {
+	mu    sync.Mutex
+	now   func() time.Time
+	usage map[string]*tokenUsage
+}
+
+type tokenUsage struct {
+	running int
+	starts  []time.Time // oldest first, within the last hour
+}
+
+func newTokenLimiter() *tokenLimiter {
+	return &tokenLimiter{now: time.Now, usage: map[string]*tokenUsage{}}
+}
+
+// acquire starts a run for tok. Past a limit it says when to try again;
+// otherwise release ends the run (more calls are harmless).
+func (l *tokenLimiter) acquire(tok app.APIToken) (release func(), retryAfter time.Duration, ok bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	cut := now.Add(-time.Hour)
+	if len(l.usage) > 1000 {
+		for id, u := range l.usage {
+			if u.running == 0 && (len(u.starts) == 0 || !u.starts[len(u.starts)-1].After(cut)) {
+				delete(l.usage, id)
+			}
+		}
+	}
+	u := l.usage[tok.ID]
+	if u == nil {
+		u = &tokenUsage{}
+		l.usage[tok.ID] = u
+	}
+	drop := 0
+	for drop < len(u.starts) && !u.starts[drop].After(cut) {
+		drop++
+	}
+	u.starts = u.starts[drop:]
+	if u.running >= max(tok.Concurrent, 1) {
+		return nil, busyRetry, false
+	}
+	if len(u.starts) >= max(tok.PerHour, 1) {
+		return nil, u.starts[0].Add(time.Hour).Sub(now), false
+	}
+	u.running++
+	u.starts = append(u.starts, now)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			l.mu.Lock()
+			u.running--
+			l.mu.Unlock()
+		})
+	}, 0, true
+}
