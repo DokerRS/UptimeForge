@@ -69,6 +69,9 @@ func buildConfig(target, via Outbound, logLevel, tag string) ([]byte, error) {
 			return nil, err
 		}
 		t["tag"] = tag
+		// Keep this: the public-run dial guard depends on mux being removed (a
+		// muxed outbound reuses connections the guard never sees) and on
+		// testpre not being allowed by the outbound schema (checks/public_xray.go).
 		delete(t, "mux")
 		if via != nil {
 			ss, _ := t["streamSettings"].(map[string]any)

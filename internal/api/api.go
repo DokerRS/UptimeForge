@@ -147,6 +147,10 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/v1/abuse/{id}", admin(s.abuseUser))
 	mux.Handle("POST /api/v1/abuse/{id}/enable", admin(s.abuseEnable))
 	mux.Handle("POST /api/v1/abuse/{id}/allow", admin(s.abuseAllow))
+	// API tokens open the public Checks API: admins mint and revoke them.
+	mux.Handle("GET /api/v1/api-tokens", admin(s.apiTokenList))
+	mux.Handle("POST /api/v1/api-tokens", admin(s.apiTokenCreate))
+	mux.Handle("DELETE /api/v1/api-tokens/{id}", admin(s.apiTokenRevoke))
 	// Trial cases carry device ids and client addresses: admins only.
 	mux.Handle("GET /api/v1/trials", admin(s.trialList))
 	mux.Handle("GET /api/v1/trials/hwid/{hash}", admin(s.trialHWID))

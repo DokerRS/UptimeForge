@@ -21,6 +21,7 @@ const Templates = lazy(() => import('./pages/settings/Templates'));
 const Telegram = lazy(() => import('./pages/settings/Telegram'));
 const RemnawaveSettings = lazy(() => import('./pages/settings/RemnawaveSettings'));
 const General = lazy(() => import('./pages/settings/General'));
+const ApiTokens = lazy(() => import('./pages/settings/ApiTokens'));
 const Users = lazy(() => import('./pages/settings/Users'));
 const StatusPages = lazy(() => import('./pages/settings/StatusPages'));
 const PublicStatus = lazy(() => import('./pages/PublicStatus'));
@@ -80,6 +81,7 @@ export function App() {
               <Route path="/settings/notifications" element={<Notifications />} />
               <Route path="/settings/templates" element={<Templates />} />
               <Route path="/settings/general" element={<General />} />
+              <Route path="/settings/api" element={<ApiTokens />} />
               <Route path="/settings/users" element={<Users />} />
               <Route path="/settings/status-pages" element={<StatusPages />} />
               <Route path="*" element={<Navigate to="/" replace />} />

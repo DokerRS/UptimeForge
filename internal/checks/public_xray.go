@@ -69,6 +69,9 @@ var (
 				"path": leaf, "headers": opaque}}},
 			"finalmask": obj{"udp": arr{obj{"type": exact("salamander"), "settings": obj{"password": leaf}}}},
 		},
+		// The dial-time guard relies on mux being removed from the outbound
+		// (buildConfig deletes it) and on "testpre" never being allowed here:
+		// either would multiplex or pre-connect around the dial hook.
 		"mux": obj{"enabled": leaf, "concurrency": leaf, "xudpConcurrency": leaf, "xudpProxyUDP443": leaf},
 	}
 )
@@ -81,9 +84,8 @@ var (
 // downloadSettings, ...). So instead of looking for bad keys, every key must
 // be spelled exactly as outboundSchema has it; anything else is refused,
 // which also covers features added to xray later. Every "address" found is a
-// host the caller must check. link relaxes the shape to what ParseLink
-// builds: hysteria is allowed and no endpoint is needed beyond the host the
-// caller adds.
+// host the caller must check. link only waives the endpoint requirement: the
+// host of a ParseLink outbound is added by the caller.
 func outboundHosts(raw any, link bool) ([]string, error) {
 	b, err := json.Marshal(raw)
 	if err != nil {

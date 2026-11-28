@@ -28,6 +28,8 @@ jobs:
       - run: go vet ./...
       - run: test -z "$(gofmt -l .)"
       - run: go test -race ./...
+      # The uftest-tagged tests (public run confinement) are not part of ./... .
+      - run: go test -race -tags uftest ./internal/hub/ ./internal/agent/ -run 'Public|Redirect'
 
   web:
     runs-on: ubuntu-latest

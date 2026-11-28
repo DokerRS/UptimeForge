@@ -203,7 +203,7 @@ func (a *App) RevokeAPIToken(ctx context.Context, id string) error {
 			return nil
 		}
 	}
-	return errors.New("token not found")
+	return ErrNotFound
 }
 
 // AuthAPIToken finds the token whose hash matches raw. LastUsed is written at

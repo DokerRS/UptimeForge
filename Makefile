@@ -10,6 +10,7 @@ build: web
 
 test:
 	go test -race ./...
+	go test -race -tags uftest ./internal/hub/ ./internal/agent/ -run 'Public|Redirect'
 	cd web && npx tsc -b
 
 lint:
