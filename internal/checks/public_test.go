@@ -72,7 +72,9 @@ func TestIsPublicAddr(t *testing.T) {
 		"224.0.0.1": false, "255.255.255.255": false, "::": false, "::1": false, "fe80::1": false,
 		"fe80::1%eth0": false, "fc00::1": false, "fd12::1": false, "ff02::1": false,
 		"::ffff:10.0.0.1": false, "::ffff:127.0.0.1": false, "::ffff:1.1.1.1": true,
-		"64:ff9b::7f00:1": false, "64:ff9b::808:808": true, "2002:7f00:1::": false,
+		"64:ff9b::7f00:1": false, "2002:0101:0101::": true, "192.0.0.8": false, "192.0.2.1": false, "198.18.0.1": false, "198.19.255.255": false,
+		"198.51.100.5": false, "203.0.113.9": false, "192.88.99.1": false, "2001::1": false, "2001:db8::1": false, "fec0::1": false,
+		"3fff::1": false, "100::1": false, "2001:4860:4860::8888": true, "2a00:1450::1": true, "198.20.0.1": true, "203.0.114.1": true, "64:ff9b::808:808": true, "2002:7f00:1::": false,
 	} {
 		if got := IsPublicAddr(netip.MustParseAddr(a)); got != want {
 			t.Errorf("IsPublicAddr(%s) = %v, want %v", a, got, want)
@@ -97,7 +99,7 @@ func TestPublicTargetTypes(t *testing.T) {
 		"http":            {&Spec{Type: "http", HTTP: &HTTPParams{URL: "http://user:secret@" + priv + "/x?t=1"}}, &Spec{Type: "http", HTTP: &HTTPParams{URL: "https://1.1.1.1/x"}}},
 		"http bracket v6": {&Spec{Type: "http", HTTP: &HTTPParams{URL: "http://[::1]:8080/"}}, &Spec{Type: "http", HTTP: &HTTPParams{URL: "http://[2606:4700::1111]:8080/"}}},
 		"dns":             {&Spec{Type: "dns", DNS: &DNSParams{Name: "example.com", Server: priv}}, &Spec{Type: "dns", DNS: &DNSParams{Name: "example.com", Server: "1.1.1.1:53"}}},
-		"dns default":     {&Spec{Type: "dns", DNS: &DNSParams{Name: "example.com", Server: "[::1]:53"}}, &Spec{Type: "dns", DNS: &DNSParams{Name: "example.com"}}},
+		"dns v6 server":   {&Spec{Type: "dns", DNS: &DNSParams{Name: "example.com", Server: "[::1]:53"}}, &Spec{Type: "dns", DNS: &DNSParams{Name: "example.com", Server: "2606:4700::1111"}}},
 		"xray link":       {&Spec{Type: "xray", Xray: &XrayParams{Link: "vless://u:pw@" + priv + ":443?security=tls"}}, &Spec{Type: "xray", Xray: &XrayParams{Link: "trojan://pw@1.1.1.1:443"}}},
 		"xray outbound":   {xo(priv), xo("1.1.1.1")},
 		"mtproto link":    {&Spec{Type: "mtproto", MTProto: &MTProtoParams{Link: secretLink}}, &Spec{Type: "mtproto", MTProto: &MTProtoParams{Link: strings.Replace(secretLink, priv, "1.1.1.1", 1)}}},
@@ -138,6 +140,8 @@ func TestPublicTargetRefusesUnknownAndLocal(t *testing.T) {
 	ctx := context.Background()
 	for _, s := range []*Spec{
 		{Type: "no-such-type"},
+		{Type: "dns", DNS: &DNSParams{Name: "example.com"}},
+		{Type: "dns", DNS: &DNSParams{Name: "example.com", RecordType: "A"}},
 		{Type: "docker", Params: map[string]string{"container": "x"}},
 		{Type: "system-service", Params: map[string]string{"service": "x"}},
 		{Type: "pm2", Params: map[string]string{"process": "x"}},
@@ -185,5 +189,110 @@ func TestPublicTargetResolvesNamesInURLs(t *testing.T) {
 	}
 	if err := PublicTarget(ctx, &Spec{Type: "http", HTTP: &HTTPParams{URL: "https://www.example/p"}}, res); err != nil {
 		t.Error(err)
+	}
+}
+
+func TestPublicTargetXrayOutbounds(t *testing.T) {
+	ob := func(protocol string, settings map[string]any, extra map[string]any) *Spec {
+		o := map[string]any{"protocol": protocol, "settings": settings}
+		for k, v := range extra {
+			o[k] = v
+		}
+		return &Spec{Type: "xray", Xray: &XrayParams{Outbound: o}}
+	}
+	srv := func(addr string) map[string]any { return map[string]any{"address": addr, "port": 443} }
+	ctx := context.Background()
+	good := []*Spec{
+		ob("vless", map[string]any{"vnext": []any{srv("1.1.1.1"), srv("8.8.8.8")}}, nil),
+		ob("shadowsocks", map[string]any{"servers": []any{srv("1.1.1.1")}}, nil),
+		ob("trojan", map[string]any{"servers": []any{srv("1.1.1.1")}}, map[string]any{"streamSettings": map[string]any{"network": "ws", "sockopt": map[string]any{"mark": 1}}}),
+		ob("socks", map[string]any{"address": "1.1.1.1", "port": 1080}, nil),
+	}
+	for i, s := range good {
+		if err := PublicTarget(ctx, s, noResolve); err != nil {
+			t.Errorf("good %d refused: %v", i, err)
+		}
+	}
+	bad := map[string]*Spec{
+		"freedom redirect":   ob("freedom", map[string]any{"redirect": "127.0.0.1:80"}, nil),
+		"freedom":            ob("freedom", map[string]any{}, nil),
+		"blackhole":          ob("blackhole", map[string]any{}, nil),
+		"loopback":           ob("loopback", map[string]any{"inboundTag": "x"}, nil),
+		"dokodemo":           ob("dokodemo-door", map[string]any{"address": "1.1.1.1", "port": 1}, nil),
+		"no protocol":        {Type: "xray", Xray: &XrayParams{Outbound: map[string]any{"settings": map[string]any{"address": "1.1.1.1", "port": 1}}}},
+		"hysteria2":          ob("hysteria2", map[string]any{"address": "1.1.1.1", "port": 443}, nil),
+		"second vnext":       ob("vless", map[string]any{"vnext": []any{srv("1.1.1.1"), srv("10.0.0.1")}}, nil),
+		"second server":      ob("trojan", map[string]any{"servers": []any{srv("1.1.1.1"), srv("127.0.0.1")}}, nil),
+		"flat plus vnext":    ob("vless", map[string]any{"address": "10.0.0.1", "vnext": []any{srv("1.1.1.1")}}, nil),
+		"entry not a map":    ob("vless", map[string]any{"vnext": []any{srv("1.1.1.1"), "x"}}, nil),
+		"entry no address":   ob("vless", map[string]any{"vnext": []any{srv("1.1.1.1"), map[string]any{"port": 1}}}, nil),
+		"no endpoint":        ob("vless", map[string]any{}, nil),
+		"empty vnext":        ob("vless", map[string]any{"vnext": []any{}}, nil),
+		"proxySettings":      ob("vless", map[string]any{"vnext": []any{srv("1.1.1.1")}}, map[string]any{"proxySettings": map[string]any{"tag": "x"}}),
+		"dialerProxy":        ob("vless", map[string]any{"vnext": []any{srv("1.1.1.1")}}, map[string]any{"dialerProxy": "x"}),
+		"sockopt dialer":     ob("vless", map[string]any{"vnext": []any{srv("1.1.1.1")}}, map[string]any{"streamSettings": map[string]any{"sockopt": map[string]any{"dialerProxy": "x"}}}),
+		"settings redirect":  ob("vless", map[string]any{"vnext": []any{srv("1.1.1.1")}, "redirect": "127.0.0.1:1"}, nil),
+		"nested redirect":    ob("vless", map[string]any{"vnext": []any{map[string]any{"address": "1.1.1.1", "port": 1, "redirect": "x"}}}, nil),
+		"settings not a map": ob("vless", nil, map[string]any{"settings": "x"}),
+	}
+	for name, s := range bad {
+		if err := PublicTarget(ctx, s, noResolve); err == nil {
+			t.Errorf("%s: allowed", name)
+		}
+	}
+}
+
+func TestPublicTargetHostForms(t *testing.T) {
+	var asked []string
+	res := func(_ context.Context, host string) ([]netip.Addr, error) {
+		asked = append(asked, host)
+		if strings.HasPrefix(host, "localhost") {
+			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+		}
+		return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+	}
+	ctx := context.Background()
+	h := func(u string) *Spec { return &Spec{Type: "http", HTTP: &HTTPParams{URL: u}} }
+	b := func(u string) *Spec { return &Spec{Type: "real-browser", Params: map[string]string{"url": u}} }
+	for _, s := range []*Spec{
+		h("http://1.1.1.1@127.0.0.1/"), b("http://1.1.1.1@127.0.0.1/"),
+		h("http://localhost/"), h("http://localhost./"), b("http://localhost./"),
+		h("http://[fe80::1%25eth0]/"), b("http://[fe80::1%25eth0]:80/"),
+		h("http://2130706433/"), b("http://2130706433/"), h("http://0x7f.1/"), b("http://0x7f.1/"),
+		h("http://127.1/"), b("http://127.1/"), h("http://0177.0.0.1/"), b("http://0177.0.0.1/"),
+		h("http://0x7f000001/"), h("http://127.0.0.1./"), h("http://01.1.1.1/"),
+		h("http://bücher.example/"), b("http://١٢٧.0.0.1/"),
+		h("http://exa mple.com/"),
+		tcpSpec("[::1]:80"), tcpSpec("[1.1.1.1:80"),
+	} {
+		if err := PublicTarget(ctx, s, res); err == nil {
+			t.Errorf("%s %s: allowed", s.Type, s.Target())
+		}
+	}
+	asked = nil
+	if err := PublicTarget(ctx, h("https://www.example.com./x"), res); err != nil {
+		t.Fatal(err)
+	}
+	if len(asked) != 1 || asked[0] != "www.example.com." {
+		t.Errorf("resolver got %q, want the exact host", asked)
+	}
+	for _, ok := range []string{"http://123.example.com/", "http://a1.b2.example/", "http://[2606:4700::1111]/"} {
+		if err := PublicTarget(ctx, h(ok), res); err != nil {
+			t.Errorf("%s refused: %v", ok, err)
+		}
+	}
+}
+
+func TestPublicTargetMTProtoLinkWins(t *testing.T) {
+	const sec = "00112233445566778899aabbccddeeff"
+	pub := "tg://proxy?server=1.1.1.1&port=443&secret=" + sec
+	priv := "tg://proxy?server=10.0.0.1&port=443&secret=" + sec
+	ctx := context.Background()
+	// The runner uses the link and ignores Address when both are set.
+	if err := PublicTarget(ctx, &Spec{Type: "mtproto", MTProto: &MTProtoParams{Link: pub, Address: "10.0.0.1:443", Secret: sec}}, noResolve); err != nil {
+		t.Errorf("public link with private address refused: %v", err)
+	}
+	if err := PublicTarget(ctx, &Spec{Type: "mtproto", MTProto: &MTProtoParams{Link: priv, Address: "1.1.1.1:443", Secret: sec}}, noResolve); err == nil {
+		t.Error("private link with public address allowed")
 	}
 }

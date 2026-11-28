@@ -6,6 +6,8 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/wh3r3ar3you/uptimeforge/internal/xray"
@@ -21,17 +23,32 @@ var (
 	errUnresolvable = errors.New("target host could not be resolved")
 )
 
-var nonPublicPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),      // "this network"
-	netip.MustParsePrefix("100.64.0.0/10"),  // CGNAT
-	netip.MustParsePrefix("240.0.0.0/4"),    // reserved, includes broadcast
-	netip.MustParsePrefix("::/96"),          // IPv4-compatible, includes :: and ::1
-	netip.MustParsePrefix("64:ff9b:1::/48"), // local-use NAT64
+var nonPublicV4 = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),       // "this network"
+	netip.MustParsePrefix("100.64.0.0/10"),   // CGNAT
+	netip.MustParsePrefix("192.0.0.0/24"),    // IETF protocol assignments
+	netip.MustParsePrefix("192.0.2.0/24"),    // documentation
+	netip.MustParsePrefix("192.88.99.0/24"),  // 6to4 relay anycast
+	netip.MustParsePrefix("198.18.0.0/15"),   // benchmarking
+	netip.MustParsePrefix("198.51.100.0/24"), // documentation
+	netip.MustParsePrefix("203.0.113.0/24"),  // documentation
+	netip.MustParsePrefix("240.0.0.0/4"),     // reserved, includes broadcast
 }
 
+var (
+	globalV6    = netip.MustParsePrefix("2000::/3")
+	nat64       = netip.MustParsePrefix("64:ff9b::/96")
+	nonPublicV6 = []netip.Prefix{
+		netip.MustParsePrefix("2001::/32"),     // Teredo
+		netip.MustParsePrefix("2001:db8::/32"), // documentation
+		netip.MustParsePrefix("3fff::/20"),     // documentation
+	}
+)
+
 // IsPublicAddr says whether a is a global unicast address a public check may
-// connect to. Forms that embed an IPv4 address (IPv4-mapped, NAT64, 6to4) are
-// judged by the embedded address.
+// connect to. IPv4-mapped, NAT64 (64:ff9b::/96) and 6to4 (2002::/16)
+// addresses are judged by the IPv4 address they embed; any other IPv6
+// address outside 2000::/3 is not public.
 func IsPublicAddr(a netip.Addr) bool {
 	if !a.IsValid() {
 		return false
@@ -41,21 +58,19 @@ func IsPublicAddr(a netip.Addr) bool {
 		a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() || a.IsInterfaceLocalMulticast() {
 		return false
 	}
-	for _, p := range nonPublicPrefixes {
-		if p.Contains(a) {
-			return false
-		}
+	if a.Is4() {
+		return !slices.ContainsFunc(nonPublicV4, func(p netip.Prefix) bool { return p.Contains(a) })
 	}
-	if a.Is6() {
-		b := a.As16()
-		switch {
-		case netip.MustParsePrefix("64:ff9b::/96").Contains(a):
-			return IsPublicAddr(netip.AddrFrom4([4]byte(b[12:16])))
-		case b[0] == 0x20 && b[1] == 0x02:
-			return IsPublicAddr(netip.AddrFrom4([4]byte(b[2:6])))
-		}
+	b := a.As16()
+	switch {
+	case nat64.Contains(a):
+		return IsPublicAddr(netip.AddrFrom4([4]byte(b[12:16])))
+	case b[0] == 0x20 && b[1] == 0x02:
+		return IsPublicAddr(netip.AddrFrom4([4]byte(b[2:6])))
+	case !globalV6.Contains(a):
+		return false
 	}
-	return true
+	return !slices.ContainsFunc(nonPublicV6, func(p netip.Prefix) bool { return p.Contains(a) })
 }
 
 // publicHosts lists the types whose target is an address, with a func that
@@ -85,10 +100,11 @@ var publicHosts = map[string]func(*Spec) ([]string, error){
 		if s.DNS == nil {
 			return nil, errNoTarget
 		}
-		// The name is only a question; the server is what gets contacted. An
-		// empty server means the built-in public default.
+		// The name is only a question; the server is what gets contacted.
+		// Without a server (and a record type) the check asks the system
+		// resolver of the machine it runs on, so a public run must name one.
 		if strings.TrimSpace(s.DNS.Server) == "" {
-			return nil, nil
+			return nil, errNoTarget
 		}
 		return bareHost(s.DNS.Server)
 	},
@@ -106,9 +122,9 @@ var publicHosts = map[string]func(*Spec) ([]string, error){
 			out = append(out, l.Host)
 		}
 		if p.Outbound != nil {
-			h, err := addrHost(xray.Outbound(p.Outbound).TCPEndpoint())
+			h, err := outboundHosts(p.Outbound)
 			if err != nil {
-				return nil, errNoTarget
+				return nil, err
 			}
 			out = append(out, h...)
 		}
@@ -177,9 +193,20 @@ func PublicTarget(ctx context.Context, spec *Spec, resolve func(ctx context.Cont
 	return nil
 }
 
+// numericLabel matches the labels of the legacy IPv4 spellings (decimal,
+// octal and hex, as in 2130706433, 0177.0.0.1, 0x7f.1, 127.1) that other
+// stacks read as addresses although Go does not.
+var numericLabel = regexp.MustCompile(`^(?:[0-9]+|0[xX][0-9a-fA-F]*)$`)
+
+func numericHost(host string) bool {
+	labels := strings.Split(strings.TrimSuffix(host, "."), ".")
+	return !slices.ContainsFunc(labels, func(l string) bool { return !numericLabel.MatchString(l) })
+}
+
+// publicHost checks host exactly as given: what is validated is what the
+// resolver is asked, so no trimming happens here.
 func publicHost(ctx context.Context, host string, resolve func(context.Context, string) ([]netip.Addr, error)) error {
-	host = strings.TrimSuffix(strings.Trim(strings.TrimSpace(host), "[]"), ".")
-	if host == "" {
+	if host == "" || strings.ContainsAny(host, "[]/@ \t\r\n") {
 		return errNoTarget
 	}
 	if a, err := netip.ParseAddr(host); err == nil {
@@ -187,6 +214,11 @@ func publicHost(ctx context.Context, host string, resolve func(context.Context, 
 			return errNotPublic
 		}
 		return nil
+	}
+	// A name that is not an address by Go's rules must not be one by anyone
+	// else's: numeric spellings and non-ASCII names are refused.
+	if numericHost(host) || slices.ContainsFunc([]byte(host), func(c byte) bool { return c >= 0x80 }) {
+		return errNotPublic
 	}
 	addrs, err := resolve(ctx, host)
 	if err != nil || len(addrs) == 0 {
@@ -198,6 +230,79 @@ func publicHost(ctx context.Context, host string, resolve func(context.Context, 
 		}
 	}
 	return nil
+}
+
+// xrayProtocols are the outbounds a public run may build: they connect to the
+// server they name and nowhere else. freedom, blackhole, loopback, dokodemo
+// and the UDP ones whose server is not read here (hysteria, wireguard) are
+// refused, as is every outbound without a server endpoint.
+var xrayProtocols = []string{"vless", "vmess", "trojan", "shadowsocks", "socks", "http"}
+
+// outboundHosts returns every server address of a hand-written outbound.
+func outboundHosts(o map[string]any) ([]string, error) {
+	if proto, _ := o["protocol"].(string); !slices.Contains(xrayProtocols, proto) {
+		return nil, errNoTarget
+	}
+	// Anything that chains or redirects the connection elsewhere.
+	if hasKey(o, "redirect", "proxySettings", "dialerProxy") {
+		return nil, errNoTarget
+	}
+	s, ok := o["settings"].(map[string]any)
+	if !ok {
+		return nil, errNoTarget
+	}
+	var hosts []string
+	add := func(m map[string]any) error {
+		h, _ := m["address"].(string)
+		if h == "" {
+			return errNoTarget
+		}
+		hosts = append(hosts, h)
+		return nil
+	}
+	if _, flat := s["address"]; flat {
+		if err := add(s); err != nil {
+			return nil, err
+		}
+	}
+	for _, list := range []string{"vnext", "servers"} {
+		raw, present := s[list]
+		if !present {
+			continue
+		}
+		l, _ := raw.([]any)
+		if len(l) == 0 {
+			return nil, errNoTarget
+		}
+		for _, e := range l {
+			m, ok := e.(map[string]any)
+			if !ok {
+				return nil, errNoTarget
+			}
+			if err := add(m); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if len(hosts) == 0 {
+		return nil, errNoTarget
+	}
+	return hosts, nil
+}
+
+// hasKey reports whether any of keys appears anywhere in v.
+func hasKey(v any, keys ...string) bool {
+	switch v := v.(type) {
+	case map[string]any:
+		for k, e := range v {
+			if slices.Contains(keys, k) || hasKey(e, keys...) {
+				return true
+			}
+		}
+	case []any:
+		return slices.ContainsFunc(v, func(e any) bool { return hasKey(e, keys...) })
+	}
+	return false
 }
 
 // addrHost takes host:port, the port being required.
