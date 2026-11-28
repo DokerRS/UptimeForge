@@ -79,12 +79,15 @@ func (c *Client) NodeConnections(ctx context.Context, nodeUUID string) (map[int6
 // decoded: the rest of the user object carries its credentials (vlessUuid,
 // passwords, the subscription URL), which never leave the panel reply.
 type UserBrief struct {
-	ID          int64  `json:"id"`
-	Username    string `json:"username"`
-	TelegramID  int64  `json:"telegramId"`
-	Status      string `json:"status"`
-	Tag         string `json:"tag"`
-	DeviceLimit *int   `json:"hwidDeviceLimit"` // nil: the panel's fallback applies
+	ID           int64     `json:"id"`
+	Username     string    `json:"username"`
+	TelegramID   int64     `json:"telegramId"`
+	Status       string    `json:"status"`
+	Tag          string    `json:"tag"`
+	DeviceLimit  *int      `json:"hwidDeviceLimit"` // nil: the panel's fallback applies
+	CreatedAt    time.Time `json:"createdAt"`
+	ExpireAt     time.Time `json:"expireAt"`          // zero: no expiry
+	TrafficBytes int64     `json:"trafficLimitBytes"` // 0: unlimited
 }
 
 // AbuseUsers reads every user, a thousand per page.
@@ -95,12 +98,15 @@ func (c *Client) AbuseUsers(ctx context.Context) ([]UserBrief, error) {
 		var page struct {
 			Total int `json:"total"`
 			Users []struct {
-				ID          int64   `json:"id"`
-				Username    string  `json:"username"`
-				TelegramID  *int64  `json:"telegramId"`
-				Status      string  `json:"status"`
-				Tag         *string `json:"tag"`
-				DeviceLimit *int    `json:"hwidDeviceLimit"`
+				ID          int64      `json:"id"`
+				Username    string     `json:"username"`
+				TelegramID  *int64     `json:"telegramId"`
+				Status      string     `json:"status"`
+				Tag         *string    `json:"tag"`
+				DeviceLimit *int       `json:"hwidDeviceLimit"`
+				CreatedAt   time.Time  `json:"createdAt"`
+				ExpireAt    *time.Time `json:"expireAt"`
+				Traffic     *int64     `json:"trafficLimitBytes"`
 			} `json:"users"`
 		}
 		q := url.Values{"start": {strconv.Itoa(start)}, "size": {strconv.Itoa(size)}}
@@ -108,7 +114,13 @@ func (c *Client) AbuseUsers(ctx context.Context) ([]UserBrief, error) {
 			return nil, err
 		}
 		for _, u := range page.Users {
-			b := UserBrief{ID: u.ID, Username: u.Username, Status: u.Status, DeviceLimit: u.DeviceLimit}
+			b := UserBrief{ID: u.ID, Username: u.Username, Status: u.Status, DeviceLimit: u.DeviceLimit, CreatedAt: u.CreatedAt}
+			if u.ExpireAt != nil {
+				b.ExpireAt = *u.ExpireAt
+			}
+			if u.Traffic != nil {
+				b.TrafficBytes = *u.Traffic
+			}
 			if u.TelegramID != nil {
 				b.TelegramID = *u.TelegramID
 			}

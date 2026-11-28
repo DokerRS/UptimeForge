@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -57,11 +58,11 @@ func (f *fakePanel) handler(t *testing.T) http.Handler {
 				t.Errorf("page size %q", r.URL.Query().Get("size"))
 			}
 			if start == "0" {
-				fmt.Fprint(w, `{"response":{"total":2,"users":[{"id":7,"uuid":"u7","username":"saveoleshki","telegramId":8620400077,"status":"ACTIVE","tag":null,"hwidDeviceLimit":1,
+				fmt.Fprint(w, `{"response":{"total":2,"users":[{"id":7,"uuid":"u7","username":"saveoleshki","telegramId":8620400077,"status":"ACTIVE","tag":null,"hwidDeviceLimit":1,"createdAt":"2026-11-20T10:00:00.000Z","expireAt":"2026-11-27T10:00:00.000Z","trafficLimitBytes":32212254720,
 					"vlessUuid":"11111111-2222-3333-4444-555555555555","trojanPassword":"trojan-secret","ssPassword":"ss-secret","subscriptionUrl":"https://sub.example/s3cr3t"}]}}`)
 				return
 			}
-			fmt.Fprint(w, `{"response":{"total":2,"users":[{"id":9,"username":"bob","telegramId":null,"status":"DISABLED","tag":"WHITELIST","hwidDeviceLimit":null,"vlessUuid":"x"}]}}`)
+			fmt.Fprint(w, `{"response":{"total":2,"users":[{"id":9,"username":"bob","telegramId":null,"status":"DISABLED","tag":"WHITELIST","hwidDeviceLimit":null,"createdAt":"2026-01-02T03:04:05Z","expireAt":null,"trafficLimitBytes":null,"vlessUuid":"x"}]}}`)
 		case r.Method == "GET" && r.URL.Path == "/api/subscription-settings":
 			fmt.Fprint(w, `{"response":{"uuid":"s","hwidSettings":{"enabled":true,"fallbackDeviceLimit":5,"maxDevicesAnnounce":null}}}`)
 		case r.Method == "POST" && (r.URL.Path == "/api/users/7/actions/disable" || r.URL.Path == "/api/users/7/actions/enable"):
@@ -120,6 +121,12 @@ func TestAbuseUsersReadsNoSecrets(t *testing.T) {
 	if u.ID != 7 || u.Username != "saveoleshki" || u.TelegramID != 8620400077 || u.Status != "ACTIVE" || u.DeviceLimit == nil || *u.DeviceLimit != 1 {
 		t.Fatalf("user 7 %+v", u)
 	}
+	if !u.CreatedAt.Equal(time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)) || !u.ExpireAt.Equal(time.Date(2026, 11, 27, 10, 0, 0, 0, time.UTC)) || u.TrafficBytes != 32212254720 {
+		t.Fatalf("user 7 dates %+v", u)
+	}
+	if b := users[1]; !b.ExpireAt.IsZero() || b.TrafficBytes != 0 || !b.CreatedAt.Equal(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)) {
+		t.Fatalf("user 9 dates %+v", b)
+	}
 	if b := users[1]; b.DeviceLimit != nil || b.Tag != "WHITELIST" || b.TelegramID != 0 {
 		t.Fatalf("user 9 %+v", b)
 	}
@@ -169,4 +176,63 @@ func asAPIError(err error, out **APIError) bool {
 	e, ok := err.(*APIError)
 	*out = e
 	return ok
+}
+
+func hwidServer(t *testing.T, total int, failStart string, reqs *[]string) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/hwid/devices" {
+			w.WriteHeader(404)
+			return
+		}
+		start, _ := strconv.Atoi(r.URL.Query().Get("start"))
+		if r.URL.Query().Get("size") != "1000" {
+			t.Errorf("page size %q", r.URL.Query().Get("size"))
+		}
+		*reqs = append(*reqs, r.URL.Query().Get("start"))
+		if r.URL.Query().Get("start") == failStart {
+			w.WriteHeader(500)
+			fmt.Fprint(w, `{"message":"boom"}`)
+			return
+		}
+		var devs []string
+		for i := start; i < total && i < start+1000; i++ {
+			if i%2 == 0 {
+				devs = append(devs, fmt.Sprintf(`{"hwid":"h%d","userId":%d,"platform":"ios","osVersion":"18","deviceModel":"iPhone","userAgent":"Happ","requestIp":"1.2.3.4","createdAt":"2026-11-20T10:00:00.000Z","updatedAt":"2026-11-21T10:00:00.000Z"}`, i, i))
+			} else {
+				devs = append(devs, fmt.Sprintf(`{"hwid":"h%d","userId":%d,"platform":null,"osVersion":null,"deviceModel":null,"userAgent":null,"requestIp":null,"createdAt":"2026-11-20T10:00:00Z","updatedAt":"2026-11-21T10:00:00Z"}`, i, i))
+			}
+		}
+		fmt.Fprintf(w, `{"response":{"devices":[%s],"total":%d}}`, strings.Join(devs, ","), total)
+	}))
+}
+
+func TestHWIDDevicesPages(t *testing.T) {
+	var reqs []string
+	srv := hwidServer(t, 2300, "", &reqs)
+	defer srv.Close()
+	got, err := New(srv.URL, token).HWIDDevices(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2300 || strings.Join(reqs, ",") != "0,1000,2000" {
+		t.Fatalf("devices %d, requests %v", len(got), reqs)
+	}
+	d := got[0]
+	if d.HWID != "h0" || d.UserID != 0 || d.Platform != "ios" || d.OSVersion != "18" || d.Model != "iPhone" || d.UserAgent != "Happ" || d.RequestIP != "1.2.3.4" ||
+		!d.CreatedAt.Equal(time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)) {
+		t.Fatalf("device %+v", d)
+	}
+	if n := got[2299]; n.HWID != "h2299" || n.Platform != "" || n.OSVersion != "" || n.Model != "" || n.UserAgent != "" || n.RequestIP != "" {
+		t.Fatalf("nullable device %+v", n)
+	}
+}
+
+func TestHWIDDevicesFailsWhole(t *testing.T) {
+	var reqs []string
+	srv := hwidServer(t, 2300, "1000", &reqs)
+	defer srv.Close()
+	got, err := New(srv.URL, token).HWIDDevices(context.Background())
+	if err == nil || got != nil {
+		t.Fatalf("got %d devices, err %v", len(got), err)
+	}
 }
