@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/wh3r3ar3you/uptimeforge/internal/checks"
+	"github.com/wh3r3ar3you/uptimeforge/internal/geoip"
 	"github.com/wh3r3ar3you/uptimeforge/internal/model"
 	"github.com/wh3r3ar3you/uptimeforge/internal/proto"
 	"github.com/wh3r3ar3you/uptimeforge/internal/runner"
@@ -113,6 +114,9 @@ type probe struct {
 	addr        netip.Addr            // the agent's public address at its last connect (AgentAddr)
 	addrClaimed bool                  // addr is what the agent reported, the hub saw a private one
 	network     *NetworkView          // what is known about addr (SetNetwork)
+	// home is a trusted checker's verified home network (SetSplitNetwork):
+	// its labels stick to it while reports cannot say otherwise.
+	home *geoip.Network
 
 	// Live metrics (live.go).
 	watchers  map[chan proto.Metrics]struct{}

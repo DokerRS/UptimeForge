@@ -92,9 +92,15 @@ func TestAgentAsksBothGroups(t *testing.T) {
 	// RU-CENTER's page, read by its own extractor (served from a test
 	// address, so the extractor is picked by hand).
 	nicURL := serveBody(t, nicPage(t, "203.0.113.7"))
+	nicHost := strings.TrimPrefix(nicURL, "http://")
 	extractorsMu.Lock()
-	extractors[strings.TrimPrefix(nicURL, "http://")] = nicService
+	extractors[nicHost] = nicService
 	extractorsMu.Unlock()
+	t.Cleanup(func() {
+		extractorsMu.Lock()
+		delete(extractors, nicHost)
+		extractorsMu.Unlock()
+	})
 	quoted := serveBody(t, `"203.0.113.7"`)
 	trace := serveBody(t, "fl=1\nip=198.51.100.9\nloc=ES\n")
 	bare := serveBody(t, "198.51.100.9\n")
@@ -303,4 +309,65 @@ func eventually(d time.Duration, cond func() bool) bool {
 		}
 	}
 	return cond()
+}
+
+// A checker whose domestic service did not answer in time for the hello (a
+// restart while RU-CENTER was down) keeps asking it, a retry interval apart,
+// and sends public_addrs as soon as it answers.
+func TestCheckerRetriesDomestic(t *testing.T) {
+	var calls atomic.Int32
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) <= 2 {
+			http.Error(w, "down", 502)
+			return
+		}
+		fmt.Fprint(w, "203.0.113.7")
+	}))
+	defer local.Close()
+	state := t.TempDir()
+	if err := os.WriteFile(filepath.Join(state, checkerMarker), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hub := newIPHub(t, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	a := New(ctx, Config{HubURL: hub.srv.URL, Token: "t", MetricsInterval: -1, StateDir: state,
+		PublicIPURLs: []string{serveBody(t, "198.51.100.9")}, LocalIPURLs: []string{local.URL}}, slog.New(slog.DiscardHandler))
+	a.localRetry = 200 * time.Millisecond
+	go a.Run(ctx)
+	if hello := <-hub.hello; len(hello.PublicIPs) != 1 {
+		t.Fatalf("the hello had %+v: the domestic service was down", hello.PublicIPs)
+	}
+	select {
+	case pa := <-hub.addrs:
+		want := []proto.PublicIP{{IP: "203.0.113.7", Group: proto.PublicIPLocal}, {IP: "198.51.100.9", Group: proto.PublicIPGlobal}}
+		if !slices.Equal(pa.IPs, want) {
+			t.Fatalf("public_addrs %+v, want %+v", pa.IPs, want)
+		}
+	case <-ctx.Done():
+		t.Fatal("the agent gave up on the domestic service")
+	}
+	if n := calls.Load(); n != 3 {
+		t.Fatalf("asked the domestic service %d times, want 3", n)
+	}
+}
+
+// The marker is written only when it changes, not on every connection.
+func TestCheckerMarkerWrittenOnce(t *testing.T) {
+	state := t.TempDir()
+	a := New(context.Background(), Config{StateDir: state, LocalIPURLs: []string{"https://ip.nic.ru"}}, slog.New(slog.DiscardHandler))
+	a.rememberChecker(true)
+	path := filepath.Join(state, checkerMarker)
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+	a.rememberChecker(true)
+	if fi, err := os.Stat(path); err != nil || !fi.ModTime().Equal(old) {
+		t.Fatalf("the marker was written again: %v %v", fi.ModTime(), err)
+	}
+	a.rememberChecker(false)
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("marker still there: %v", err)
+	}
 }

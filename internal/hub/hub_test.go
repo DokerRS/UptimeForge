@@ -3402,6 +3402,69 @@ func TestSplitViaFlapKeepsLabels(t *testing.T) {
 	}
 }
 
+// A trusted checker's verified home network sticks: a later report without
+// a domestic answer (its domestic service failed after a restart) or one the
+// hub cannot tie to the connection keeps the home labels and what the
+// checker measured; only the view (via) follows the address the hub sees.
+// Untrusting the checker ends it.
+func TestVerifiedHomeSticks(t *testing.T) {
+	h := checkerHub(t, true, tcpCheck("rt", "isp=rostelecom"))
+	splitConnected(h, "chk")
+	h.SetSplitNetwork("chk", h2Net(), rtkNet(), h2Net())
+	h.mu.Lock()
+	h.probes["chk"].online, h.probes["chk"].since = true, time.Now().Add(-time.Hour)
+	h.mu.Unlock()
+	h.Ingest("chk", []checks.Result{res("rt", true)})
+	kept := func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		_, ok := h.checks["rt"].state["chk"]
+		return ok
+	}
+
+	// Reconnected from elsewhere, the hello without a domestic answer.
+	kz := geoip.Network{IP: netip.MustParseAddr("192.0.2.80"), Country: "kz", ASN: "as9198", Org: "Kazakhtelecom"}
+	h.mu.Lock()
+	p := h.probes["chk"]
+	p.addr, p.network = kz.IP, &NetworkView{IP: kz.IP.String(), At: time.Now()} // as attach leaves it
+	p.hello.PublicIPs = []proto.PublicIP{{IP: "192.0.2.80", Group: proto.PublicIPGlobal}}
+	h.mu.Unlock()
+	h.SetNetwork("chk", kz)
+	if l := probeLabels(h, "chk"); l["country"] != "ru" || l["isp"] != "rostelecom" || !kept() {
+		t.Fatalf("a report without a domestic answer relabelled the checker: %v kept=%v", l, kept())
+	}
+	if n := probeView(h, "chk"); n == nil || n.Country != "ru" || n.Via == nil || n.Via.Country != "kz" {
+		t.Fatalf("view %+v", n)
+	}
+
+	// An untied report (its global answer is not where the hub sees it
+	// connect from) keeps the home too, and shows its domestic answer.
+	beeline := geoip.Network{IP: netip.MustParseAddr("192.0.2.90"), Country: "ru", ASN: "as3216", Org: "Beeline"}
+	h.mu.Lock()
+	p.hello.PublicIPs = []proto.PublicIP{{IP: "192.0.2.90", Group: proto.PublicIPLocal}, {IP: "198.51.100.9", Group: proto.PublicIPGlobal}}
+	h.mu.Unlock()
+	h.SetSplitNetwork("chk", kz, beeline, h2Net())
+	if l := probeLabels(h, "chk"); l["country"] != "ru" || l["isp"] != "rostelecom" || !kept() {
+		t.Fatalf("an untied report relabelled the checker: %v", l)
+	}
+	if n := probeView(h, "chk"); n == nil || n.ISP != "rostelecom" || n.Hint == nil || n.Hint.ISP != "beeline" {
+		t.Fatalf("view after an untied report %+v", n)
+	}
+
+	// No longer trusted: labelled by what the hub sees again.
+	h.mu.Lock()
+	cfg := h.cfg.Clone()
+	h.mu.Unlock()
+	cfg.Probes[0].Trusted = false
+	if err := h.Apply(cfg); err != nil {
+		t.Fatal(err)
+	}
+	h.SetNetwork("chk", kz)
+	if l := probeLabels(h, "chk"); l["country"] != "kz" {
+		t.Fatalf("an untrusted checker kept a home it cannot prove: %v", l)
+	}
+}
+
 // A volunteer reports its domestic answer itself: an untrusted checker could
 // pick its own labels by lying. Its home network is only shown as a hint;
 // the labels come from where the hub sees it, and nothing is reassigned.
@@ -3547,6 +3610,12 @@ func TestPublicAddrsMessage(t *testing.T) {
 	}
 	if n := len(h.PublicIPs("chk")); n != proto.MaxPublicIPs {
 		t.Fatalf("kept %d answers", n)
+	}
+	h.publicAddrs("chk", ac, many[:1]) // a second message on one connection
+	select {
+	case c := <-got:
+		t.Fatalf("a second public_addrs on one connection was looked up: %+v", c)
+	case <-time.After(100 * time.Millisecond):
 	}
 	h.publicAddrs("chk", &agentConn{}, many[:1]) // an older connection
 	select {

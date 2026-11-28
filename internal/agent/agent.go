@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -118,9 +119,14 @@ type Agent struct {
 	srcOK string // last address the hub was reached from, for the log
 	pub   publicIP
 	// localIP: the hub said this agent is a checker (Assign.LocalIP), so the
-	// domestic services are asked too.
-	localIP atomic.Bool
-	local   func() []string
+	// domestic services are asked too. helloLocal: the hub has a domestic
+	// answer from this connection (in the hello or a public_addrs); chasing:
+	// chaseLocal is asking for one, every localRetry.
+	localIP    atomic.Bool
+	helloLocal atomic.Bool
+	chasing    atomic.Bool
+	localRetry time.Duration
+	local      func() []string
 
 	updating    atomic.Bool   // an update is being installed (or was, and the restart is due)
 	marked      atomic.Bool   // connected marker written
@@ -137,7 +143,8 @@ func New(ctx context.Context, cfg Config, log *slog.Logger) *Agent {
 	if cfg.MetricsInterval == 0 {
 		cfg.MetricsInterval = 15 * time.Second
 	}
-	a := &Agent{cfg: cfg, log: log, notify: make(chan struct{}, 1), liveSet: make(chan struct{}, 1), out: make(chan []byte, 16), runs: make(chan struct{}, maxRuns), restart: make(chan struct{})}
+	a := &Agent{cfg: cfg, log: log, notify: make(chan struct{}, 1), liveSet: make(chan struct{}, 1), out: make(chan []byte, 16), runs: make(chan struct{}, maxRuns), restart: make(chan struct{}),
+		localRetry: publicIPRetry}
 	a.runner = runner.New(ctx, log, a.enqueue)
 	a.runner.Deny(cfg.DenyTypes)
 	if cfg.MetricsInterval > 0 {
@@ -156,17 +163,20 @@ func New(ctx context.Context, cfg Config, log *slog.Logger) *Agent {
 // the hello: a split checker is not relabelled by its VPN exit and back.
 const checkerMarker = "checker"
 
-// rememberChecker writes or removes checkerMarker.
+// rememberChecker writes or removes checkerMarker, when it changes.
 func (a *Agent) rememberChecker(on bool) {
 	if a.cfg.StateDir == "" {
 		return
 	}
 	path := filepath.Join(a.cfg.StateDir, checkerMarker)
-	var err error
-	if on {
+	_, err := os.Stat(path)
+	switch there := err == nil; {
+	case on && !there:
 		err = os.WriteFile(path, nil, 0o600)
-	} else if err = os.Remove(path); os.IsNotExist(err) {
-		err = nil
+	case !on && there:
+		err = os.Remove(path)
+	default:
+		err = nil // already so
 	}
 	if err != nil {
 		a.log.Warn("cannot record whether this agent is a checker", "err", err)
@@ -380,6 +390,7 @@ func (a *Agent) session(ctx context.Context) error {
 		host, _ = os.Hostname()
 	}
 	pub, pubs := a.pub.get(ctx, client, a.cfg.PublicIPURLs, a.localIPURLs())
+	a.helloLocal.Store(hasLocal(pubs))
 	hello, _ := proto.Encode(proto.TypeHello, proto.Hello{
 		Proto: proto.Version, Version: version.Version, Hostname: host, OS: runtime.GOOS, Arch: runtime.GOARCH,
 		Launcher: a.cfg.Launcher, PublicIP: pub, PublicIPs: pubs,
@@ -461,9 +472,9 @@ func (a *Agent) readLoop(ctx context.Context, conn *websocket.Conn, client *http
 			if was := a.localIP.Swap(want); was != want || !markerSynced {
 				markerSynced = true
 				a.rememberChecker(want)
-				if want && !was {
-					go a.sendPublicAddrs(ctx, client) // the hello went out without them
-				}
+			}
+			if want && !a.helloLocal.Load() {
+				a.chaseLocal(ctx, client) // the hello went out without a domestic answer
 			}
 			a.log.Info("assignment received", "probe", as.Probe, "checks", len(as.Checks))
 		case proto.TypeLive:
@@ -495,19 +506,46 @@ func (a *Agent) localIPURLs() []string {
 	return a.cfg.LocalIPURLs
 }
 
-// sendPublicAddrs asks every service again, domestic ones included, and
-// tells the hub what they answered.
-func (a *Agent) sendPublicAddrs(ctx context.Context, client *http.Client) {
-	a.pub.expire()
-	_, all := a.pub.get(ctx, client, a.cfg.PublicIPURLs, a.localIPURLs())
-	msg, err := proto.Encode(proto.TypePublicAddrs, proto.PublicAddrs{IPs: all})
-	if err != nil {
+// chaseLocal asks every service again, domestic ones included, every
+// localRetry until a domestic one answers, and then tells the hub what they
+// answered (public_addrs). One chase at a time; it stops when the agent is
+// no longer a checker.
+func (a *Agent) chaseLocal(ctx context.Context, client *http.Client) {
+	if !a.chasing.CompareAndSwap(false, true) {
 		return
 	}
-	select {
-	case a.out <- msg:
-	case <-ctx.Done():
-	}
+	go func() {
+		defer a.chasing.Store(false)
+		for {
+			a.pub.expire()
+			_, all := a.pub.get(ctx, client, a.cfg.PublicIPURLs, a.localIPURLs())
+			if !a.localIP.Load() {
+				return
+			}
+			if hasLocal(all) {
+				msg, err := proto.Encode(proto.TypePublicAddrs, proto.PublicAddrs{IPs: all})
+				if err != nil {
+					return
+				}
+				select {
+				case a.out <- msg:
+					a.helloLocal.Store(true)
+				case <-ctx.Done():
+				}
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(a.localRetry):
+			}
+		}
+	}()
+}
+
+// hasLocal says ips has a domestic answer.
+func hasLocal(ips []proto.PublicIP) bool {
+	return slices.ContainsFunc(ips, func(p proto.PublicIP) bool { return p.Group == proto.PublicIPLocal })
 }
 
 // markConnected tells the launcher this version reached the hub and got

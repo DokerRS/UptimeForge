@@ -53,6 +53,9 @@ type agentConn struct {
 	assign chan []byte // capacity 1: only the newest assignment matters
 	out    chan []byte // other hub -> agent messages
 	cancel context.CancelFunc
+	// addrsTaken: the agent's public_addrs was taken (once per connection).
+	// Guarded by h.mu.
+	addrsTaken bool
 }
 
 func (c *agentConn) send(msg []byte) bool {

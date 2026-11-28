@@ -980,7 +980,8 @@ func TestSameNetworkIsNotSplit(t *testing.T) {
 		{v6, []proto.PublicIP{local("203.0.113.7"), global("2001:db8::7"), global("198.51.100.9")}, "ru", "es"}, // dual-stack
 		{es, []proto.PublicIP{local("203.0.113.7"), global("198.51.100.9"), global("2001:db8::7")}, "ru", "es"},
 		{es, []proto.PublicIP{local("198.51.100.9"), global("198.51.100.9")}, "es", ""},
-		{es, []proto.PublicIP{local("203.0.113.7")}, "ru", "es"}, // no global answers: the hub's address
+		{es, []proto.PublicIP{local("203.0.113.7")}, "ru", "es"},   // no global answers: the hub's address
+		{es, []proto.PublicIP{global("198.51.100.9")}, "ru", "es"}, // no domestic answer: the verified home sticks
 		{v4, nil, "ru", ""},
 	} {
 		a.lookupAgent(ctx, "home", step.ip, step.others)

@@ -111,6 +111,9 @@ func (h *Hub) SetNetwork(probeID string, n geoip.Network) {
 	if p.addr.IsValid() && n.IP.IsValid() && n.IP != p.addr {
 		return
 	}
+	if h.keepHome(probeID, p, n, geoip.Network{}) {
+		return
+	}
 	h.setNetwork(probeID, p, n, nil)
 }
 
@@ -148,13 +151,41 @@ func (h *Hub) SetSplitNetwork(probeID string, seen, local, via geoip.Network) {
 		if via.IP.IsValid() {
 			v = p.view(via, now)
 		}
+		home := local
+		p.home = &home
 		h.setNetwork(probeID, p, local, v)
+	case h.keepHome(probeID, p, seen, local):
 	default:
 		h.setNetwork(probeID, p, seen, nil)
 		if TwoNetworks(local, seen) {
 			p.network.Hint = p.view(local, now)
 		}
 	}
+}
+
+// keepHome keeps a trusted checker on its verified home network when a
+// report cannot say otherwise (no domestic answer, or one not tied to the
+// connection): the labels stay, so nothing is reassigned or dropped, and
+// only the view follows: seen as via when it is another network, local as a
+// hint when it is. False for anyone without a home; an untrusted checker
+// loses it. Callers hold h.mu.
+func (h *Hub) keepHome(probeID string, p *probe, seen, local geoip.Network) bool {
+	if !p.cfg.Checker() || !p.cfg.Trusted {
+		p.home = nil
+	}
+	if p.home == nil {
+		return false
+	}
+	now := time.Now()
+	var via *NetworkView
+	if TwoNetworks(*p.home, seen) {
+		via = p.view(seen, now)
+	}
+	h.setNetwork(probeID, p, *p.home, via)
+	if local.IP.IsValid() && TwoNetworks(local, *p.home) {
+		p.network.Hint = p.view(local, now)
+	}
+	return true
 }
 
 // tiedToConn says the agent's report can be tied to its connection: one of
@@ -191,14 +222,16 @@ func capPublicIPs(ips []proto.PublicIP) []proto.PublicIP {
 }
 
 // publicAddrs takes the answers an agent sent after its hello (it learnt it
-// is a checker) over connection ac, and has its network looked up again.
+// is a checker, or its domestic services answered late) over connection ac,
+// once per connection, and has its network looked up again.
 func (h *Hub) publicAddrs(probeID string, ac *agentConn, ips []proto.PublicIP) {
 	h.mu.Lock()
 	p := h.probes[probeID]
-	if p == nil || p.conn != ac {
+	if p == nil || p.conn != ac || ac.addrsTaken {
 		h.mu.Unlock()
 		return
 	}
+	ac.addrsTaken = true // one per connection: a lookup each is enough
 	p.hello.PublicIPs = capPublicIPs(ips)
 	addr, others := p.addr, slices.Clone(p.hello.PublicIPs)
 	h.mu.Unlock()
