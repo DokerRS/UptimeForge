@@ -63,7 +63,7 @@ function CreateToken({ opened, onClose, onMade }: { opened: boolean; onClose: ()
     if (!name.trim()) return;
     create.mutate(
       { name: name.trim(), points, concurrent: Number(concurrent) || 3, per_hour: Number(perHour) || 60, secrets },
-      { onSuccess: (m) => { close(); onMade(m); }, onError: notifyError },
+      { onSuccess: (m) => { onMade(m); create.reset(); close(); }, onError: notifyError },
     );
   };
   return (

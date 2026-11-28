@@ -47,7 +47,7 @@ curl -s -H "Authorization: Bearer $TOKEN" $HUB/api/v1/public/locations
   "locations": [
     {"id": "p_Qk3x9mB2vT7aLw1Z", "kind": "checker", "country": "RU", "asn": "AS12389",
      "isp": "Rostelecom", "region": "Moscow", "secrets": true, "online": true,
-     "via": {"country": "ES", "asn": "AS57169", "org": "h2nexus", "at": "2026-11-28T09:12:44Z"}},
+     "via": {"country": "ES", "asn": "AS57169", "org": "h2nexus", "isp": "h2nexus", "at": "2026-11-28T09:12:44Z"}},
     {"id": "p_f0Lr2YcN8uQd4HsE", "kind": "checker", "country": "DE", "asn": "AS24940",
      "isp": "Hetzner", "secrets": false, "online": true}
   ]
@@ -59,15 +59,15 @@ curl -s -H "Authorization: Bearer $TOKEN" $HUB/api/v1/public/locations
 | `id` | The location id to pass to `/checks`. Opaque and stable; it does not reveal the agent. |
 | `kind` | `checker` (a checker agent) or `hub` (the hub's own probe, `checkers+hub` tokens only). |
 | `country`, `asn`, `isp`, `region` | Where the point is. `region` is optional. |
-| `via` | Present when the agent's router sends its foreign traffic through a VPN: the network that foreign services see (country, ASN, org), without any address. `country`/`asn`/`isp` above are the agent's home network. In the UI this reads "Rostelecom, abroad via h2nexus". |
+| `via` | Present when the agent's router sends its foreign traffic through a VPN: the network that foreign services see (country, ASN, org, ISP and the time it was seen in `at`), without any address. `country`/`asn`/`isp` above are the agent's home network. In the UI this reads "Rostelecom, abroad via h2nexus". |
 | `secrets` | The point may run checks that carry secrets. Only trusted checkers and the hub do. |
 | `online` | The point is connected now. Offline points are listed but are skipped by `"all"`. |
 
-The list is sorted by country, then operator.
+The list is sorted by country, then `isp`, then `id`.
 
 ## `POST /api/v1/public/detect`
 
-Says what a target is and which online points could run it, without running anything. It does not count against the limits.
+Says what a target is and which online points could run it, without running anything. It does not count against the limits. It checks the form of the target only: **no address or DNS check is made**, so a private target may list locations here and still be refused by `/checks`. Call `/checks` to find out.
 
 ```sh
 curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
@@ -89,8 +89,8 @@ Body (JSON, at most 16 KiB):
 {"target": "https://example.com/", "locations": "all"}
 ```
 
-- `target`: what to check. The hub works the type out from it: a share link (`vless://`, `vmess://`, `trojan://`, `ss://`, `hy2://`), an `http(s)://` URL, a `tg://proxy` link (MTProxy) or `host:port` (TCP).
-- `locations`: `"all"` (the default when left out) for every online point the token sees that can run the check, or a list of location ids. Each id of a list must be a point the token sees; an unknown id, or a point that may not carry secrets when the check does, is `400`. Offline points named in a list are answered `offline`.
+- `target`: what to check. The hub works the type out from it: a share link (`vless://`, `vmess://`, `trojan://`, `ss://`), an `http(s)://` URL, a `tg://proxy` link (MTProxy) or `host:port` (TCP).
+- `locations`: `"all"` (the default when left out) for every online point the token sees that can run the check, or a list of location ids. Each id of a list must be a point the token sees; an unknown id, or a point that may not carry secrets when the check does, is `400`. Offline points named in a list are answered `offline`. When no point is left to run the check (none online, none allowed to carry its secrets), the answer is `400` with `no location can run this check now`.
 
 ```sh
 curl -sN -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
@@ -101,7 +101,7 @@ The answer is `200` with `Content-Type: application/x-ndjson`: one JSON object p
 
 ```
 {"check":{"type":"http","display":"https://example.com/"},"locations":["p_Qk3x9mB2vT7aLw1Z","p_f0Lr2YcN8uQd4HsE"]}
-{"location":"p_f0Lr2YcN8uQd4HsE","status":"ok","ms":87,"reason":"HTTP 200"}
+{"location":"p_f0Lr2YcN8uQd4HsE","status":"up","ms":87,"reason":""}
 {"location":"p_Qk3x9mB2vT7aLw1Z","status":"down","reason":"timeout","detail":"Get \"https://example.com/\": context deadline exceeded"}
 {"done":true}
 ```
@@ -109,9 +109,9 @@ The answer is `200` with `Content-Type: application/x-ndjson`: one JSON object p
 1. **Header**: `check.type` and `check.display` (the target without any login or token; for a VPN link, the protocol and endpoint only), and `locations`, the ids that will answer.
 2. **One line per point**, in the order they answer:
    - `location`: the id.
-   - `status`: `ok`, `partial`, `blocked` or `down`.
+   - `status`: `up` or `down`.
    - `ms`: latency in milliseconds; absent when there is none.
-   - `reason`: a short outcome ("HTTP 200", "timeout", ...). When the point gave no answer it is `offline`, `timeout` or `unavailable`.
+   - `reason`: a short outcome, empty for a plain success ("timeout", "refused", "tls", ...). When the point gave no answer it is `offline`, `timeout` or `unavailable`.
    - `detail`: optional, a short error text (at most 120 characters). The target's secrets and the checker's own address are removed from it.
 3. **`{"done":true}`** ends a run. If the stream ends without it, the run was cut short.
 
@@ -130,7 +130,7 @@ Retry-After: 2
 - `concurrent`: runs of this token going at once. `Retry-After` is 2.
 - `per_hour`: runs started in the last hour. `Retry-After` is the time until the oldest of them leaves the hour.
 
-A run counts when it passes the target check below. The counters are kept in the hub's memory; a hub restart forgets the hour.
+The limits are checked after the body, the target's form and the locations are validated, but **before** the target's address is checked (see [Refused targets](#refused-targets)). So a run refused for its address still takes one `per_hour` slot while it is refused, and a client over its limit gets `429` rather than `400` for such a target. The counters are kept in the hub's memory; a hub restart forgets the hour.
 
 ## Refused targets
 
@@ -142,7 +142,12 @@ A target that would make a check point connect somewhere private is `400`:
 
 ### Refused types
 
-These check types are not available through the API: `real-browser` (a browser loads whatever the page asks for, which cannot be confined), `hysteria` (hy2:// links and Hysteria transports), `docker`, `system-service`, `pm2`, `tailscale-ping` (they look at the checker's own machine or tailnet), `push` and `manual` (they have no target), and subscriptions (a subscription URL is many checks; pass one config at a time).
+The `target` string can only describe four kinds of check: HTTP(S), a VPN share link (Xray), MTProxy and TCP. These types are refused for public runs and cannot be asked for: `real-browser` (a browser loads whatever the page asks for, which cannot be confined), `docker`, `system-service`, `pm2`, `tailscale-ping` (they look at the checker's own machine or tailnet), `push` and `manual` (they have no target). Of what a target string can express, two are refused:
+
+- **Hysteria** (`hy2://` and `hysteria2://` links, or a Hysteria transport): `400` with `target host could not be determined`. Hysteria keeps one QUIC client per server for the whole checker process, which a public run could share with the owner's checks.
+- **Subscriptions** are not a target type: a subscription URL is read as an ordinary `http(s)` URL and checked as a web page. Pass one config at a time.
+
+A target that is not understood at all (a link of another kind, a `tg://` link that is not MTProxy, text that is not `host:port`) is `400` with `target not understood: send a share link (vless://, vmess://, trojan://, ss://, hy2://), an http(s) URL, a tg://proxy link or host:port`; that message lists `hy2://` but a Hysteria link is refused as above.
 
 ## Secrets
 
