@@ -3,13 +3,16 @@ package hub
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/wh3r3ar3you/uptimeforge/internal/checks"
 	"github.com/wh3r3ar3you/uptimeforge/internal/model"
 	"github.com/wh3r3ar3you/uptimeforge/internal/proto"
+	"github.com/wh3r3ar3you/uptimeforge/internal/runner"
 )
 
 func newID() string {
@@ -178,11 +181,45 @@ type RunOutcome struct {
 // that carries secrets.
 const errNeedsTrusted = "needs a trusted agent: the check carries secrets"
 
+// RunOptions are how a run was asked for. Public marks a run for the public
+// API (not sent to agents yet).
+type RunOptions struct {
+	Public bool
+}
+
 // RunOnce runs spec right now on the given probes and waits for every
 // answer: the "check this config from there" tool. No probes means every
 // probe but the checkers, which take part only when picked by id. An
-// untrusted checker is not sent a spec that carries secrets.
+// untrusted checker is not sent a spec that carries secrets. The outcomes
+// come in the order the probes were given (see RunStream).
 func (h *Hub) RunOnce(ctx context.Context, spec checks.Spec, probeIDs []string) []RunOutcome {
+	type indexed struct {
+		i   int
+		out RunOutcome
+	}
+	var got []indexed
+	h.runStream(ctx, spec, probeIDs, RunOptions{}, func(i int, o RunOutcome) { got = append(got, indexed{i, o}) })
+	slices.SortFunc(got, func(a, b indexed) int { return a.i - b.i })
+	out := make([]RunOutcome, len(got))
+	for k, g := range got {
+		out[k] = g.out
+	}
+	return out
+}
+
+// RunStream is RunOnce that reports each probe as it answers: each is called
+// once for every probe of probeIDs that exists (an offline one, or an
+// untrusted checker refused a secret, at once), never concurrently. It
+// returns when all have answered, or when ctx ends: the ones still out are
+// then reported with the error "timeout" (or the context's error).
+func (h *Hub) RunStream(ctx context.Context, spec checks.Spec, probeIDs []string, opts RunOptions, each func(RunOutcome)) {
+	h.runStream(ctx, spec, probeIDs, opts, func(_ int, o RunOutcome) { each(o) })
+}
+
+// runStream is RunStream with each told the outcome's place among the
+// probes that exist.
+func (h *Hub) runStream(ctx context.Context, spec checks.Spec, probeIDs []string, opts RunOptions, each func(int, RunOutcome)) {
+	_ = opts.Public // carried for the agents, which do not get it yet
 	if spec.ID == "" {
 		spec.ID = "_run"
 	}
@@ -203,8 +240,9 @@ func (h *Hub) RunOnce(ctx context.Context, spec checks.Spec, probeIDs []string) 
 		}
 	}
 	type target struct {
-		out RunOutcome
-		run func() (checks.Result, error)
+		out    RunOutcome
+		runner *runner.Runner
+		conn   *agentConn
 	}
 	var targets []target
 	secret := checks.CarriesSecrets(&spec)
@@ -220,11 +258,9 @@ func (h *Hub) RunOnce(ctx context.Context, spec checks.Spec, probeIDs []string) 
 			t.out.Result = &checks.Result{CheckID: spec.ID, Status: checks.Down, Reason: "unavailable", At: time.Now(),
 				Error: errNeedsTrusted}
 		case p.runner != nil:
-			r := p.runner
-			t.run = func() (checks.Result, error) { return r.RunOnce(ctx, spec), nil }
+			t.runner = p.runner
 		case p.conn != nil:
-			conn := p.conn
-			t.run = func() (checks.Result, error) { return h.runOnAgent(ctx, conn, spec) }
+			t.conn = p.conn
 		default:
 			t.out.Error = "offline"
 		}
@@ -232,55 +268,117 @@ func (h *Hub) RunOnce(ctx context.Context, spec checks.Spec, probeIDs []string) 
 	}
 	h.mu.Unlock()
 
-	out := make([]RunOutcome, len(targets))
-	done := make(chan struct{})
+	// Every request goes out before anything is reported, so a slow each
+	// delays no probe; a request to an agent is sent here, not later.
+	type answer struct {
+		i   int
+		out RunOutcome
+	}
+	answers := make(chan answer, len(targets))
+	open := make([]bool, len(targets)) // still waiting for an answer
+	left := 0
+	var now []int
 	for i, t := range targets {
-		out[i] = t.out
-		if t.run == nil {
+		o := t.out
+		switch {
+		case t.runner != nil:
+			r := t.runner
+			go func() {
+				res := r.RunOnce(ctx, spec)
+				o.Result = &res
+				answers <- answer{i, o}
+			}()
+		case t.conn != nil:
+			wait, err := h.sendRun(t.conn, spec)
+			if err != nil {
+				targets[i].out.Error = err.Error()
+				now = append(now, i)
+				continue
+			}
+			go func() {
+				res, err := wait(ctx)
+				if err != nil {
+					o.Error = err.Error()
+				} else {
+					o.Result = &res
+				}
+				answers <- answer{i, o}
+			}()
+		default:
+			now = append(now, i)
 			continue
 		}
-		go func(i int, run func() (checks.Result, error)) {
-			defer func() { done <- struct{}{} }()
-			res, err := run()
-			if err != nil {
-				out[i].Error = err.Error()
-				return
-			}
-			out[i].Result = &res
-		}(i, t.run)
+		open[i] = true
+		left++
 	}
-	for _, t := range targets {
-		if t.run != nil {
-			<-done
+	for _, i := range now {
+		each(i, targets[i].out)
+	}
+	report := func(a answer) {
+		open[a.i] = false
+		left--
+		each(a.i, a.out)
+	}
+	for left > 0 {
+		select {
+		case a := <-answers:
+			report(a)
+		case <-ctx.Done():
+			for drained := false; !drained; { // what already came is reported as it came
+				select {
+				case a := <-answers:
+					report(a)
+				default:
+					drained = true
+				}
+			}
+			reason := "timeout"
+			if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				reason = ctx.Err().Error()
+			}
+			for i, waiting := range open {
+				if waiting {
+					o := targets[i].out
+					o.Error = reason
+					each(i, o)
+				}
+			}
+			return
 		}
 	}
-	return out
 }
 
-func (h *Hub) runOnAgent(ctx context.Context, conn *agentConn, spec checks.Spec) (checks.Result, error) {
+// sendRun asks an agent to run spec now and returns how to wait for its
+// answer.
+func (h *Hub) sendRun(conn *agentConn, spec checks.Spec) (wait func(context.Context) (checks.Result, error), err error) {
 	id := newID()
 	ch := make(chan checks.Result, 1)
 	h.pmu.Lock()
 	h.pending[id] = ch
 	h.pmu.Unlock()
-	defer func() {
+	forget := func() {
 		h.pmu.Lock()
 		delete(h.pending, id)
 		h.pmu.Unlock()
-	}()
+	}
 	msg, err := proto.Encode(proto.TypeRun, proto.Run{ID: id, Spec: spec})
 	if err != nil {
-		return checks.Result{}, err
+		forget()
+		return nil, err
 	}
 	if !conn.send(msg) {
-		return checks.Result{}, fmt.Errorf("agent is busy")
+		forget()
+		return nil, fmt.Errorf("agent is busy")
 	}
-	select {
-	case r := <-ch:
-		return r, nil
-	case <-ctx.Done():
-		return checks.Result{}, fmt.Errorf("no answer from the agent")
-	}
+	return func(ctx context.Context) (checks.Result, error) {
+		defer forget()
+		select {
+		case r := <-ch:
+			return r, nil
+		case <-ctx.Done():
+			return checks.Result{}, fmt.Errorf("no answer from the agent")
+		}
+	}, nil
 }
 
 func (h *Hub) runResult(rr proto.RunResult) {

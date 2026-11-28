@@ -5310,3 +5310,294 @@ func TestRemnawaveTrialsValidation(t *testing.T) {
 		t.Fatalf("interval 30s: %v", err)
 	}
 }
+
+// locHub has every kind of probe a location list must tell apart: the hub's
+// own, a server of ours, a proxy probe, and three checkers (one trusted and
+// connected, one untrusted and connected, one offline).
+func locHub(t *testing.T) *Hub {
+	t.Helper()
+	cfg := &Config{DataDir: t.TempDir(), Baseline: []checks.Spec{},
+		Probes: []ProbeConfig{
+			{ID: "hub-own", Name: "Hub Itself", Local: true, Labels: map[string]string{"country": "nl", "asn": "as60781", "isp": "leaseweb"}},
+			{ID: "srv-secret", Name: "Secret Server", Token: "token-srv-0123456789", Probing: true, Labels: map[string]string{"country": "de"}},
+			{ID: "px-proxy", Name: "Proxy Point", Via: "socks5://127.0.0.1:1080", Labels: map[string]string{"country": "fi"}},
+			{ID: "chk-vasya", Name: "Vasya Home", Token: "token-chk-0123456789", Role: RoleChecker, Trusted: true,
+				Labels: map[string]string{"country": "ru", "asn": "as12389", "isp": "rostelecom", "region": "Москва"}},
+			{ID: "chk-petya", Name: "Petya Flat", Token: "token-pet-0123456789", Role: RoleChecker,
+				Labels: map[string]string{"country": "ru", "asn": "as8359", "isp": "mts"}},
+			{ID: "chk-anna", Name: "Anna Dacha", Token: "token-ann-0123456789", Role: RoleChecker,
+				Labels: map[string]string{"country": "kz", "asn": "as9198", "isp": "kazakhtelecom"}},
+		}}
+	h, err := New(cfg, quietLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+// connectFake gives a probe a fake agent connection and returns what the hub
+// sends to it.
+func connectFake(h *Hub, id string) chan []byte {
+	out := make(chan []byte, 16)
+	h.mu.Lock()
+	h.probes[id].conn = &agentConn{assign: make(chan []byte, 1), out: out}
+	h.mu.Unlock()
+	return out
+}
+
+// answerRun plays the agent: it takes the run request the hub sent and
+// answers it with status.
+func answerRun(t *testing.T, h *Hub, out chan []byte, status checks.Status) {
+	t.Helper()
+	var msg []byte
+	select {
+	case msg = <-out:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no run request reached the agent")
+	}
+	var env proto.Envelope
+	var run proto.Run
+	if err := json.Unmarshal(msg, &env); err != nil || env.Type != proto.TypeRun {
+		t.Fatalf("not a run request: %s (%v)", msg, err)
+	}
+	if err := json.Unmarshal(env.Data, &run); err != nil {
+		t.Fatal(err)
+	}
+	h.runResult(proto.RunResult{ID: run.ID, Result: checks.Result{CheckID: run.Spec.ID, Status: status, At: time.Now()}})
+}
+
+// The public API lists check points without telling whose they are: only
+// checkers (and the hub when asked), never our servers or proxy probes, and
+// no probe id or name in what goes out.
+func TestLocationsHideServersAndNames(t *testing.T) {
+	h := locHub(t)
+	connectFake(h, "chk-vasya")
+	connectFake(h, "chk-petya")
+	connectFake(h, "srv-secret")
+	key := []byte("0123456789abcdef0123456789abcdef")
+
+	locs := h.Locations(key, false)
+	type row struct {
+		kind, country, asn, isp, region string
+		secrets, online                 bool
+	}
+	var got []row
+	for _, l := range locs {
+		got = append(got, row{l.Kind, l.Country, l.ASN, l.ISP, l.Region, l.Secrets, l.Online})
+		if !strings.HasPrefix(l.ID, "p_") || len(l.ID) != 18 {
+			t.Fatalf("location id %q: want p_ and 16 characters", l.ID)
+		}
+		if l.Via != nil {
+			t.Fatalf("via is not filled yet: %+v", l.Via)
+		}
+	}
+	want := []row{
+		{"checker", "kz", "as9198", "kazakhtelecom", "", false, false},
+		{"checker", "ru", "as8359", "mts", "", false, true},
+		{"checker", "ru", "as12389", "rostelecom", "Москва", true, true},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("checkers only, by country and isp:\n got %+v\nwant %+v", got, want)
+	}
+
+	all := h.Locations(key, true)
+	if len(all) != 4 {
+		t.Fatalf("with the hub: %d locations, want 4: %+v", len(all), all)
+	}
+	var hub *Location
+	for i := range all {
+		if all[i].Kind == "hub" {
+			hub = &all[i]
+		}
+	}
+	if hub == nil || hub.Country != "nl" || hub.ISP != "leaseweb" || !hub.Secrets {
+		t.Fatalf("the hub's own point: %+v", hub)
+	}
+	if all[0].Country != "kz" || all[1].Country != "nl" {
+		t.Fatalf("the hub sorts with the rest by country: %+v", all)
+	}
+
+	b, err := json.Marshal(all)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"hub-own", "Hub Itself", "srv-secret", "Secret Server", "px-proxy", "Proxy Point",
+		"chk-vasya", "Vasya", "chk-petya", "Petya", "chk-anna", "Anna", `"probe"`, `"name"`, `"via"`} {
+		if strings.Contains(string(b), secret) {
+			t.Fatalf("locations JSON gives away %q: %s", secret, b)
+		}
+	}
+
+	// Ids resolve back to the probe, but only for points that are listed.
+	for _, l := range all {
+		if p, ok := h.ProbeOfLocation(key, l.ID); !ok || p == "" {
+			t.Fatalf("listed location %s does not resolve", l.ID)
+		}
+	}
+	if p, ok := h.ProbeOfLocation(key, locationID(key, "chk-vasya")); !ok || p != "chk-vasya" {
+		t.Fatalf("checker resolves to %q %v", p, ok)
+	}
+	if p, ok := h.ProbeOfLocation(key, locationID(key, "hub-own")); !ok || p != "hub-own" {
+		t.Fatalf("hub resolves to %q %v", p, ok)
+	}
+	for _, id := range []string{locationID(key, "srv-secret"), locationID(key, "px-proxy"), "p_nonexistent0000", "", "chk-vasya"} {
+		if p, ok := h.ProbeOfLocation(key, id); ok {
+			t.Fatalf("unlisted id %q resolved to %q", id, p)
+		}
+	}
+}
+
+// A location id is the same as long as the key is, and another key gives
+// another id: a client can keep ids, and they tell nothing about the probe.
+func TestLocationIDsStable(t *testing.T) {
+	h := locHub(t)
+	keyA := []byte("0123456789abcdef0123456789abcdef")
+	keyB := []byte("fedcba9876543210fedcba9876543210")
+	ids := func(key []byte) []string {
+		var out []string
+		for _, l := range h.Locations(key, true) {
+			out = append(out, l.ID)
+		}
+		slices.Sort(out)
+		return out
+	}
+	a1, a2, b := ids(keyA), ids(keyA), ids(keyB)
+	if len(a1) != 4 || !slices.Equal(a1, a2) {
+		t.Fatalf("same key, different ids: %v / %v", a1, a2)
+	}
+	for _, id := range b {
+		if slices.Contains(a1, id) {
+			t.Fatalf("id %s is the same under another key", id)
+		}
+	}
+	if locationID(keyA, "chk-vasya") == locationID(keyA, "chk-petya") {
+		t.Fatal("two probes share an id")
+	}
+}
+
+// A streamed run reports each probe once, as it answers: the offline one at
+// once, then the fast agent before the slow one. The callback is never run
+// concurrently, and a probe that never answers is reported when the context
+// ends.
+func TestRunStreamEachOnce(t *testing.T) {
+	h := locHub(t)
+	vasya := connectFake(h, "chk-vasya")
+	petya := connectFake(h, "chk-petya")
+	plain := checks.Spec{Type: "tcp", TCP: &checks.TCPParams{Address: "10.0.0.1:443"}}
+
+	var mu sync.Mutex
+	var order []string
+	outcomes := map[string]RunOutcome{}
+	var inside atomic.Int32
+	got := make(chan string, 8)
+	each := func(o RunOutcome) {
+		if inside.Add(1) != 1 {
+			t.Error("each was called concurrently")
+		}
+		time.Sleep(5 * time.Millisecond) // widen the window for an overlap
+		mu.Lock()
+		order = append(order, o.Probe)
+		outcomes[o.Probe] = o
+		mu.Unlock()
+		inside.Add(-1)
+		got <- o.Probe
+	}
+	wait := func(want string) {
+		t.Helper()
+		select {
+		case p := <-got:
+			if p != want {
+				t.Fatalf("answer from %s, want %s first", p, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no answer from %s", want)
+		}
+	}
+
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		h.RunStream(context.Background(), plain, []string{"chk-vasya", "chk-anna", "chk-petya", "no-such"}, RunOptions{Public: true}, each)
+	}()
+	wait("chk-anna") // offline: reported straight away
+	answerRun(t, h, petya, checks.Up)
+	wait("chk-petya") // the fast one does not wait for the slow one
+	select {
+	case <-returned:
+		t.Fatal("RunStream returned before every probe answered")
+	default:
+	}
+	answerRun(t, h, vasya, checks.Down)
+	wait("chk-vasya")
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("RunStream did not return after the last answer")
+	}
+	mu.Lock()
+	if !slices.Equal(order, []string{"chk-anna", "chk-petya", "chk-vasya"}) {
+		t.Fatalf("each called for %v", order)
+	}
+	if o := outcomes["chk-anna"]; o.Error != "offline" || o.Result != nil {
+		t.Fatalf("offline checker: %+v", o)
+	}
+	if o := outcomes["chk-petya"]; o.Result == nil || o.Result.Status != checks.Up {
+		t.Fatalf("petya: %+v", o)
+	}
+	if o := outcomes["chk-vasya"]; o.Result == nil || o.Result.Status != checks.Down {
+		t.Fatalf("vasya: %+v", o)
+	}
+	mu.Unlock()
+
+	// An agent that never answers is reported once the context ends.
+	ctx, cancel := context.WithCancel(context.Background())
+	var late []RunOutcome
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.RunStream(ctx, plain, []string{"chk-vasya"}, RunOptions{}, func(o RunOutcome) { late = append(late, o) })
+	}()
+	<-vasya // the request went out; nobody answers it
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("RunStream did not return when the context ended")
+	}
+	if len(late) != 1 || late[0].Probe != "chk-vasya" || late[0].Error == "" || late[0].Result != nil {
+		t.Fatalf("unanswered probe: %+v", late)
+	}
+}
+
+// RunOnce still answers in the order the probes were asked for, whatever
+// order they answer in.
+func TestRunOnceOrderUnchanged(t *testing.T) {
+	h := locHub(t)
+	vasya := connectFake(h, "chk-vasya")
+	petya := connectFake(h, "chk-petya")
+	plain := checks.Spec{Type: "tcp", TCP: &checks.TCPParams{Address: "10.0.0.1:443"}}
+
+	res := make(chan []RunOutcome, 1)
+	go func() {
+		res <- h.RunOnce(context.Background(), plain, []string{"chk-petya", "chk-anna", "no-such", "chk-vasya"})
+	}()
+	answerRun(t, h, vasya, checks.Down) // the last one asked answers first
+	answerRun(t, h, petya, checks.Up)
+	var got []RunOutcome
+	select {
+	case got = <-res:
+	case <-time.After(5 * time.Second):
+		t.Fatal("RunOnce did not return")
+	}
+	var probes []string
+	for _, o := range got {
+		probes = append(probes, o.Probe)
+	}
+	if !slices.Equal(probes, []string{"chk-petya", "chk-anna", "chk-vasya"}) {
+		t.Fatalf("outcomes in order %v", probes)
+	}
+	if got[0].Result == nil || got[0].Result.Status != checks.Up || got[0].Name != "Petya Flat" ||
+		got[1].Error != "offline" || got[2].Result == nil || got[2].Result.Status != checks.Down {
+		t.Fatalf("outcomes: %+v", got)
+	}
+}
