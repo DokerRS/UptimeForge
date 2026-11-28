@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -294,5 +295,66 @@ func TestPublicTargetMTProtoLinkWins(t *testing.T) {
 	}
 	if err := PublicTarget(ctx, &Spec{Type: "mtproto", MTProto: &MTProtoParams{Link: priv, Address: "1.1.1.1:443", Secret: sec}}, noResolve); err == nil {
 		t.Error("private link with public address allowed")
+	}
+}
+
+func TestPublicTargetXrayKeyTricks(t *testing.T) {
+	ctx := context.Background()
+	vn := func(addr string) []any { return []any{map[string]any{"address": addr, "port": 443}} }
+	spec := func(o map[string]any) *Spec { return &Spec{Type: "xray", Xray: &XrayParams{Outbound: o}} }
+	bad := map[string]map[string]any{
+		"flat Address next to vnext": {"protocol": "vless", "settings": map[string]any{"vnext": vn("1.1.1.1"), "Address": "10.0.0.1"}},
+		"long s settings":            {"protocol": "vless", "ſettings": map[string]any{"vnext": vn("10.0.0.1")}},
+		"long s addres":              {"protocol": "vless", "settings": map[string]any{"vnext": []any{map[string]any{"addreſſ": "10.0.0.1", "address": "1.1.1.1"}}}},
+		"long s servers":             {"protocol": "trojan", "settings": map[string]any{"ſervers": vn("10.0.0.1"), "servers": vn("1.1.1.1")}},
+		"Redirect":                   {"protocol": "vless", "settings": map[string]any{"vnext": vn("1.1.1.1")}, "Redirect": "127.0.0.1:80"},
+		"DialerProxy":                {"protocol": "vless", "settings": map[string]any{"vnext": vn("1.1.1.1")}, "streamSettings": map[string]any{"Sockopt": map[string]any{"DialerProxy": "x"}}},
+		"proxysettings":              {"protocol": "vless", "settings": map[string]any{"vnext": vn("1.1.1.1")}, "proxysettings": map[string]any{"tag": "x"}},
+		"reverse":                    {"protocol": "vless", "settings": map[string]any{"vnext": vn("1.1.1.1"), "Reverse": map[string]any{}}},
+		"downloadSettings private": {"protocol": "vless", "settings": map[string]any{"vnext": vn("1.1.1.1")},
+			"streamSettings": map[string]any{"network": "xhttp", "xhttpSettings": map[string]any{"downloadSettings": map[string]any{"address": "10.0.0.1", "port": 443}}}},
+		"downloadSettings public": {"protocol": "vless", "settings": map[string]any{"vnext": vn("1.1.1.1")},
+			"streamSettings": map[string]any{"network": "xhttp", "xhttpSettings": map[string]any{"DownloadSettings": map[string]any{"address": "8.8.8.8", "port": 443}}}},
+		"extra downloadSettings": {"protocol": "vless", "settings": map[string]any{"vnext": vn("1.1.1.1")},
+			"streamSettings": map[string]any{"xhttpSettings": map[string]any{"extra": map[string]any{"downloadSettings": map[string]any{"address": "10.0.0.1"}}}}},
+		"extra Address private": {"protocol": "vless", "settings": map[string]any{"vnext": vn("1.1.1.1")},
+			"streamSettings": map[string]any{"xhttpSettings": map[string]any{"extra": []any{map[string]any{"Address": "10.0.0.1"}}}}},
+		"duplicate by case":  {"protocol": "vless", "settings": map[string]any{"vnext": vn("10.0.0.1")}, "Settings": map[string]any{"vnext": vn("1.1.1.1")}},
+		"empty address":      {"protocol": "vless", "settings": map[string]any{"vnext": vn("1.1.1.1")}, "streamSettings": map[string]any{"x": map[string]any{"address": ""}}},
+		"non-string address": {"protocol": "vless", "settings": map[string]any{"vnext": vn("1.1.1.1")}, "streamSettings": map[string]any{"x": map[string]any{"address": 7}}},
+	}
+	for name, o := range bad {
+		if err := PublicTarget(ctx, spec(o), noResolve); err == nil {
+			t.Errorf("%s: allowed", name)
+		}
+	}
+	good := map[string]map[string]any{
+		"VLESS upper":  {"protocol": "VLESS", "settings": map[string]any{"vnext": vn("1.1.1.1")}},
+		"mixed case":   {"Protocol": "Vless", "Settings": map[string]any{"VNext": []any{map[string]any{"Address": "1.1.1.1", "Port": 443}}}},
+		"benign extra": {"protocol": "vless", "settings": map[string]any{"vnext": vn("1.1.1.1")}, "streamSettings": map[string]any{"xhttpSettings": map[string]any{"extra": map[string]any{"xPaddingBytes": "100-1000"}}}},
+	}
+	for name, o := range good {
+		if err := PublicTarget(ctx, spec(o), noResolve); err != nil {
+			t.Errorf("%s: refused: %v", name, err)
+		}
+	}
+
+	link := func(extra string) *Spec {
+		return &Spec{Type: "xray", Xray: &XrayParams{Link: "vless://11111111-1111-1111-1111-111111111111@1.1.1.1:443?type=xhttp&security=tls&extra=" + url.QueryEscape(extra)}}
+	}
+	for _, extra := range []string{
+		`{"downloadSettings":{"address":"10.0.0.1","port":443}}`,
+		`{"DownloadSettings":{"address":"8.8.8.8","port":443}}`,
+		`{"headers":{"a":"b"},"Address":"127.0.0.1"}`,
+	} {
+		if err := PublicTarget(ctx, link(extra), noResolve); err == nil {
+			t.Errorf("link extra %s: allowed", extra)
+		}
+	}
+	if err := PublicTarget(ctx, link(`{"xPaddingBytes":"100-1000"}`), noResolve); err != nil {
+		t.Errorf("benign link extra refused: %v", err)
+	}
+	if err := PublicTarget(ctx, &Spec{Type: "xray", Xray: &XrayParams{Link: "hysteria2://pw@1.1.1.1:443?sni=x"}}, noResolve); err != nil {
+		t.Errorf("hysteria2 link refused: %v", err)
 	}
 }
