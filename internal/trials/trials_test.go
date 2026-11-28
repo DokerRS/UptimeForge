@@ -235,18 +235,79 @@ func TestSpares(t *testing.T) {
 		"active paid":    {func(*Rule, *Case) {}, true},
 		"expired paid":   {func(_ *Rule, c *Case) { c.Previous.Status = "EXPIRED" }, false},
 		"disabled paid":  {func(_ *Rule, c *Case) { c.Previous.Status = "DISABLED" }, false},
-		"active trial":   {func(_ *Rule, c *Case) { c.Previous = trialUser(5, t0) }, false},
+		"active trial":   {func(_ *Rule, c *Case) { c.Previous = trialUser(5, t0.Add(-48*time.Hour)) }, false},
 		"spare_paid off": {func(r *Rule, _ *Case) { r.SparePaid = &off }, false},
 	}
 	for name, tc := range cases {
 		r := rule()
-		c := Case{Trial: trialUser(2, t0), Previous: paidUser(1)}
+		c := Case{Trial: trialUser(2, t0.Add(-2*time.Hour)), Previous: paidUser(1)}
 		tc.mut(&r, &c)
-		if got := r.Spares(c); got != tc.want {
+		// Find tells whether anyone pays on the device; Spares reads that.
+		users := map[int64]User{c.Previous.ID: c.Previous, 2: c.Trial}
+		devices := []Device{dev("H", c.Previous.ID, t0.Add(-48*time.Hour)), dev("H", 2, t0.Add(-time.Hour))}
+		found := Find(r, devices, users, Allow{}, t0, never)
+		if len(found) != 1 {
+			t.Fatalf("%s: %+v", name, found)
+		}
+		if got := r.Spares(found[0]); got != tc.want {
 			t.Errorf("%s: Spares = %v, want %v", name, got, tc.want)
 		}
 	}
 	if r := rule(); r.SparePaid != nil {
 		t.Errorf("Effective must leave SparePaid nil: %v", *r.SparePaid)
+	}
+}
+
+// A paying customer is on the device now, though the earliest account was an
+// expired trial: T1 (trial, expired) → P (paid, active) → T2.
+func TestPaidOnDeviceSparesThoughPreviousIsATrial(t *testing.T) {
+	now := t0
+	t1 := trialUser(1, now.Add(-30*24*time.Hour))
+	t1.Status = "EXPIRED"
+	users := map[int64]User{1: t1, 2: paidUser(2), 3: trialUser(3, now.Add(-2*time.Hour))}
+	devices := []Device{dev("H", 1, now.Add(-30*24*time.Hour)), dev("H", 2, now.Add(-20*24*time.Hour)), dev("H", 3, now.Add(-time.Hour))}
+	got := Find(rule(), devices, users, Allow{}, now, never)
+	if len(got) != 1 || got[0].Trial.ID != 3 || got[0].Previous.ID != 1 || !got[0].PaidOnDevice {
+		t.Fatalf("%+v", got)
+	}
+	if r := rule(); !r.Spares(got[0]) {
+		t.Fatal("a paying account on the device must spare the trial")
+	}
+	off := false
+	if r := rule(); func() bool { r.SparePaid = &off; return r.Spares(got[0]) }() {
+		t.Fatal("spare_paid off must not spare")
+	}
+	// The paying account came after the trial: still on the device, still spares.
+	devices = []Device{dev("H", 1, now.Add(-30*24*time.Hour)), dev("H", 3, now.Add(-time.Hour)), dev("H", 2, now.Add(-30*time.Minute))}
+	if got := Find(rule(), devices, users, Allow{}, now, never); len(got) != 1 || !got[0].PaidOnDevice {
+		t.Fatalf("%+v", got)
+	}
+	// Every other account is expired or trial-shaped: nobody pays, no spare.
+	p := paidUser(2)
+	p.Status = "EXPIRED"
+	users[2] = p
+	users[4] = trialUser(4, now.Add(-10*24*time.Hour)) // an active trial on the device too
+	devices = append(devices, dev("H", 4, now.Add(-10*24*time.Hour)))
+	got = Find(rule(), devices, users, Allow{}, now, never)
+	if len(got) != 1 || got[0].PaidOnDevice || rule().Spares(got[0]) {
+		t.Fatalf("%+v", got)
+	}
+	// An unknown account (not in the users list) never counts as paying.
+	delete(users, 4)
+	users[2] = paidUser(2)
+	devices = []Device{dev("H", 1, now.Add(-30*24*time.Hour)), dev("H", 3, now.Add(-time.Hour)), dev("H", 99, now.Add(-30*time.Minute))}
+	if got := Find(rule(), devices, users, Allow{}, now, never); len(got) != 1 || got[0].PaidOnDevice {
+		t.Fatalf("%+v", got)
+	}
+}
+
+// A device without an HWID is no device: two accounts with an empty HWID are
+// not one phone.
+func TestEmptyHWIDIsSkipped(t *testing.T) {
+	now := t0
+	users := map[int64]User{1: paidUser(1), 2: trialUser(2, now.Add(-2*time.Hour))}
+	devices := []Device{dev("", 1, now.Add(-48*time.Hour)), dev("", 2, now.Add(-time.Hour))}
+	if got := Find(rule(), devices, users, Allow{}, now, never); len(got) != 0 {
+		t.Fatalf("%+v", got)
 	}
 }

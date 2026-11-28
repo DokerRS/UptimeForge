@@ -44,9 +44,9 @@ type Rule struct {
 	// shared family device or a reseller); 0 never skips.
 	IgnoreOver int             `yaml:"ignore_over" json:"ignore_over,omitempty"`
 	Interval   checks.Duration `yaml:"interval" json:"interval,omitempty"` // between rounds, default 5m
-	// SparePaid keeps a trial from being disabled when the earlier account is
-	// active and not a trial (usually the same person's second Telegram or a
-	// family member). nil: on.
+	// SparePaid keeps a trial from being disabled when another account on the
+	// device is active and not a trial (usually the same person's second
+	// Telegram or a family member). nil: on.
 	SparePaid *bool `yaml:"spare_paid" json:"spare_paid,omitempty"`
 }
 
@@ -156,12 +156,13 @@ func (r Rule) IsTrial(u User) bool {
 }
 
 // Spares tells a case that is reported but never disabled: spare_paid is on
-// and the previous account is active and not a trial.
+// and an account on the device, any besides the trial, is active and not a
+// trial (Case.PaidOnDevice).
 func (r Rule) Spares(c Case) bool {
 	if r.SparePaid != nil && !*r.SparePaid {
 		return false
 	}
-	return c.Previous.Status == "ACTIVE" && !r.IsTrial(c.Previous)
+	return c.PaidOnDevice
 }
 
 // HashHWID is the form a device id is stored and sent in: lowercase hex SHA-256.
@@ -177,6 +178,9 @@ type Case struct {
 	Others   int  // further accounts on the device besides Previous
 	Device   Device
 	Hash     string
+	// PaidOnDevice: another known account on the device (any, not only
+	// Previous) is active and not trial-shaped, so a customer pays for it now.
+	PaidOnDevice bool
 }
 
 // Allow is who is never reported: remnawave.abuse.allow_users / allow_tags.
@@ -196,12 +200,14 @@ func Find(r Rule, devices []Device, users map[int64]User, allow Allow, now time.
 	r = r.Effective()
 	byHWID := map[string][]Device{}
 	for _, d := range devices {
-		byHWID[d.HWID] = append(byHWID[d.HWID], d)
+		if d.HWID != "" { // no id is no device: two empty ones are not one phone
+			byHWID[d.HWID] = append(byHWID[d.HWID], d)
+		}
 	}
 	var out []Case
 	for _, d := range devices {
 		trial, ok := users[d.UserID]
-		if !ok || !r.IsTrial(trial) || allow.has(trial) || now.Sub(d.CreatedAt) > r.Recent.D() {
+		if d.HWID == "" || !ok || !r.IsTrial(trial) || allow.has(trial) || now.Sub(d.CreatedAt) > r.Recent.D() {
 			continue
 		}
 		hash := HashHWID(d.HWID)
@@ -210,12 +216,17 @@ func Find(r Rule, devices []Device, users map[int64]User, allow Allow, now time.
 		}
 		accounts := map[int64]bool{trial.ID: true}
 		var prev *Device
+		paid := false
 		for i, o := range byHWID[d.HWID] {
 			if o.UserID == trial.ID {
 				continue
 			}
 			accounts[o.UserID] = true
-			if _, known := users[o.UserID]; known && o.CreatedAt.Before(d.CreatedAt) &&
+			u, known := users[o.UserID]
+			if known && u.Status == "ACTIVE" && !r.IsTrial(u) {
+				paid = true
+			}
+			if known && o.CreatedAt.Before(d.CreatedAt) &&
 				(prev == nil || o.CreatedAt.Before(prev.CreatedAt)) {
 				prev = &byHWID[d.HWID][i]
 			}
@@ -227,7 +238,7 @@ func Find(r Rule, devices []Device, users map[int64]User, allow Allow, now time.
 		if allow.has(previous) {
 			continue
 		}
-		out = append(out, Case{Trial: trial, Previous: previous, Others: len(accounts) - 2, Device: d, Hash: hash})
+		out = append(out, Case{Trial: trial, Previous: previous, Others: len(accounts) - 2, Device: d, Hash: hash, PaidOnDevice: paid})
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		a, b := out[i], out[j]
