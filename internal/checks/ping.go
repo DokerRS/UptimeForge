@@ -45,6 +45,9 @@ func checkPing(ctx context.Context, s *Spec, env *Env) Result {
 			break
 		}
 	}
+	if !env.allowIP(ip) {
+		return fail("refused", errNotPublicDial)
+	}
 	conn, privileged, err := listenICMP(ip)
 	if err != nil {
 		return fail("unavailable", fmt.Errorf("%s (%v)", hintICMP, err))

@@ -334,8 +334,9 @@ func (p *TLSParams) expiryDays() int {
 func checkDNS(ctx context.Context, s *Spec, env *Env) Result {
 	p := s.DNS
 	// A record type, an explicit server or an upstream proxy asks the server
-	// directly. Only a plain address check goes through the system resolver.
-	if p.RecordType != "" || p.Server != "" || env.Via != nil {
+	// directly. Only a plain address check goes through the system resolver,
+	// and never on a public run: that resolver may sit on the probe's LAN.
+	if p.RecordType != "" || p.Server != "" || env.Via != nil || env.Public {
 		return checkDNSRecord(ctx, p, env)
 	}
 	start := time.Now()
@@ -356,7 +357,7 @@ func checkDNS(ctx context.Context, s *Spec, env *Env) Result {
 func (p *DNSParams) serverAddr() string {
 	server := p.Server
 	if server == "" {
-		server = "1.1.1.1"
+		server = defaultDNSServer
 	}
 	host, port, err := net.SplitHostPort(server)
 	if err != nil {
@@ -367,5 +368,8 @@ func (p *DNSParams) serverAddr() string {
 	}
 	return net.JoinHostPort(host, port)
 }
+
+// defaultDNSServer is asked when a record check names no server.
+var defaultDNSServer = "1.1.1.1"
 
 func daysLeft(t time.Time) int { return int(time.Until(t).Hours() / 24) }

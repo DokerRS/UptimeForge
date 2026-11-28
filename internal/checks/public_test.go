@@ -115,7 +115,6 @@ func TestPublicTargetTypes(t *testing.T) {
 		"rabbitmq": {&Spec{Type: "rabbitmq", Params: map[string]string{"nodes": "https://1.1.1.1:15672\nhttp://" + priv + ":15672"}},
 			&Spec{Type: "rabbitmq", Params: map[string]string{"nodes": "https://1.1.1.1:15672"}}},
 		"websocket-upgrade": {&Spec{Type: "websocket-upgrade", Params: map[string]string{"url": "ws://" + priv + "/s"}}, &Spec{Type: "websocket-upgrade", Params: map[string]string{"url": "wss://1.1.1.1/s"}}},
-		"real-browser":      {&Spec{Type: "real-browser", Params: map[string]string{"url": "http://" + priv}}, &Spec{Type: "real-browser", Params: map[string]string{"url": "https://1.1.1.1"}}},
 		"globalping":        {&Spec{Type: "globalping", Params: map[string]string{"subtype": "ping", "target": priv}}, &Spec{Type: "globalping", Params: map[string]string{"subtype": "ping", "target": "1.1.1.1"}}},
 		"globalping http":   {&Spec{Type: "globalping", Params: map[string]string{"subtype": "http", "target": "http://" + priv}}, &Spec{Type: "globalping", Params: map[string]string{"subtype": "http", "target": "https://1.1.1.1"}}},
 	} {
@@ -148,6 +147,8 @@ func TestPublicTargetRefusesUnknownAndLocal(t *testing.T) {
 		{Type: "pm2", Params: map[string]string{"process": "x"}},
 		{Type: "tailscale-ping", Params: map[string]string{"host": "1.1.1.1"}},
 		{Type: "push"}, {Type: "manual"},
+		// A browser cannot be confined to public addresses at dial time.
+		{Type: "real-browser", Params: map[string]string{"url": "https://1.1.1.1/"}},
 		{Type: "tcp"}, {Type: "http"}, {Type: "dns"}, {Type: "xray"}, {Type: "mtproto"},
 		{Type: "xray", Xray: &XrayParams{Subscription: "https://1.1.1.1/sub"}},
 		{Type: "xray", Xray: &XrayParams{Link: "garbage"}},

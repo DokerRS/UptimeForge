@@ -17,6 +17,8 @@ import (
 // opened with DialContext and leave through the first outbound.
 type Instance struct {
 	core *xcore.Instance
+	// guardTag is the outbound tag of a guarded instance (StartGuarded).
+	guardTag string
 }
 
 // Start launches xray-core with target as the default outbound. When via is
@@ -28,6 +30,10 @@ func Start(target, via Outbound, logLevel string) (*Instance, error) {
 	if err != nil {
 		return nil, err
 	}
+	return startConfig(cfg)
+}
+
+func startConfig(cfg []byte) (*Instance, error) {
 	pb, err := serial.LoadJSONConfig(bytes.NewReader(cfg))
 	if err != nil {
 		return nil, fmt.Errorf("xray config: %w", err)
@@ -45,6 +51,11 @@ func Start(target, via Outbound, logLevel string) (*Instance, error) {
 
 // BuildConfig renders the Xray JSON config used by Start.
 func BuildConfig(target, via Outbound, logLevel string) ([]byte, error) {
+	return buildConfig(target, via, logLevel, "target")
+}
+
+// buildConfig is BuildConfig with the target's outbound tag.
+func buildConfig(target, via Outbound, logLevel, tag string) ([]byte, error) {
 	if target == nil && via == nil {
 		return nil, fmt.Errorf("no outbound")
 	}
@@ -57,7 +68,7 @@ func BuildConfig(target, via Outbound, logLevel string) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		t["tag"] = "target"
+		t["tag"] = tag
 		delete(t, "mux")
 		if via != nil {
 			ss, _ := t["streamSettings"].(map[string]any)
@@ -112,7 +123,13 @@ func (i *Instance) DialContext(ctx context.Context, network, addr string) (net.C
 	return &ctxConn{Conn: conn, stop: stop}, nil
 }
 
-func (i *Instance) Close() error { return i.core.Close() }
+func (i *Instance) Close() error {
+	err := i.core.Close()
+	if i.guardTag != "" {
+		retireGuard(i.guardTag)
+	}
+	return err
+}
 
 type ctxConn struct {
 	net.Conn

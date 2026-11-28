@@ -152,7 +152,6 @@ var publicHosts = map[string]func(*Spec) ([]string, error){
 	"kafka-producer":    func(s *Spec) ([]string, error) { return listHosts(s, "brokers", addrHost) },
 	"rabbitmq":          func(s *Spec) ([]string, error) { return listHosts(s, "nodes", urlOrHostPort) },
 	"websocket-upgrade": func(s *Spec) ([]string, error) { return urlHosts(paramsOf(s)["url"]) },
-	"real-browser":      func(s *Spec) ([]string, error) { return urlHosts(paramsOf(s)["url"]) },
 	"globalping": func(s *Spec) ([]string, error) {
 		p := paramsOf(s)
 		if p["subtype"] == "http" {
@@ -172,6 +171,15 @@ func init() {
 var publicRefused = map[string]struct{}{
 	"docker": {}, "system-service": {}, "pm2": {}, "tailscale-ping": {}, // the checker's own machine or tailnet
 	"push": {}, "manual": {}, // no target
+	// A browser follows whatever the page loads (redirects, subresources,
+	// script) through its own network stack, which no dial hook reaches.
+	"real-browser": {},
+}
+
+// IsAddrRefusal reports whether err is PublicTarget refusing an address:
+// one that is not public, or a name that does not resolve.
+func IsAddrRefusal(err error) bool {
+	return errors.Is(err, errNotPublic) || errors.Is(err, errUnresolvable)
 }
 
 // PublicTarget refuses a spec that would make a check point connect to a
