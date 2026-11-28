@@ -175,6 +175,10 @@ func (a *App) trialAct(ctx context.Context, at time.Time, rule trials.Rule, k tr
 	if !added {
 		return nil // stored before: acted on already
 	}
+	// From here on the case is stored as acted on: a shutdown must not cut
+	// the disable, its record or the card short, or the case would stay
+	// half-done forever. Each step has its own timeout instead.
+	ctx = context.WithoutCancel(ctx)
 
 	n := notify.TrialNotice{Action: action,
 		Trial: notify.TrialUser{ID: k.Trial.ID, Username: k.Trial.Username, TelegramID: k.Trial.TelegramID, Status: k.Trial.Status, CreatedAt: k.Trial.CreatedAt},
@@ -194,9 +198,11 @@ func (a *App) trialAct(ctx context.Context, at time.Time, rule trials.Rule, k tr
 			}
 		}
 		cancel()
-		if err := a.Store.SetTrialAction(ctx, k.Trial.ID, k.Hash, n.Action, n.Error); err != nil {
+		sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		if err := a.Store.SetTrialAction(sctx, k.Trial.ID, k.Hash, n.Action, n.Error); err != nil {
 			a.Log.Warn("trials: store the action", "user", k.Trial.ID, "err", err)
 		}
+		cancel()
 	}
 	send := a.trials.notify
 	if send == nil {
@@ -208,7 +214,9 @@ func (a *App) trialAct(ctx context.Context, at time.Time, rule trials.Rule, k tr
 		}
 		send = tg.NotifyTrial
 	}
-	if err := send(ctx, n); err != nil {
+	sctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if err := send(sctx, n); err != nil {
 		a.Log.Warn("trials: send a card", "user", k.Trial.ID, "err", err)
 	}
 	return nil

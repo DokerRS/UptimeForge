@@ -32,6 +32,7 @@ type trialPanel struct {
 	disabled  atomic.Bool // the trial is DISABLED in the panel already
 	mu        sync.Mutex
 	actions   []string
+	onDisable func() // runs when a disable arrives
 	*httptest.Server
 }
 
@@ -74,7 +75,11 @@ func newTrialPanel(t *testing.T) *trialPanel {
 			body, _ := io.ReadAll(r.Body)
 			p.mu.Lock()
 			p.actions = append(p.actions, strings.TrimSpace(path+" "+string(body)))
+			hook := p.onDisable
 			p.mu.Unlock()
+			if hook != nil && strings.HasSuffix(path, "/disable") {
+				hook()
+			}
 			if strings.HasSuffix(path, "/disable") && p.failDis.Load() {
 				w.WriteHeader(500)
 				io.WriteString(w, `{"message":"boom"}`)
@@ -257,5 +262,39 @@ func TestTrialOffDoesNotPoll(t *testing.T) {
 	}
 	if v := a.TrialCases(context.Background()); v.Mode != "off" || len(v.Cases) != 0 {
 		t.Fatalf("view %+v", v)
+	}
+}
+
+// The hub shuts down while a case is being acted on: the case is stored as
+// acted on already, so the disable, its record and the card still finish, or
+// the case would stay half-done (action "") forever.
+func TestTrialShutdownMidCaseFinishesIt(t *testing.T) {
+	p := newTrialPanel(t)
+	a, _ := trialApp(t, pgtest.URL(t), p, &trials.Rule{Mode: trials.ModeDisable})
+	var mu sync.Mutex
+	var sent []notify.TrialNotice
+	var sendErr error
+	a.trials.notify = func(ctx context.Context, n notify.TrialNotice) error {
+		mu.Lock()
+		defer mu.Unlock()
+		sent, sendErr = append(sent, n), ctx.Err()
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	p.mu.Lock()
+	p.onDisable = cancel // the deploy lands right as the panel takes the disable
+	p.mu.Unlock()
+	a.trialsRound(ctx, trialT0)
+	if acts := p.acts(); len(acts) != 2 || !strings.HasSuffix(acts[0], "/disable") || !strings.HasPrefix(acts[1], "/api/connections/drop") {
+		t.Fatalf("panel calls %v", acts)
+	}
+	if v := oneCase(t, a); v.Cases[0].Action != "disable" || v.Cases[0].Error != "" {
+		t.Fatalf("case %+v", v.Cases[0])
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(sent) != 1 || sent[0].Action != "disable" || sendErr != nil {
+		t.Fatalf("cards %+v, send ctx %v", sent, sendErr)
 	}
 }
