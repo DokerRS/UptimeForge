@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -36,6 +37,9 @@ var fakeNames = map[string][]netip.Addr{
 	"public.example": {netip.MustParseAddr("93.184.215.14")},
 	"inside.example": {netip.MustParseAddr("10.1.2.3")},
 	"mixed.example":  {netip.MustParseAddr("93.184.215.14"), netip.MustParseAddr("127.0.0.1")},
+	// The API is told localhost is public; the system resolver of whoever
+	// dials it says loopback: a DNS rebinding answer.
+	"localhost": {netip.MustParseAddr("93.184.215.15")},
 }
 
 func fakeResolve(_ context.Context, host string) ([]netip.Addr, error) {
@@ -85,8 +89,14 @@ type fakeChecker struct {
 func (f *fakeChecker) set(reply func(proto.Run) *checks.Result) { f.reply.Store(&reply) }
 
 // addChecker creates a probe and, when reply is not nil, connects an agent
-// for it and waits until it is online.
+// for it (one that enforces public runs) and waits until it is online.
 func addChecker(t *testing.T, a *app.App, base string, p hub.ProbeConfig, reply func(proto.Run) *checks.Result) *fakeChecker {
+	t.Helper()
+	return addCheckerCaps(t, a, base, p, reply, []string{proto.CapPublicDial})
+}
+
+// addCheckerCaps is addChecker for an agent with these caps in its hello.
+func addCheckerCaps(t *testing.T, a *app.App, base string, p hub.ProbeConfig, reply func(proto.Run) *checks.Result, caps []string) *fakeChecker {
 	t.Helper()
 	token, err := a.SaveProbe(context.Background(), p, true)
 	if err != nil {
@@ -104,7 +114,7 @@ func addChecker(t *testing.T, a *app.App, base string, p hub.ProbeConfig, reply 
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { cancel(); conn.CloseNow() })
-	hello, _ := proto.Encode(proto.TypeHello, proto.Hello{Proto: proto.Version, Version: "test"})
+	hello, _ := proto.Encode(proto.TypeHello, proto.Hello{Proto: proto.Version, Version: "test", Caps: caps})
 	if err := conn.Write(ctx, websocket.MessageText, hello); err != nil {
 		t.Fatal(err)
 	}
@@ -714,5 +724,100 @@ func TestDisconnectFreesSlot(t *testing.T) {
 			t.Fatalf("run after the disconnect: %d", resp.StatusCode)
 		}
 		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// The refusals of a target do not tell a name that does not resolve from
+// one that resolves inside: the API is no DNS oracle for what a checker or
+// the hub can see.
+func TestPublicRefusalsLookAlike(t *testing.T) {
+	w := newPubWorld(t)
+	tok := apiToken(t, w.a, app.APIToken{})
+	var first string
+	for _, target := range []string{"inside.example:443", "nowhere.example:443", "mixed.example:443", "10.0.0.1:443"} {
+		code, raw := pubJSON(t, w.srv.URL, tok, "POST", "/api/v1/public/checks", map[string]any{"target": target, "locations": "all"}, nil)
+		if code != 400 {
+			t.Fatalf("%s: %d %s", target, code, raw)
+		}
+		if first == "" {
+			first = raw
+		} else if raw != first {
+			t.Fatalf("%s is refused as %s, another as %s", target, raw, first)
+		}
+	}
+}
+
+// A checker whose agent does not confine public runs is unavailable for
+// them and is never sent one.
+func TestPublicOldAgentUnavailable(t *testing.T) {
+	a, srv := startPublicHub(t, testAdminToken)
+	old := addCheckerCaps(t, a, srv.URL, hub.ProbeConfig{ID: "chk-old", Name: "Old Agent", Role: hub.RoleChecker, Trusted: true,
+		Labels: map[string]string{"country": "ru"}}, answer(checks.Up, "", "", 5), nil)
+	tok := apiToken(t, a, app.APIToken{})
+	resp := pubReq(t, context.Background(), srv.URL, "Bearer "+tok, "POST", "/api/v1/public/checks",
+		map[string]any{"target": "1.2.3.4:443", "locations": "all"})
+	lines := readLines(t, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || len(lines) != 3 || string(lines[1]["reason"]) != `"unavailable"` {
+		t.Fatalf("old agent: %d %v", resp.StatusCode, lines)
+	}
+	if n := old.runs.Load(); n != 0 {
+		t.Fatalf("the old agent got %d public runs", n)
+	}
+}
+
+// A name the API saw public but the hub resolves to loopback when it
+// dials (DNS rebinding) is refused on the hub's own point, at dial time.
+func TestPublicRebindingRefusedOnHub(t *testing.T) {
+	w := newPubWorld(t)
+	_, _, _, hubID := w.ids(t)
+	ln, hits := publicCountingListener(t)
+	_, port, _ := strings.Cut(ln, ":")
+	tok := apiToken(t, w.a, app.APIToken{Points: "checkers+hub"})
+	resp := pubReq(t, context.Background(), w.srv.URL, "Bearer "+tok, "POST", "/api/v1/public/checks",
+		map[string]any{"target": "localhost:" + port, "locations": []string{hubID}})
+	lines := readLines(t, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || len(lines) != 3 || string(lines[1]["reason"]) != `"refused"` {
+		t.Fatalf("rebinding run: %d %v", resp.StatusCode, lines)
+	}
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("the hub connected %d times to loopback", n)
+	}
+}
+
+func publicCountingListener(t *testing.T) (string, *atomic.Int32) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	hits := new(atomic.Int32)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			hits.Add(1)
+			c.Close()
+		}
+	}()
+	return ln.Addr().String(), hits
+}
+
+// A reason goes through the same scrubbing as the detail: a checker's
+// words never carry the check's secrets out.
+func TestPublicLineScrubsReason(t *testing.T) {
+	const uuid = "11111111-2222-3333-4444-555555555555"
+	spec := checks.Spec{Type: "xray", Xray: &checks.XrayParams{Link: "vless://" + uuid + "@1.2.3.4:443?security=none#x"}}
+	l := publicLineOf("p_x", hub.RunOutcome{Result: &checks.Result{Status: checks.Down, Reason: uuid, Error: "bad " + uuid}}, &spec)
+	if strings.Contains(l.Reason, uuid) || strings.Contains(l.Detail, uuid) {
+		t.Fatalf("line %+v", l)
+	}
+	l = publicLineOf("p_x", hub.RunOutcome{Result: &checks.Result{Status: checks.Down, Reason: "read tcp 95.24.1.2:5123->1.2.3.4:443"}}, &spec)
+	if strings.Contains(l.Reason, "95.24.1.2") {
+		t.Fatalf("line %+v", l)
 	}
 }

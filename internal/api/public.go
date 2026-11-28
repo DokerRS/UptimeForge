@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/http"
@@ -50,6 +51,10 @@ var (
 	errTokenNoSecrets = errors.New("this token may not run checks that carry secrets (VPN links, proxy secrets, logins)")
 	errLocationsArg   = errors.New(`locations must be "all" or a list of location ids`)
 	errNoLocation     = errors.New("no location can run this check now")
+	// errPublicAddr is every refusal of a target's address: a name that
+	// does not resolve and one that resolves inside answer the same, so the
+	// API tells nothing about names it cannot see from outside.
+	errPublicAddr = errors.New("target is not a public address or could not be resolved")
 )
 
 type apiTokenCtxKey struct{}
@@ -91,10 +96,14 @@ func defaultResolve(ctx context.Context, host string) ([]netip.Addr, error) {
 // decodePublic reads a small JSON body; its error says nothing of what was
 // sent.
 func decodePublic(w http.ResponseWriter, r *http.Request, v any) error {
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, publicBodyLimit))
-	if err := dec.Decode(v); err != nil {
+	body := http.MaxBytesReader(w, r.Body, publicBodyLimit)
+	if err := json.NewDecoder(body).Decode(v); err != nil {
 		return errPublicBody
 	}
+	// The rest of the body (within the limit) is read too: until the body
+	// ends, the server does not watch the connection, and a client that
+	// goes away mid-run would not be noticed.
+	_, _ = io.Copy(io.Discard, body)
 	return nil
 }
 
@@ -273,13 +282,19 @@ var localAddrRe = regexp.MustCompile(`(?:\[[0-9A-Za-z:.%_-]*\]|[0-9]{1,3}(?:\.[0
 
 // publicDetail is a short, secret-free account of a failure.
 func publicDetail(text string, spec *checks.Spec) string {
+	return publicText(text, spec, publicDetailLen)
+}
+
+// publicText is text with the check's secrets and the checker's own address
+// taken out, clipped to n runes.
+func publicText(text string, spec *checks.Spec, n int) string {
 	if text == "" {
 		return ""
 	}
 	text = checks.ScrubText(text, spec)
 	text = localAddrRe.ReplaceAllString(text, "")
 	text = strings.Join(strings.Fields(text), " ")
-	return clipRunes(text, publicDetailLen)
+	return clipRunes(text, n)
 }
 
 func clipRunes(s string, n int) string {
@@ -311,7 +326,7 @@ func publicLineOf(id string, o hub.RunOutcome, spec *checks.Spec) publicLine {
 		ms := int64(math.Round(res.LatencyMS))
 		l.MS = &ms
 	}
-	l.Reason = clipRunes(res.Reason, publicReasonLen)
+	l.Reason = publicText(res.Reason, spec, publicReasonLen)
 	l.Detail = publicDetail(res.Error, spec)
 	return l
 }
@@ -361,6 +376,9 @@ func (s *Server) publicAPIChecks(w http.ResponseWriter, r *http.Request) {
 	cancel()
 	if err != nil {
 		// PublicTarget's refusals carry no part of the target.
+		if checks.IsAddrRefusal(err) {
+			err = errPublicAddr
+		}
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
