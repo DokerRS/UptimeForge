@@ -11,7 +11,7 @@ import { api, enc, isChecker, queryClient, useInvites, useIsAdmin, useProbes, ty
 import { Section } from '../components/Cards';
 import { InviteModal } from '../components/InviteModal';
 import { clickableRow, notifyError, notifyOk, PageHeader, QueryError } from '../components/Misc';
-import { probeBody } from '../components/ProbeForm';
+import { probeBody, viaText } from '../components/ProbeForm';
 import { Dot } from '../components/Status';
 import { ago, clock, flag } from '../format';
 import { countWord, useCommon, useLang, useT } from '../i18n';
@@ -34,6 +34,7 @@ const L = {
     inv_active: 'ждёт', inv_used: 'использовано', inv_expired: 'истекло', revoke: 'Отозвать', remove: 'Убрать',
     revoke_body: 'Отозвать приглашение «{0}»? Команда с этим кодом перестанет работать.', revoked: 'Приглашение отозвано',
     more: 'Ещё действия', no_invites: 'Активных приглашений нет', unnamed: 'без названия', w_check: 'проверка|проверки|проверок', checks_tip: 'Назначено {0} {1}',
+    abroad_via: 'зарубеж через {0}',
   },
   en: {
     title: 'Checker agents', subtitle: 'Vantage points on other people’s machines: they test your nodes the way subscribers of different operators see them',
@@ -51,6 +52,7 @@ const L = {
     inv_active: 'waiting', inv_used: 'used', inv_expired: 'expired', revoke: 'Revoke', remove: 'Remove',
     revoke_body: 'Revoke the invite “{0}”? The command with its code stops working.', revoked: 'Invite revoked',
     more: 'More actions', no_invites: 'No active invites', unnamed: 'unnamed', w_check: 'check|checks', checks_tip: '{0} {1} assigned',
+    abroad_via: 'abroad via {0}',
   },
 };
 
@@ -248,6 +250,7 @@ export default function Checkers() {
                       </Table.Td>
                       <Table.Td>
                         <Text size="sm">{[n?.org || n?.isp, n?.asn?.toUpperCase()].filter(Boolean).join(' · ') || '—'}</Text>
+                        {n?.via && <Text size="xs" c="dimmed">{t('abroad_via', viaText(n.via))}</Text>}
                       </Table.Td>
                       <Table.Td>
                         <Group gap={6} wrap="nowrap"><Dot color={dot} /><Text size="sm" c={p.online ? undefined : 'dimmed'}>{link}</Text></Group>

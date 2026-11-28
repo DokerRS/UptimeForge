@@ -88,9 +88,11 @@ type Hub struct {
 	agentFiles AgentFiles
 
 	// OnAgentAddr is told the public address of every agent that connects,
-	// outside the hub lock; the app looks up its network and calls
-	// SetNetwork. Set it before the hub serves agents.
-	OnAgentAddr func(probeID string, ip netip.Addr)
+	// and every address its "what is my address" services answered (others,
+	// by group), outside the hub lock; the app looks up its network and
+	// calls SetNetwork or SetSplitNetwork. Set it before the hub serves
+	// agents.
+	OnAgentAddr func(probeID string, ip netip.Addr, others []proto.PublicIP)
 }
 
 type probe struct {

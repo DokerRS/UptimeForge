@@ -27,6 +27,7 @@ import (
 	"github.com/wh3r3ar3you/uptimeforge/internal/geoip"
 	"github.com/wh3r3ar3you/uptimeforge/internal/hub"
 	"github.com/wh3r3ar3you/uptimeforge/internal/model"
+	"github.com/wh3r3ar3you/uptimeforge/internal/proto"
 	"github.com/wh3r3ar3you/uptimeforge/internal/remnawave"
 )
 
@@ -734,14 +735,14 @@ func TestGeoWaitsUntilNeeded(t *testing.T) {
 	defer a.Store.Close()
 	geo := &lateGeo{}
 	a.geo = geo
-	a.agentAddr("p", netip.MustParseAddr("10.0.0.1")) // a private address wants nothing
+	a.agentAddr("p", netip.MustParseAddr("10.0.0.1"), nil) // a private address wants nothing
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	a.keepGeo(ctx, func(context.Context, time.Duration) bool { return false })
 	if geo.prepares != 0 {
 		t.Fatalf("downloaded %d times with nobody asking", geo.prepares)
 	}
-	a.agentAddr("p", netip.MustParseAddr("203.0.113.7"))
+	a.agentAddr("p", netip.MustParseAddr("203.0.113.7"), nil)
 	a.keepGeo(context.Background(), func(context.Context, time.Duration) bool { return false })
 	if geo.prepares != 1 {
 		t.Fatalf("a public agent must start the download: %d", geo.prepares)
@@ -869,6 +870,127 @@ func TestAppLabelsAgentNetwork(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("the probe is gone after a restart")
+	}
+}
+
+// splitGeo knows a home in Russia (over IPv4 and IPv6) and its VPN exit in
+// Spain.
+var splitGeo = netGeo{
+	"203.0.113.7":  {Country: "ru", ASN: "as12389", Org: "Rostelecom"},
+	"2001:db8::7":  {Country: "ru", ASN: "as12389", Org: "Rostelecom"},
+	"198.51.100.9": {Country: "es", ASN: "as215540", Org: "H2nexus"},
+}
+
+// probeNetwork is what the hub shows of a probe's network, or nil.
+func probeNetwork(a *App, id string) *hub.NetworkView {
+	for _, p := range a.Hub.Snapshot().Probes {
+		if p.ID == id {
+			return p.Network
+		}
+	}
+	return nil
+}
+
+// A checker behind a router that sends foreign traffic through a VPN asks
+// domestic services too: it is labelled by its home network, saved with the
+// probe, and its VPN exit is shown as via.
+func TestAppSplitNetwork(t *testing.T) {
+	ctx := context.Background()
+	a := newApp(t, Options{DatabaseURL: pgtest.URL(t), DataDir: t.TempDir()})
+	defer a.Store.Close()
+	a.geo = splitGeo
+	token, err := a.SaveProbe(ctx, hub.ProbeConfig{ID: "home", Name: "Дом", Role: hub.RoleChecker}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	answer := func(ip string) string {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprintf(w, "%q", ip) }))
+		t.Cleanup(s.Close)
+		return s.URL
+	}
+	agents := a.Hub.Handler()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		agents.ServeHTTP(w, r.WithContext(hub.WithClientIP(r.Context(), netip.MustParseAddr("198.51.100.9"))))
+	}))
+	defer srv.Close()
+	actx, stop := context.WithCancel(ctx)
+	defer stop()
+	go agent.New(actx, agent.Config{HubURL: srv.URL, Token: token, MetricsInterval: -1,
+		LocalIPURLs: []string{answer("203.0.113.7")}, PublicIPURLs: []string{answer("198.51.100.9")}}, a.Log).Run(actx)
+
+	var obj hub.ProbeConfig
+	if !eventually(10*time.Second, func() bool {
+		obj = hub.ProbeConfig{}
+		return a.Store.GetObject(ctx, kindProbe, "home", &obj) == nil &&
+			obj.Labels["country"] == "ru" && obj.Labels["asn"] == "as12389" && obj.Labels["isp"] == "rostelecom"
+	}) {
+		t.Fatalf("stored labels %v, want the home network's", obj.Labels)
+	}
+	n := probeNetwork(a, "home")
+	if n == nil || n.Country != "ru" || n.Via == nil || n.Via.Country != "es" || n.Via.ISP != "h2nexus" {
+		t.Fatalf("network %+v", n)
+	}
+}
+
+// Two answers are one network unless the country or the operator differ: a
+// domestic service over IPv4 and a global one over IPv6 from the same ASN
+// see the same home. One network is set as before, without via.
+func TestSameNetworkIsNotSplit(t *testing.T) {
+	for _, tc := range []struct {
+		local, global geoip.Network
+		want          bool
+	}{
+		{splitGeo["203.0.113.7"], splitGeo["198.51.100.9"], true},
+		{splitGeo["203.0.113.7"], splitGeo["2001:db8::7"], false},
+		{geoip.Network{Country: "ru", ASN: "as12389"}, geoip.Network{Country: "kz", ASN: "as12389"}, false},
+		{geoip.Network{Country: "ru", ASN: "as12389"}, geoip.Network{Country: "ru", ASN: "as8359"}, true},
+		{geoip.Network{}, splitGeo["198.51.100.9"], false},
+		{splitGeo["203.0.113.7"], geoip.Network{}, false},
+	} {
+		if got := splitNetwork(tc.local, tc.global); got != tc.want {
+			t.Errorf("split %+v / %+v = %v, want %v", tc.local, tc.global, got, tc.want)
+		}
+	}
+
+	a := newApp(t, Options{DatabaseURL: pgtest.URL(t), DataDir: t.TempDir()})
+	defer a.Store.Close()
+	a.geo = splitGeo
+	if _, err := a.SaveProbe(context.Background(), hub.ProbeConfig{ID: "home", Name: "Дом", Role: hub.RoleChecker}, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.SaveProbe(context.Background(), hub.ProbeConfig{ID: "srv", Name: "Сервер"}, true); err != nil {
+		t.Fatal(err)
+	}
+	v4, v6, es := netip.MustParseAddr("203.0.113.7"), netip.MustParseAddr("2001:db8::7"), netip.MustParseAddr("198.51.100.9")
+	local := func(ip string) proto.PublicIP { return proto.PublicIP{IP: ip, Group: proto.PublicIPLocal} }
+	global := func(ip string) proto.PublicIP { return proto.PublicIP{IP: ip, Group: proto.PublicIPGlobal} }
+	for i, step := range []struct {
+		ip     netip.Addr
+		others []proto.PublicIP
+		via    string // the via country, "" for none
+		home   string // the network's country
+	}{
+		{es, []proto.PublicIP{local("203.0.113.7"), global("198.51.100.9")}, "es", "ru"},
+		{v6, []proto.PublicIP{local("203.0.113.7"), global("2001:db8::7")}, "", "ru"},
+		{es, []proto.PublicIP{local("203.0.113.7"), global("198.51.100.9")}, "es", "ru"},
+		{es, []proto.PublicIP{local("198.51.100.9"), global("198.51.100.9")}, "", "es"},
+		{es, []proto.PublicIP{local("203.0.113.7")}, "es", "ru"}, // an old-style global answer: the hub's address
+		{v4, nil, "", "ru"},
+	} {
+		a.agentAddr("home", step.ip, step.others)
+		var n *hub.NetworkView
+		if !eventually(10*time.Second, func() bool {
+			n = probeNetwork(a, "home")
+			return n != nil && n.Country == step.home && (step.via == "") == (n.Via == nil) && (n.Via == nil || n.Via.Country == step.via)
+		}) {
+			t.Fatalf("step %d: network %+v, want %s via %q", i, n, step.home, step.via)
+		}
+	}
+	// Our servers are never split.
+	a.agentAddr("srv", es, []proto.PublicIP{local("203.0.113.7"), global("198.51.100.9")})
+	var n *hub.NetworkView
+	if !eventually(10*time.Second, func() bool { n = probeNetwork(a, "srv"); return n != nil && n.Country != "" }) || n.Via != nil || n.Country != "es" {
+		t.Fatalf("server network %+v", n)
 	}
 }
 

@@ -2,7 +2,7 @@ import { Alert, Autocomplete, Button, Group, Modal, NumberInput, SegmentedContro
 import { IconAlertCircle, IconAlertTriangle, IconBrandDocker, IconBinary, IconTerminal2 } from '@tabler/icons-react';
 import { useEffect, useRef, useState } from 'react';
 import { api, ApiError, queryClient, useRemnawave, type Install, type NetworkView, type ProbeConfig } from '../api';
-import { countryMatches, countryOptions } from '../format';
+import { countryMatches, countryOptions, flag } from '../format';
 import { useCommon, useLang, useT } from '../i18n';
 import { CopyBlock, notifyOk } from './Misc';
 
@@ -125,6 +125,11 @@ export function TokenModal({ install, hubURL, title, onClose }: { install: Insta
 
 /** The checker labels the hub sets from the agent's network, unless set by hand (labels_locked). */
 export const NETWORK_LABELS = ['country', 'asn', 'isp'] as const;
+
+/** viaText is a checker's foreign exit, as "🇪🇸 h2nexus". */
+export function viaText(v: NetworkView): string {
+  return [flag(v.country), v.isp || v.org || v.country?.toUpperCase()].filter(Boolean).join(' ');
+}
 
 /** networkLabels are the values the hub would give a checker from its network. */
 export function networkLabels(n?: NetworkView): Record<string, string> {

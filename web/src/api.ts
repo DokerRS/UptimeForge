@@ -63,7 +63,11 @@ export interface ProbeStatus {
   network?: NetworkView;
 }
 
-export interface NetworkView { ip?: string; country?: string; asn?: string; org?: string; isp?: string; at: string }
+export interface NetworkView {
+  ip?: string; country?: string; asn?: string; org?: string; isp?: string; at: string;
+  /** Where a checker's foreign traffic leaves from when its router sends it through a VPN. */
+  via?: NetworkView;
+}
 
 export interface Spec {
   id: string; type: string; interval?: string; timeout?: string;

@@ -837,7 +837,7 @@ func TestAgentClientIPBehindProxy(t *testing.T) {
 			}
 			defer a.Store.Close()
 			got := make(chan string, 1)
-			a.Hub.OnAgentAddr = func(probe string, ip netip.Addr) { got <- probe + " " + ip.String() }
+			a.Hub.OnAgentAddr = func(probe string, ip netip.Addr, _ []proto.PublicIP) { got <- probe + " " + ip.String() }
 			token, err := a.SaveProbe(context.Background(), hub.ProbeConfig{ID: "home", Role: hub.RoleChecker}, true)
 			if err != nil {
 				t.Fatal(err)
@@ -896,6 +896,22 @@ func TestViewerDoesNotSeeAgentIP(t *testing.T) {
 	}
 	if n, _ := network(admin, "/api/v1/overview"); n == nil || n.IP != "203.0.113.7" {
 		t.Errorf("admin overview: network %+v", n)
+	}
+
+	// A checker that routes abroad: its VPN exit's address is hidden too.
+	a.Hub.SetSplitNetwork("home", geoip.Network{IP: netip.MustParseAddr("203.0.113.7"), Country: "ru", ASN: "as12389", Org: "Rostelecom"},
+		geoip.Network{IP: netip.MustParseAddr("198.51.100.9"), Country: "es", ASN: "as215540", Org: "H2nexus"})
+	for _, path := range []string{"/api/v1/overview", "/api/v1/probes", "/api/v1/checks"} {
+		n, raw := network(viewer, path)
+		if n == nil || n.Via == nil || n.Via.Country != "es" || n.Via.ISP != "h2nexus" {
+			t.Errorf("viewer %s: network %+v", path, n)
+		}
+		if strings.Contains(raw, "198.51.100.9") || strings.Contains(raw, "203.0.113.7") {
+			t.Errorf("viewer reads an address of the split agent from %s", path)
+		}
+	}
+	if n, _ := network(admin, "/api/v1/probes"); n == nil || n.Via == nil || n.Via.IP != "198.51.100.9" {
+		t.Errorf("admin probes: network %+v", n)
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/wh3r3ar3you/uptimeforge/internal/geoip"
+	"github.com/wh3r3ar3you/uptimeforge/internal/proto"
 )
 
 // NetworkLabels are the labels a checker gets from the network it connects
@@ -28,6 +29,10 @@ type NetworkView struct {
 	// sees a private address only, see AgentAddr).
 	Reported bool      `json:"reported,omitempty"`
 	At       time.Time `json:"at"`
+	// Via is the network a checker's foreign traffic leaves from, when its
+	// router sends it through a VPN: what global services see, while the
+	// fields above are what domestic ones see (SetSplitNetwork).
+	Via *NetworkView `json:"via,omitempty"`
 }
 
 // AgentAddr is the address an agent's network is judged by: where the
@@ -102,11 +107,71 @@ func (h *Hub) SetNetwork(probeID string, n geoip.Network) {
 	if p.addr.IsValid() && n.IP.IsValid() && n.IP != p.addr {
 		return
 	}
-	now := time.Now()
-	p.network = &NetworkView{Country: n.Country, ASN: n.ASN, Org: n.Org, ISP: geoip.ShortISP(n.Org), Reported: p.addrClaimed, At: now}
-	if n.IP.IsValid() {
-		p.network.IP = n.IP.String()
+	h.setNetwork(probeID, p, n, nil)
+}
+
+// SetSplitNetwork records a checker whose router sends foreign traffic
+// through a VPN: domestic services saw it at local, global ones at global.
+// It is labelled by local, which is what the country's sites see (a label
+// the admin set by hand stays), and reassigned as SetNetwork does; global is
+// kept as the network's Via. Our servers are matched to panel nodes by the
+// address they connect from, so they are never split: they get whichever
+// side that address is. A lookup for addresses the agent no longer reports
+// is ignored.
+func (h *Hub) SetSplitNetwork(probeID string, local, global geoip.Network) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	p := h.probes[probeID]
+	if p == nil || p.cfg.Virtual() {
+		return
 	}
+	local.IP, global.IP = local.IP.Unmap(), global.IP.Unmap()
+	if !p.cfg.Checker() {
+		for _, n := range []geoip.Network{global, local} {
+			if n.IP == p.addr {
+				h.setNetwork(probeID, p, n, nil)
+				return
+			}
+		}
+		return
+	}
+	if !p.reports(local.IP) || !p.reports(global.IP) {
+		return
+	}
+	h.setNetwork(probeID, p, local, p.view(global, time.Now()))
+}
+
+// reports says ip is where the agent connected from or one of the addresses
+// it reported in its hello, or the agent's address is not known.
+// Callers hold h.mu.
+func (p *probe) reports(ip netip.Addr) bool {
+	if !p.addr.IsValid() || !ip.IsValid() || ip == p.addr {
+		return true
+	}
+	for _, r := range p.hello.PublicIPs {
+		if a, err := netip.ParseAddr(r.IP); err == nil && a.Unmap() == ip {
+			return true
+		}
+	}
+	return false
+}
+
+// view is network n as the probe shows it. Callers hold h.mu.
+func (p *probe) view(n geoip.Network, now time.Time) *NetworkView {
+	v := &NetworkView{Country: n.Country, ASN: n.ASN, Org: n.Org, ISP: geoip.ShortISP(n.Org), Reported: p.addrClaimed, At: now}
+	if n.IP.IsValid() {
+		v.IP = n.IP.String()
+		v.Reported = v.Reported || p.addr.IsValid() && n.IP != p.addr // a domestic service's answer
+	}
+	return v
+}
+
+// setNetwork makes n (with via, nil when the network is not split) the
+// probe's network and relabels a checker by n. Callers hold h.mu.
+func (h *Hub) setNetwork(probeID string, p *probe, n geoip.Network, via *NetworkView) {
+	now := time.Now()
+	p.network = p.view(n, now)
+	p.network.Via = via
 	if !p.cfg.Checker() {
 		return
 	}
@@ -138,6 +203,17 @@ func (h *Hub) UnknownNetworks() map[string]netip.Addr {
 		}
 	}
 	return out
+}
+
+// PublicIPs is what the agent's "what is my address" services answered at
+// its last connect, for a lookup made again later (UnknownNetworks).
+func (h *Hub) PublicIPs(probeID string) []proto.PublicIP {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if p := h.probes[probeID]; p != nil {
+		return slices.Clone(p.hello.PublicIPs)
+	}
+	return nil
 }
 
 // setLabels gives one probe new labels. The config is copied, not changed in

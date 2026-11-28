@@ -71,10 +71,27 @@ type Hello struct {
 	// connection itself comes from a private address (a hub behind NAT or a
 	// proxy that hides the client); an address the hub sees always wins.
 	PublicIP string `json:"public_ip,omitempty"`
+	// PublicIPs is every distinct answer of the agent's "what is my address"
+	// services, by group: a router that sends foreign traffic through a VPN
+	// shows domestic services the home network and global ones the VPN exit.
+	PublicIPs []PublicIP `json:"public_ips,omitempty"`
 	// Caps lists what this agent can do beyond protocol Version (agents
 	// older than the field send none).
 	Caps []string `json:"caps,omitempty"`
 }
+
+// PublicIP is one address a group of public services saw the agent at.
+type PublicIP struct {
+	IP    string `json:"ip"`
+	Group string `json:"group"` // PublicIPLocal or PublicIPGlobal
+}
+
+// Public address groups: domestic services (Yandex and the like, reached
+// the way the agent's country's sites are) and global ones (Cloudflare…).
+const (
+	PublicIPLocal  = "local"
+	PublicIPGlobal = "global"
+)
 
 // CapPublicDial: the agent confines a Run with Public set to public
 // addresses at dial time. The hub sends public runs to such agents only.

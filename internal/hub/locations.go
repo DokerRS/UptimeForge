@@ -24,8 +24,8 @@ type Location struct {
 	ASN     string `json:"asn"`
 	ISP     string `json:"isp"`
 	Region  string `json:"region,omitempty"`
-	// Via is the foreign exit of a checker that routes abroad (not filled
-	// yet).
+	// Via is the foreign exit of a checker whose router sends foreign
+	// traffic through a VPN (NetworkView.Via), without its address.
 	Via     *NetworkView `json:"via,omitempty"`
 	Secrets bool         `json:"secrets"`
 	Online  bool         `json:"online"`
@@ -62,10 +62,16 @@ func (h *Hub) Locations(key []byte, withHub bool) []Location {
 		default:
 			continue
 		}
+		var via *NetworkView
+		if n := p.network; kind == LocationChecker && n != nil && n.Via != nil {
+			v := *n.Via
+			v.IP, v.Reported = "", false
+			via = &v
+		}
 		l := p.cfg.Labels
 		out = append(out, Location{
 			ID: locationID(key, id), Kind: kind,
-			Country: l["country"], ASN: l["asn"], ISP: l["isp"], Region: l["region"],
+			Country: l["country"], ASN: l["asn"], ISP: l["isp"], Region: l["region"], Via: via,
 			Secrets: kind == LocationHub || p.cfg.Trusted,
 			Online:  p.runner != nil || p.conn != nil,
 			probe:   id,

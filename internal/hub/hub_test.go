@@ -3292,6 +3292,144 @@ func TestNetworkLabelsKeptAcrossApply(t *testing.T) {
 	}
 }
 
+// rtkNet and h2Net are one checker's two faces: its home ISP, as a domestic
+// service sees it, and the VPN exit its router sends foreign traffic through.
+func rtkNet() geoip.Network {
+	return geoip.Network{IP: netip.MustParseAddr("203.0.113.7"), Country: "ru", ASN: "as12389", Org: "Rostelecom"}
+}
+
+func h2Net() geoip.Network {
+	return geoip.Network{IP: netip.MustParseAddr("198.51.100.9"), Country: "es", ASN: "as215540", Org: "H2nexus"}
+}
+
+// splitConnected is a checker connected from the VPN exit that reported both
+// addresses, as attach leaves it before the lookup.
+func splitConnected(h *Hub, id string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	p := h.probes[id]
+	p.online, p.addr = true, h2Net().IP
+	p.network = &NetworkView{IP: p.addr.String(), At: time.Now()}
+	p.hello.PublicIPs = []proto.PublicIP{{IP: "203.0.113.7", Group: proto.PublicIPLocal}, {IP: "198.51.100.9", Group: proto.PublicIPGlobal}}
+}
+
+// A checker whose router sends foreign traffic through a VPN is labelled by
+// its home network, which is what Russian sites see; the foreign exit is shown
+// as via. It is reassigned like any checker whose labels change.
+func TestSplitNetworkLabelsByLocal(t *testing.T) {
+	h := checkerHub(t, false, tcpCheck("rt", "isp=rostelecom"), tcpCheck("spain", "country=es"))
+	splitConnected(h, "chk")
+	h.SetSplitNetwork("chk", rtkNet(), h2Net())
+
+	h.mu.Lock()
+	labels := maps.Clone(h.probes["chk"].cfg.Labels)
+	h.mu.Unlock()
+	if labels["country"] != "ru" || labels["asn"] != "as12389" || labels["isp"] != "rostelecom" {
+		t.Fatalf("labels %v, want the home network's", labels)
+	}
+	if got := assignedIDs(h, "chk"); !slices.Equal(got, []string{"rt"}) {
+		t.Fatalf("assigned %v, want [rt]", got)
+	}
+	var n *NetworkView
+	for _, p := range h.Snapshot().Probes {
+		if p.ID == "chk" {
+			n = p.Network
+		}
+	}
+	if n == nil || n.IP != "203.0.113.7" || n.Country != "ru" || n.ISP != "rostelecom" || !n.Reported {
+		t.Fatalf("network view %+v", n)
+	}
+	if v := n.Via; v == nil || v.IP != "198.51.100.9" || v.Country != "es" || v.ASN != "as215540" || v.ISP != "h2nexus" || v.Reported || v.Via != nil {
+		t.Fatalf("via %+v", n.Via)
+	}
+
+	// A plain network afterwards (the router lost its VPN) drops via.
+	h.SetNetwork("chk", h2Net())
+	for _, p := range h.Snapshot().Probes {
+		if p.ID == "chk" && (p.Network == nil || p.Network.Via != nil || p.Network.Country != "es") {
+			t.Fatalf("after a plain network %+v", p.Network)
+		}
+	}
+
+	// A lookup for addresses the agent no longer reports is ignored.
+	h.mu.Lock()
+	h.probes["chk"].hello.PublicIPs = nil
+	h.mu.Unlock()
+	h.SetSplitNetwork("chk", rtkNet(), h2Net())
+	h.mu.Lock()
+	country := h.probes["chk"].cfg.Labels["country"]
+	h.mu.Unlock()
+	if country != "es" {
+		t.Fatalf("a stale split relabelled the checker: country=%s", country)
+	}
+}
+
+// A label the admin set by hand stays whatever the split says.
+func TestLockedLabelsWinOverSplit(t *testing.T) {
+	cfg := &Config{DataDir: t.TempDir(), Baseline: []checks.Spec{},
+		Probes: []ProbeConfig{{ID: "chk", Token: "token-chk-0123456789", Role: RoleChecker,
+			Labels: map[string]string{"country": "ge", "isp": "magti"}, LabelsLocked: []string{"country", "isp"}}}}
+	h, err := New(cfg, quietLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	splitConnected(h, "chk")
+	h.SetSplitNetwork("chk", rtkNet(), h2Net())
+	h.mu.Lock()
+	labels := maps.Clone(h.probes["chk"].cfg.Labels)
+	via := h.probes["chk"].network.Via
+	h.mu.Unlock()
+	if labels["country"] != "ge" || labels["isp"] != "magti" || labels["asn"] != "as12389" {
+		t.Fatalf("labels %v: locked ones must stay, the rest from the home network", labels)
+	}
+	if via == nil || via.Country != "es" {
+		t.Fatalf("via %+v", via)
+	}
+}
+
+// Our own servers are matched to panel nodes by the address they connect
+// from: they are never split.
+func TestServerAgentNotSplit(t *testing.T) {
+	h := checkerHub(t, false)
+	splitConnected(h, "srv")
+	h.SetSplitNetwork("srv", rtkNet(), h2Net())
+	h.mu.Lock()
+	n, labels := h.probes["srv"].network, maps.Clone(h.probes["srv"].cfg.Labels)
+	h.mu.Unlock()
+	if n == nil || n.Via != nil || n.IP != "198.51.100.9" || labels["country"] != "" {
+		t.Fatalf("server agent split: %+v %v", n, labels)
+	}
+}
+
+// The public API shows a checker's foreign exit, but not its address.
+func TestLocationsCarryVia(t *testing.T) {
+	h := locHub(t)
+	connectFake(h, "chk-petya")
+	splitConnected(h, "chk-petya")
+	h.SetSplitNetwork("chk-petya", rtkNet(), h2Net())
+	var got *Location
+	for _, l := range h.Locations([]byte("0123456789abcdef0123456789abcdef"), false) {
+		if l.Country == "ru" && l.ASN == "as12389" && l.ISP == "rostelecom" && !l.Secrets {
+			got = &l
+		}
+	}
+	if got == nil {
+		t.Fatal("the split checker is not listed by its home network")
+	}
+	if v := got.Via; v == nil || v.Country != "es" || v.ASN != "as215540" || v.ISP != "h2nexus" || v.IP != "" || v.Reported {
+		t.Fatalf("location via %+v", got.Via)
+	}
+	b, _ := json.Marshal(got)
+	if strings.Contains(string(b), "198.51.100.9") || strings.Contains(string(b), "203.0.113.7") {
+		t.Fatalf("location gives away an address: %s", b)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.probes["chk-petya"].network.Via.IP == "" {
+		t.Fatal("Locations cleared the hub's own view")
+	}
+}
+
 // "Check this config from there" may pick any checker, but a config with a
 // secret is not handed to one nobody vouched for: the answer says why, and
 // the agent sees nothing. A trusted checker, or a check without secrets,
@@ -5225,7 +5363,8 @@ func TestAgentPublicAddress(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRollRig(t, rolloutCfg(t, 1, nil))
 			got := make(chan netip.Addr, 1)
-			r.h.OnAgentAddr = func(id string, ip netip.Addr) { got <- ip }
+			others := make(chan []proto.PublicIP, 1)
+			r.h.OnAgentAddr = func(id string, ip netip.Addr, o []proto.PublicIP) { got <- ip; others <- o }
 			var hd http.Handler = r.h.Handler()
 			if tc.conn.IsValid() {
 				inner := hd
@@ -5243,7 +5382,8 @@ func TestAgentPublicAddress(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer c.CloseNow()
-			hello, _ := proto.Encode(proto.TypeHello, proto.Hello{Proto: proto.Version, Version: "0.2.0", PublicIP: tc.reported})
+			reported := []proto.PublicIP{{IP: "192.0.2.80", Group: proto.PublicIPLocal}}
+			hello, _ := proto.Encode(proto.TypeHello, proto.Hello{Proto: proto.Version, Version: "0.2.0", PublicIP: tc.reported, PublicIPs: reported})
 			if err := c.Write(ctx, websocket.MessageText, hello); err != nil {
 				t.Fatal(err)
 			}
@@ -5251,6 +5391,9 @@ func TestAgentPublicAddress(t *testing.T) {
 			case ip := <-got:
 				if ip != tc.want {
 					t.Fatalf("looked up %v, want %v", ip, tc.want)
+				}
+				if o := <-others; !slices.Equal(o, reported) {
+					t.Fatalf("every reported answer goes to the lookup: %+v", o)
 				}
 			case <-time.After(5 * time.Second):
 				t.Fatal("the hub never looked the agent's address up")
@@ -5393,7 +5536,7 @@ func TestLocationsHideServersAndNames(t *testing.T) {
 			t.Fatalf("location id %q: want p_ and 16 characters", l.ID)
 		}
 		if l.Via != nil {
-			t.Fatalf("via is not filled yet: %+v", l.Via)
+			t.Fatalf("no checker here routes abroad: %+v", l.Via)
 		}
 	}
 	want := []row{

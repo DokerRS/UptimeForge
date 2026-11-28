@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -130,7 +131,7 @@ func (h *Hub) handleAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Info("agent connected", "version", hello.Version, "host", hello.Hostname, "os", hello.OS+"/"+hello.Arch)
 	if h.OnAgentAddr != nil && ip.IsValid() {
-		h.OnAgentAddr(id, ip)
+		h.OnAgentAddr(id, ip, slices.Clone(hello.PublicIPs))
 	}
 
 	go func() {

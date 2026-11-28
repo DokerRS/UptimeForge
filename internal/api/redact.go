@@ -282,12 +282,18 @@ func redactRemnawave(v app.RemnawaveView) app.RemnawaveView {
 }
 
 // redactProbeStatus hides where agents connect from: a checker's address is
-// its owner's home. The country and the operator stay.
+// its owner's home, and its VPN exit (via) is the owner's too. The country
+// and the operator stay.
 func redactProbeStatus(ps []hub.ProbeStatus) {
 	for i := range ps {
-		if n := ps[i].Network; n != nil && n.IP != "" {
+		if n := ps[i].Network; n != nil && (n.IP != "" || n.Via != nil && n.Via.IP != "") {
 			c := *n
 			c.IP = ""
+			if c.Via != nil {
+				v := *c.Via
+				v.IP = ""
+				c.Via = &v
+			}
 			ps[i].Network = &c
 		}
 	}
