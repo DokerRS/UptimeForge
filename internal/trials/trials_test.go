@@ -225,3 +225,28 @@ func TestCasesAreSortedByDevice(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 }
+
+func TestSpares(t *testing.T) {
+	off := false
+	cases := map[string]struct {
+		mut  func(*Rule, *Case)
+		want bool
+	}{
+		"active paid":    {func(*Rule, *Case) {}, true},
+		"expired paid":   {func(_ *Rule, c *Case) { c.Previous.Status = "EXPIRED" }, false},
+		"disabled paid":  {func(_ *Rule, c *Case) { c.Previous.Status = "DISABLED" }, false},
+		"active trial":   {func(_ *Rule, c *Case) { c.Previous = trialUser(5, t0) }, false},
+		"spare_paid off": {func(r *Rule, _ *Case) { r.SparePaid = &off }, false},
+	}
+	for name, tc := range cases {
+		r := rule()
+		c := Case{Trial: trialUser(2, t0), Previous: paidUser(1)}
+		tc.mut(&r, &c)
+		if got := r.Spares(c); got != tc.want {
+			t.Errorf("%s: Spares = %v, want %v", name, got, tc.want)
+		}
+	}
+	if r := rule(); r.SparePaid != nil {
+		t.Errorf("Effective must leave SparePaid nil: %v", *r.SparePaid)
+	}
+}

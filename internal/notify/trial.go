@@ -24,7 +24,7 @@ type TrialUser struct {
 // TrialNotice is one repeat-trial message. It carries no IP and no HWID, by
 // design: the card goes to a chat.
 type TrialNotice struct {
-	Action          string // notify, disable, disable_failed
+	Action          string // notify, spared, disable, disable_failed
 	Trial, Previous TrialUser
 	Others          int // further accounts seen on the device
 	Platform, Model string
@@ -35,19 +35,21 @@ type TrialNotice struct {
 
 var trialTexts = map[string]map[string]string{
 	"ru": {
-		"h_notify": "🆓 Повторный триал", "h_disable": "🔒 Повторный триал отключён", "h_disable_failed": "⚠️ Не удалось отключить триал",
+		"h_notify": "🆓 Повторный триал", "h_spared": "🆓 Повторный триал", "h_disable": "🔒 Повторный триал отключён", "h_disable_failed": "⚠️ Не удалось отключить триал",
 		"trial": "👤 Новый триал", "tg": "✈️ Telegram", "created": "📅 Создан", "device": "📱 Устройство", "added": "🕓 Добавлено",
 		"previous": "👥 Прежний аккаунт", "others": "➕ Ещё аккаунтов на устройстве", "action": "⚖️ Действие",
 		"a_notify": "🔔 только уведомление", "a_disable": "🔒 триал отключён, подключения оборваны", "a_disable_failed": "⚠️ панель не дала отключить",
-		"paid": "оплачен", "trialword": "триал", "error": "Ошибка панели",
+		"a_spared": "🔔 не отключён: прежний аккаунт активен и оплачен",
+		"paid":     "оплачен", "trialword": "триал", "error": "Ошибка панели",
 		"hint": "💡 Чтобы такие триалы отключались сами: Настройки → Remnawave → Повторные триалы → «Уведомлять и отключать».",
 	},
 	"en": {
-		"h_notify": "🆓 Repeat trial", "h_disable": "🔒 Repeat trial disabled", "h_disable_failed": "⚠️ Could not disable the trial",
+		"h_notify": "🆓 Repeat trial", "h_spared": "🆓 Repeat trial", "h_disable": "🔒 Repeat trial disabled", "h_disable_failed": "⚠️ Could not disable the trial",
 		"trial": "👤 New trial", "tg": "✈️ Telegram", "created": "📅 Created", "device": "📱 Device", "added": "🕓 Added",
 		"previous": "👥 Previous account", "others": "➕ More accounts on the device", "action": "⚖️ Action",
 		"a_notify": "🔔 notice only", "a_disable": "🔒 trial disabled, connections closed", "a_disable_failed": "⚠️ the panel refused",
-		"paid": "paid", "trialword": "trial", "error": "Panel error",
+		"a_spared": "🔔 not disabled: the previous account is active and paid",
+		"paid":     "paid", "trialword": "trial", "error": "Panel error",
 		"hint": "💡 To have such trials disabled automatically: Settings → Remnawave → Repeat trials → \"Notify and disable\".",
 	},
 }
@@ -61,7 +63,7 @@ func (f *Formatter) trialDict() map[string]string {
 
 func trialKind(n TrialNotice) string {
 	switch n.Action {
-	case "disable", "disable_failed":
+	case "disable", "disable_failed", "spared":
 		return n.Action
 	}
 	return "notify"

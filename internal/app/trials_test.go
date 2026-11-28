@@ -164,7 +164,7 @@ func TestTrialNotifyModeOnlyNotifies(t *testing.T) {
 
 func TestTrialDisableMode(t *testing.T) {
 	p := newTrialPanel(t)
-	a, sent := trialApp(t, pgtest.URL(t), p, &trials.Rule{Mode: trials.ModeDisable})
+	a, sent := trialApp(t, pgtest.URL(t), p, &trials.Rule{Mode: trials.ModeDisable, SparePaid: &noSpare})
 	a.trialsRound(context.Background(), trialT0)
 	if acts := p.acts(); strings.Join(acts, "|") != `/api/users/20/actions/disable|/api/connections/drop {"dropBy":{"by":"userIds","userIds":[20]}}` {
 		t.Fatalf("panel calls %v", acts)
@@ -180,7 +180,7 @@ func TestTrialDisableMode(t *testing.T) {
 func TestTrialDisableFailureIsStored(t *testing.T) {
 	p := newTrialPanel(t)
 	p.failDis.Store(true)
-	a, sent := trialApp(t, pgtest.URL(t), p, &trials.Rule{Mode: trials.ModeDisable})
+	a, sent := trialApp(t, pgtest.URL(t), p, &trials.Rule{Mode: trials.ModeDisable, SparePaid: &noSpare})
 	a.trialsRound(context.Background(), trialT0)
 	a.trialsRound(context.Background(), trialT0.Add(5*time.Minute)) // not retried silently
 	if acts := p.acts(); len(acts) != 1 || acts[0] != "/api/users/20/actions/disable" {
@@ -201,9 +201,9 @@ func TestTrialDisableFailureIsStored(t *testing.T) {
 func TestTrialCaseOnceAcrossRestart(t *testing.T) {
 	p := newTrialPanel(t)
 	db := pgtest.URL(t)
-	a, sentA := trialApp(t, db, p, &trials.Rule{Mode: trials.ModeDisable})
+	a, sentA := trialApp(t, db, p, &trials.Rule{Mode: trials.ModeDisable, SparePaid: &noSpare})
 	a.trialsRound(context.Background(), trialT0)
-	b, sentB := trialApp(t, db, p, &trials.Rule{Mode: trials.ModeDisable}) // the hub restarted
+	b, sentB := trialApp(t, db, p, &trials.Rule{Mode: trials.ModeDisable, SparePaid: &noSpare}) // the hub restarted
 	b.trialsRound(context.Background(), trialT0.Add(5*time.Minute))
 	if len(sentA()) != 1 || len(sentB()) != 0 {
 		t.Fatalf("cards before %d, after the restart %d", len(sentA()), len(sentB()))
@@ -217,7 +217,7 @@ func TestTrialCaseOnceAcrossRestart(t *testing.T) {
 func TestPartialDevicesActOnNothing(t *testing.T) {
 	p := newTrialPanel(t)
 	p.page2Down.Store(true)
-	a, sent := trialApp(t, pgtest.URL(t), p, &trials.Rule{Mode: trials.ModeDisable})
+	a, sent := trialApp(t, pgtest.URL(t), p, &trials.Rule{Mode: trials.ModeDisable, SparePaid: &noSpare})
 	a.trialsRound(context.Background(), trialT0)
 	if s := sent(); len(s) != 0 {
 		t.Fatalf("acted on a partial list: %+v", s)
@@ -240,7 +240,7 @@ func TestPartialDevicesActOnNothing(t *testing.T) {
 func TestAlreadyDisabledTrialIsNotDisabledAgain(t *testing.T) {
 	p := newTrialPanel(t)
 	p.disabled.Store(true)
-	a, sent := trialApp(t, pgtest.URL(t), p, &trials.Rule{Mode: trials.ModeDisable})
+	a, sent := trialApp(t, pgtest.URL(t), p, &trials.Rule{Mode: trials.ModeDisable, SparePaid: &noSpare})
 	a.trialsRound(context.Background(), trialT0)
 	if acts := p.acts(); len(acts) != 0 {
 		t.Fatalf("disabled again: %v", acts)
@@ -270,7 +270,7 @@ func TestTrialOffDoesNotPoll(t *testing.T) {
 // the case would stay half-done (action "") forever.
 func TestTrialShutdownMidCaseFinishesIt(t *testing.T) {
 	p := newTrialPanel(t)
-	a, _ := trialApp(t, pgtest.URL(t), p, &trials.Rule{Mode: trials.ModeDisable})
+	a, _ := trialApp(t, pgtest.URL(t), p, &trials.Rule{Mode: trials.ModeDisable, SparePaid: &noSpare})
 	var mu sync.Mutex
 	var sent []notify.TrialNotice
 	var sendErr error
@@ -296,5 +296,23 @@ func TestTrialShutdownMidCaseFinishesIt(t *testing.T) {
 	defer mu.Unlock()
 	if len(sent) != 1 || sent[0].Action != "disable" || sendErr != nil {
 		t.Fatalf("cards %+v, send ctx %v", sent, sendErr)
+	}
+}
+
+var noSpare = false
+
+func TestDisableModeSparesActivePaid(t *testing.T) {
+	p := newTrialPanel(t)
+	a, sent := trialApp(t, pgtest.URL(t), p, &trials.Rule{Mode: trials.ModeDisable})
+	a.trialsRound(context.Background(), trialT0)
+	a.trialsRound(context.Background(), trialT0.Add(5*time.Minute))
+	if acts := p.acts(); len(acts) != 0 {
+		t.Fatalf("a spared case touched the panel: %v", acts)
+	}
+	if s := sent(); len(s) != 1 || s[0].Action != "spared" || s[0].Error != "" || s[0].Trial.Status != "ACTIVE" {
+		t.Fatalf("cards %+v", s)
+	}
+	if v := oneCase(t, a); v.Cases[0].Action != "spared" || v.Cases[0].Error != "" {
+		t.Fatalf("case %+v", v.Cases[0])
 	}
 }

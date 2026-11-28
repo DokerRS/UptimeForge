@@ -152,12 +152,15 @@ func (a *App) trialsLoad(ctx context.Context) error {
 
 // trialAct stores a case and acts on it once: in disable mode it disables the
 // trial and then closes its connections (a refused disable closes nothing);
-// the previous account is never touched. Then the card goes out. The error
+// the previous account is never touched. A trial whose earlier
+// account is active and paid is spared (action "spared"). Then the card goes out. The error
 // returned is the store's: the case is not acted on.
 func (a *App) trialAct(ctx context.Context, at time.Time, rule trials.Rule, k trials.Case) error {
 	disable := rule.Mode == trials.ModeDisable && k.Trial.Status != "DISABLED"
 	action := "notify"
-	if disable {
+	if disable && rule.Spares(k) {
+		disable, action = false, "spared" // reported, never disabled
+	} else if disable {
 		action = "" // until the panel answers
 	}
 	tc := store.TrialCase{At: at, Trial: k.Trial.ID, Previous: k.Previous.ID, Hash: k.Hash, Others: k.Others,

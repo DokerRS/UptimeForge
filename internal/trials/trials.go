@@ -44,6 +44,10 @@ type Rule struct {
 	// shared family device or a reseller); 0 never skips.
 	IgnoreOver int             `yaml:"ignore_over" json:"ignore_over,omitempty"`
 	Interval   checks.Duration `yaml:"interval" json:"interval,omitempty"` // between rounds, default 5m
+	// SparePaid keeps a trial from being disabled when the earlier account is
+	// active and not a trial (usually the same person's second Telegram or a
+	// family member). nil: on.
+	SparePaid *bool `yaml:"spare_paid" json:"spare_paid,omitempty"`
 }
 
 // Effective is the rule with defaults filled in; r may be nil.
@@ -52,6 +56,10 @@ func (r *Rule) Effective() Rule {
 	if r != nil {
 		o = *r
 		o.Profiles = slices.Clone(r.Profiles)
+		if r.SparePaid != nil {
+			v := *r.SparePaid
+			o.SparePaid = &v
+		}
 	}
 	if o.Mode == "" {
 		o.Mode = ModeNotify
@@ -145,6 +153,15 @@ func (r Rule) IsTrial(u User) bool {
 		}
 	}
 	return false
+}
+
+// Spares tells a case that is reported but never disabled: spare_paid is on
+// and the previous account is active and not a trial.
+func (r Rule) Spares(c Case) bool {
+	if r.SparePaid != nil && !*r.SparePaid {
+		return false
+	}
+	return c.Previous.Status == "ACTIVE" && !r.IsTrial(c.Previous)
 }
 
 // HashHWID is the form a device id is stored and sent in: lowercase hex SHA-256.

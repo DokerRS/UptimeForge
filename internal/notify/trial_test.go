@@ -88,3 +88,21 @@ func TestTrialTestIsASampleCard(t *testing.T) {
 		t.Fatalf("calls %+v", c)
 	}
 }
+
+func TestSparedCard(t *testing.T) {
+	n := SampleTrial()
+	n.Action = "spared"
+	ru, en := &Formatter{Lang: "ru"}, &Formatter{Lang: "en"}
+	s := ru.RichTrial(n)
+	for _, want := range []string{"<h3>🆓 Повторный триал</h3>", "🔔 не отключён: прежний аккаунт активен и оплачен"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("ru spared has no %q:\n%s", want, s)
+		}
+	}
+	if strings.Contains(s, "💡") || strings.Contains(ru.Trial(n), "💡") {
+		t.Errorf("spared carries the notify hint:\n%s", s)
+	}
+	if s := en.Trial(n); !strings.Contains(s, "not disabled: the previous account is active and paid") || strings.Contains(s, "💡") {
+		t.Errorf("en spared:\n%s", s)
+	}
+}
