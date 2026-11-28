@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/wh3r3ar3you/uptimeforge/internal/store/pgtest"
 )
@@ -20,27 +21,32 @@ func TestAPITokenLifecycle(t *testing.T) {
 	if !strings.HasPrefix(raw, "uf_") || tok.ID == "" || tok.Points != "checkers+hub" || tok.Concurrent != 5 || tok.PerHour != 100 {
 		t.Fatalf("raw=%q tok=%+v", raw, tok)
 	}
-	list := a.APITokens(ctx)
+	list, err := a.APITokens(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(list) != 1 || list[0].ID != tok.ID {
 		t.Fatalf("list: %+v", list)
 	}
 	if list[0].Hash != "" {
 		t.Fatalf("list exposes hash")
 	}
-	got, ok := a.AuthAPIToken(ctx, raw)
-	if !ok || got.ID != tok.ID {
+	got, ok, err := a.AuthAPIToken(ctx, raw)
+	if err != nil || !ok || got.ID != tok.ID {
 		t.Fatalf("auth: %v %+v", ok, got)
 	}
-	if _, ok := a.AuthAPIToken(ctx, raw+"x"); ok {
+	if _, ok, err := a.AuthAPIToken(ctx, raw+"x"); ok || err != nil {
 		t.Fatal("wrong token accepted")
 	}
-	if _, ok := a.AuthAPIToken(ctx, ""); ok {
-		t.Fatal("empty token accepted")
+	for _, bad := range []string{"", "uf_", "uf_!!", "Bearer " + raw} {
+		if _, ok, err := a.AuthAPIToken(ctx, bad); ok || err != nil {
+			t.Fatalf("malformed %q: ok=%v err=%v", bad, ok, err)
+		}
 	}
 	if err := a.RevokeAPIToken(ctx, tok.ID); err != nil {
 		t.Fatal(err)
 	}
-	if len(a.APITokens(ctx)) != 0 {
+	if l, _ := a.APITokens(ctx); len(l) != 0 {
 		t.Fatal("not revoked")
 	}
 }
@@ -56,7 +62,7 @@ func TestRevokedTokenFails(t *testing.T) {
 	if err := a.RevokeAPIToken(ctx, tok.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := a.AuthAPIToken(ctx, raw); ok {
+	if _, ok, err := a.AuthAPIToken(ctx, raw); ok || err != nil {
 		t.Fatal("revoked token still authenticates")
 	}
 	if err := a.RevokeAPIToken(ctx, tok.ID); err == nil {
@@ -121,5 +127,73 @@ func TestLocationKeyStable(t *testing.T) {
 	k2, err := b.LocationKey(ctx)
 	if err != nil || string(k2) != string(keys[0]) {
 		t.Fatalf("key changed across restart: %v", err)
+	}
+}
+
+func TestAPITokenLastUsedThrottle(t *testing.T) {
+	ctx := context.Background()
+	a := newApp(t, Options{DatabaseURL: pgtest.URL(t), DataDir: t.TempDir()})
+	t.Cleanup(func() { a.Store.Close() })
+	raw, _, err := a.CreateAPIToken(ctx, APIToken{Name: "u"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := a.AuthAPIToken(ctx, raw); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	l1, _ := a.APITokens(ctx)
+	if l1[0].LastUsed.IsZero() {
+		t.Fatal("first auth did not record last_used")
+	}
+	if _, ok, err := a.AuthAPIToken(ctx, raw); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	l2, _ := a.APITokens(ctx)
+	if !l2[0].LastUsed.Equal(l1[0].LastUsed) {
+		t.Fatal("second auth within a minute rewrote last_used")
+	}
+	// a minute later the write happens again
+	a.apiTokens.mu.Lock()
+	old := time.Now().Add(-2 * time.Minute).UTC()
+	a.Store.PutSetting(ctx, settingTokensUsed, map[string]time.Time{l1[0].ID: old})
+	a.apiTokens.mu.Unlock()
+	a.AuthAPIToken(ctx, raw)
+	l3, _ := a.APITokens(ctx)
+	if !l3[0].LastUsed.After(old) {
+		t.Fatal("last_used not refreshed after a minute")
+	}
+}
+
+// A last-used write is due, the token is revoked, and it authenticates again:
+// the request path must not bring it back.
+func TestRevokedTokenStaysRevokedAfterUsedWrite(t *testing.T) {
+	ctx := context.Background()
+	a := newApp(t, Options{DatabaseURL: pgtest.URL(t), DataDir: t.TempDir()})
+	t.Cleanup(func() { a.Store.Close() })
+	raw, tok, err := a.CreateAPIToken(ctx, APIToken{Name: "r"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := a.AuthAPIToken(ctx, raw); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	// throttle expired: the next auth would write
+	old := time.Now().Add(-2 * time.Minute).UTC()
+	if err := a.Store.PutSetting(ctx, settingTokensUsed, map[string]time.Time{tok.ID: old}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.RevokeAPIToken(ctx, tok.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := a.AuthAPIToken(ctx, raw); ok || err != nil {
+		t.Fatalf("revoked token authenticated: ok=%v err=%v", ok, err)
+	}
+	if l, _ := a.APITokens(ctx); len(l) != 0 {
+		t.Fatalf("revoked token listed: %+v", l)
+	}
+	var used map[string]time.Time
+	a.Store.GetSetting(ctx, settingTokensUsed, &used)
+	if _, ok := used[tok.ID]; ok {
+		t.Fatal("revoked id left in last-used times")
 	}
 }

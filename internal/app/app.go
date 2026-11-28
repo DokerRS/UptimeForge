@@ -70,6 +70,8 @@ type App struct {
 	geo       geoDB
 	geoNeed   chan struct{} // wakes keepGeo: something wants a lookup
 
+	apiTokens apiTokenState
+
 	inviteMu sync.Mutex // one invite change at a time: a code is spent once
 }
 

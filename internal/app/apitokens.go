@@ -16,6 +16,7 @@ import (
 
 const (
 	settingAPITokens   = "api_tokens"
+	settingTokensUsed  = "api_tokens_used" // map[id]time, written at most once a minute per token
 	settingLocationKey = "api_location_key"
 	tokenPrefix        = "uf_"
 	lastUsedEvery      = time.Minute
@@ -58,11 +59,15 @@ func (s storedToken) token() APIToken {
 		PerHour: s.PerHour, Secrets: s.Secrets, Created: s.Created, LastUsed: s.LastUsed}
 }
 
-var (
-	tokenMu   sync.Mutex // token list read-modify-write
-	locKeyMu  sync.Mutex // first creation of the location key
-	usedWrite = map[string]time.Time{}
-)
+// apiTokenState is the in-process guard for token settings. The hub is a
+// single instance and settings are read-modify-write everywhere, so a mutex
+// per App is the whole story; there is no DB-level atomicity. The request
+// path never writes the token list: last-used times live in their own
+// setting, so a stale read cannot bring a revoked token back.
+type apiTokenState struct {
+	mu       sync.Mutex // token list and last-used times: load and write under it
+	locKeyMu sync.Mutex // first creation of the location key
+}
 
 func hashToken(raw string) string {
 	h := sha256.Sum256([]byte(raw))
@@ -75,6 +80,17 @@ func randHex(n int) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(b), nil
+}
+
+func (a *App) loadUsed(ctx context.Context) (map[string]time.Time, error) {
+	used := map[string]time.Time{}
+	if _, err := a.Store.GetSetting(ctx, settingTokensUsed, &used); err != nil {
+		return nil, err
+	}
+	if used == nil {
+		used = map[string]time.Time{}
+	}
+	return used, nil
 }
 
 func (a *App) loadTokens(ctx context.Context) ([]storedToken, error) {
@@ -124,8 +140,8 @@ func (a *App) CreateAPIToken(ctx context.Context, t APIToken) (string, APIToken,
 	}
 	t.ID, t.Hash, t.Created, t.LastUsed = id, hashToken(raw), time.Now().UTC(), time.Time{}
 
-	tokenMu.Lock()
-	defer tokenMu.Unlock()
+	a.apiTokens.mu.Lock()
+	defer a.apiTokens.mu.Unlock()
 	list, err := a.loadTokens(ctx)
 	if err != nil {
 		return "", APIToken{}, err
@@ -140,25 +156,32 @@ func (a *App) CreateAPIToken(ctx context.Context, t APIToken) (string, APIToken,
 }
 
 // APITokens lists the tokens without their hashes.
-func (a *App) APITokens(ctx context.Context) []APIToken {
-	tokenMu.Lock()
+func (a *App) APITokens(ctx context.Context) ([]APIToken, error) {
+	a.apiTokens.mu.Lock()
+	defer a.apiTokens.mu.Unlock()
 	list, err := a.loadTokens(ctx)
-	tokenMu.Unlock()
 	if err != nil {
-		a.Log.Warn("api tokens: load", "err", err)
+		return nil, err
+	}
+	used, err := a.loadUsed(ctx)
+	if err != nil {
+		return nil, err
 	}
 	out := make([]APIToken, 0, len(list))
 	for _, s := range list {
 		t := s.token()
 		t.Hash = ""
+		if u, ok := used[s.ID]; ok {
+			t.LastUsed = u
+		}
 		out = append(out, t)
 	}
-	return out
+	return out, nil
 }
 
 func (a *App) RevokeAPIToken(ctx context.Context, id string) error {
-	tokenMu.Lock()
-	defer tokenMu.Unlock()
+	a.apiTokens.mu.Lock()
+	defer a.apiTokens.mu.Unlock()
 	list, err := a.loadTokens(ctx)
 	if err != nil {
 		return err
@@ -166,8 +189,18 @@ func (a *App) RevokeAPIToken(ctx context.Context, id string) error {
 	for i, s := range list {
 		if s.ID == id {
 			list = append(list[:i], list[i+1:]...)
-			delete(usedWrite, id)
-			return a.Store.PutSetting(ctx, settingAPITokens, list)
+			if err := a.Store.PutSetting(ctx, settingAPITokens, list); err != nil {
+				return err
+			}
+			used, err := a.loadUsed(ctx)
+			if err != nil {
+				return err
+			}
+			if _, ok := used[id]; ok {
+				delete(used, id)
+				return a.Store.PutSetting(ctx, settingTokensUsed, used)
+			}
+			return nil
 		}
 	}
 	return errors.New("token not found")
@@ -175,17 +208,18 @@ func (a *App) RevokeAPIToken(ctx context.Context, id string) error {
 
 // AuthAPIToken finds the token whose hash matches raw. LastUsed is written at
 // most once a minute so a busy client does not rewrite the row per request.
-func (a *App) AuthAPIToken(ctx context.Context, raw string) (APIToken, bool) {
+// A storage failure is an error; an unknown, revoked or malformed token is
+// (zero, false, nil).
+func (a *App) AuthAPIToken(ctx context.Context, raw string) (APIToken, bool, error) {
 	if !strings.HasPrefix(raw, tokenPrefix) {
-		return APIToken{}, false
+		return APIToken{}, false, nil
 	}
 	want := []byte(hashToken(raw))
-	tokenMu.Lock()
-	defer tokenMu.Unlock()
+	a.apiTokens.mu.Lock()
+	defer a.apiTokens.mu.Unlock()
 	list, err := a.loadTokens(ctx)
 	if err != nil {
-		a.Log.Warn("api tokens: load", "err", err)
-		return APIToken{}, false
+		return APIToken{}, false, err
 	}
 	found := -1
 	for i, s := range list {
@@ -194,32 +228,35 @@ func (a *App) AuthAPIToken(ctx context.Context, raw string) (APIToken, bool) {
 		}
 	}
 	if found < 0 {
-		return APIToken{}, false
+		return APIToken{}, false, nil
 	}
 	now := time.Now().UTC()
-	s := &list[found]
-	last := s.LastUsed
-	if w := usedWrite[s.ID]; w.After(last) {
-		last = w
+	s := list[found]
+	used, err := a.loadUsed(ctx)
+	if err != nil {
+		return APIToken{}, false, err
+	}
+	last, seen := used[s.ID]
+	if !seen {
+		last = s.LastUsed
 	}
 	if now.Sub(last) >= lastUsedEvery {
-		s.LastUsed = now
-		if err := a.Store.PutSetting(ctx, settingAPITokens, list); err != nil {
+		used[s.ID] = now
+		last = now
+		if err := a.Store.PutSetting(ctx, settingTokensUsed, used); err != nil {
 			a.Log.Warn("api tokens: last used", "err", err)
-		} else {
-			usedWrite[s.ID] = now
 		}
 	}
 	t := s.token()
-	t.Hash = ""
-	return t, true
+	t.Hash, t.LastUsed = "", last
+	return t, true, nil
 }
 
 // LocationKey is the secret behind public location ids: 32 random bytes made
 // once and kept in settings.
 func (a *App) LocationKey(ctx context.Context) ([]byte, error) {
-	locKeyMu.Lock()
-	defer locKeyMu.Unlock()
+	a.apiTokens.locKeyMu.Lock()
+	defer a.apiTokens.locKeyMu.Unlock()
 	var enc string
 	found, err := a.Store.GetSetting(ctx, settingLocationKey, &enc)
 	if err != nil {
