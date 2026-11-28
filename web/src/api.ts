@@ -192,7 +192,7 @@ export interface HubConfig {
   templates?: Record<string, Record<string, string>>;
   telegram?: { token: string; chat_id: number; topics?: Record<string, number>; routes?: Record<string, TelegramRoute>; rules?: TelegramRule[]; api_url?: string; proxy?: string; admins?: number[] } | null;
   webhook?: { url: string; headers?: Record<string, string>; secret?: string } | null;
-  remnawave?: { url: string; token: string; headers?: Record<string, string> ; drop?: { off?: boolean; percent?: number; min_users?: number; window?: string }; prune?: boolean; abuse?: AbuseRule } | null;
+  remnawave?: { url: string; token: string; headers?: Record<string, string> ; drop?: { off?: boolean; percent?: number; min_users?: number; window?: string }; prune?: boolean; abuse?: AbuseRule; trials?: TrialsRule } | null;
 }
 
 export interface Settings { config: HubConfig; managed: Record<string, boolean> }
@@ -590,3 +590,24 @@ export interface AbuseUserView { user: AbuseUser; state: { level?: string; notif
 export const useAbuse = () => useQuery({ queryKey: ['abuse'], queryFn: () => api<AbuseView>('GET', '/api/v1/abuse'), refetchInterval: 30_000 });
 export const useAbuseUser = (id: number | null) =>
   useQuery({ enabled: id != null, queryKey: ['abuse', id], queryFn: () => api<AbuseUserView>('GET', `/api/v1/abuse/${id}`) });
+
+/** remnawave.trials: a repeat trial on a device another account already had. */
+export interface TrialProfile { devices: number; traffic_gb: number; days: number }
+export interface TrialsRule {
+  mode?: 'off' | 'notify' | 'disable'; profiles?: TrialProfile[]; tolerance?: string; recent?: string; interval?: string;
+  ignore_over?: number; spare_paid?: boolean;
+}
+export interface TrialCase {
+  at: string; trial: number; previous: number; hash: string; others: number; platform?: string; model?: string; os?: string;
+  device_at: string; action: 'notify' | 'disable' | 'disable_failed' | 'spared' | ''; error?: string; trial_name?: string; previous_name?: string;
+}
+export interface TrialsView { mode: string; at?: string; error?: string; cases: TrialCase[] }
+export interface TrialDevice {
+  user: number; username: string; status: string; hwid: string; platform?: string; os?: string; model?: string; user_agent?: string; ip?: string; created: string;
+}
+export interface TrialHwidView { hash: string; devices: TrialDevice[] }
+export interface TrialPreview { profile: TrialProfile; users: number }
+
+export const useTrials = () => useQuery({ queryKey: ['trials'], queryFn: () => api<TrialsView>('GET', '/api/v1/trials'), refetchInterval: 30_000 });
+export const useTrialHwid = (hash: string | null) =>
+  useQuery({ enabled: !!hash, queryKey: ['trials', 'hwid', hash], queryFn: () => api<TrialHwidView>('GET', `/api/v1/trials/hwid/${hash}`) });
