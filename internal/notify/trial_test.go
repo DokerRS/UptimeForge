@@ -94,7 +94,7 @@ func TestSparedCard(t *testing.T) {
 	n.Action = "spared"
 	ru, en := &Formatter{Lang: "ru"}, &Formatter{Lang: "en"}
 	s := ru.RichTrial(n)
-	for _, want := range []string{"<h3>🆓 Повторный триал</h3>", "🔔 не отключён: прежний аккаунт активен и оплачен"} {
+	for _, want := range []string{"<h3>🆓 Повторный триал</h3>", "🔔 не отключён: на устройстве есть активный оплаченный аккаунт"} {
 		if !strings.Contains(s, want) {
 			t.Errorf("ru spared has no %q:\n%s", want, s)
 		}
@@ -102,7 +102,47 @@ func TestSparedCard(t *testing.T) {
 	if strings.Contains(s, "💡") || strings.Contains(ru.Trial(n), "💡") {
 		t.Errorf("spared carries the notify hint:\n%s", s)
 	}
-	if s := en.Trial(n); !strings.Contains(s, "not disabled: the previous account is active and paid") || strings.Contains(s, "💡") {
+	if s := en.Trial(n); !strings.Contains(s, "not disabled: an active paid account is on the device") || strings.Contains(s, "💡") {
 		t.Errorf("en spared:\n%s", s)
+	}
+}
+
+// In disable mode a trial the panel has disabled already is said so, without
+// the hint to turn auto-disable on (it is on).
+func TestAlreadyDisabledCard(t *testing.T) {
+	n := SampleTrial()
+	n.Action, n.Trial.Status = "already_disabled", "DISABLED"
+	ru, en := &Formatter{Lang: "ru"}, &Formatter{Lang: "en"}
+	for _, s := range []string{ru.RichTrial(n), ru.Trial(n)} {
+		if !strings.Contains(s, "🔒 уже отключён в панели") || strings.Contains(s, "💡") || strings.Contains(s, "только уведомление") {
+			t.Errorf("ru already_disabled:\n%s", s)
+		}
+	}
+	for _, s := range []string{en.RichTrial(n), en.Trial(n)} {
+		if !strings.Contains(s, "already disabled in the panel") || strings.Contains(s, "💡") || strings.Contains(s, "notice only") {
+			t.Errorf("en already_disabled:\n%s", s)
+		}
+	}
+}
+
+// The disable went through but closing the connections failed: the action row
+// must not say they were closed.
+func TestDisabledButNotDroppedCard(t *testing.T) {
+	n := SampleTrial()
+	n.Action, n.Error = "disable", "HTTP 502"
+	ru, en := &Formatter{Lang: "ru"}, &Formatter{Lang: "en"}
+	for _, s := range []string{ru.RichTrial(n), ru.Trial(n)} {
+		if !strings.Contains(s, "отключён, но подключения не оборваны") || strings.Contains(s, "подключения оборваны") || !strings.Contains(s, "HTTP 502") {
+			t.Errorf("ru disable without drop:\n%s", s)
+		}
+	}
+	for _, s := range []string{en.RichTrial(n), en.Trial(n)} {
+		if !strings.Contains(s, "disabled, connections not closed") || strings.Contains(s, "connections closed") || !strings.Contains(s, "HTTP 502") {
+			t.Errorf("en disable without drop:\n%s", s)
+		}
+	}
+	n.Error = ""
+	if s := ru.RichTrial(n); !strings.Contains(s, "триал отключён, подключения оборваны") {
+		t.Errorf("ru disable:\n%s", s)
 	}
 }
