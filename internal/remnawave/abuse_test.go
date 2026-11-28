@@ -236,3 +236,68 @@ func TestHWIDDevicesFailsWhole(t *testing.T) {
 		t.Fatalf("got %d devices, err %v", len(got), err)
 	}
 }
+
+// shortPanel says it has total items but its second page comes back empty:
+// the list is partial and must not be taken as complete.
+func shortPanel(t *testing.T) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		first := r.URL.Query().Get("start") == "0"
+		switch r.URL.Path {
+		case "/api/hwid/devices":
+			if !first {
+				fmt.Fprint(w, `{"response":{"devices":[],"total":1500}}`)
+				return
+			}
+			var devs []string
+			for i := 0; i < 1000; i++ {
+				devs = append(devs, fmt.Sprintf(`{"hwid":"h%d","userId":%d,"createdAt":"2026-11-20T10:00:00Z"}`, i, i))
+			}
+			fmt.Fprintf(w, `{"response":{"devices":[%s],"total":1500}}`, strings.Join(devs, ","))
+		case "/api/users":
+			if !first {
+				fmt.Fprint(w, `{"response":{"users":[],"total":1500}}`)
+				return
+			}
+			var users []string
+			for i := 0; i < 1000; i++ {
+				users = append(users, fmt.Sprintf(`{"id":%d,"username":"u%d","status":"ACTIVE","createdAt":"2026-11-20T10:00:00Z"}`, i, i))
+			}
+			fmt.Fprintf(w, `{"response":{"users":[%s],"total":1500}}`, strings.Join(users, ","))
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+}
+
+func TestEarlyEmptyPageIsAnError(t *testing.T) {
+	srv := shortPanel(t)
+	defer srv.Close()
+	c := New(srv.URL, token)
+	devs, err := c.HWIDDevices(context.Background())
+	if err == nil || devs != nil || !strings.Contains(err.Error(), "1000 of 1500") {
+		t.Errorf("devices: got %d, err %v", len(devs), err)
+	}
+	users, err := c.AbuseUsers(context.Background())
+	if err == nil || users != nil || !strings.Contains(err.Error(), "1000 of 1500") {
+		t.Fatalf("users: got %d, err %v", len(users), err)
+	}
+}
+
+// An empty panel is a whole, empty list.
+func TestEmptyPanelIsNoError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/users" {
+			fmt.Fprint(w, `{"response":{"users":[],"total":0}}`)
+			return
+		}
+		fmt.Fprint(w, `{"response":{"devices":[],"total":0}}`)
+	}))
+	defer srv.Close()
+	c := New(srv.URL, token)
+	if d, err := c.HWIDDevices(context.Background()); err != nil || len(d) != 0 {
+		t.Fatalf("devices %v %v", d, err)
+	}
+	if u, err := c.AbuseUsers(context.Background()); err != nil || len(u) != 0 {
+		t.Fatalf("users %v %v", u, err)
+	}
+}

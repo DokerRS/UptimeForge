@@ -2,6 +2,7 @@ package remnawave
 
 import (
 	"context"
+	"fmt"
 	"net/url"
 	"strconv"
 	"time"
@@ -20,8 +21,8 @@ type HWIDDevice struct {
 	CreatedAt time.Time
 }
 
-// HWIDDevices reads every registered device, a thousand per page. A failing
-// page fails the whole call: a partial list must never be acted on.
+// HWIDDevices reads every registered device, a thousand per page. A failing or
+// missing page fails the whole call: a partial list must never be acted on.
 func (c *Client) HWIDDevices(ctx context.Context) ([]HWIDDevice, error) {
 	const size = 1000
 	var all []HWIDDevice
@@ -52,6 +53,10 @@ func (c *Client) HWIDDevices(ctx context.Context) ([]HWIDDevice, error) {
 		for _, d := range page.Devices {
 			all = append(all, HWIDDevice{HWID: d.HWID, UserID: d.UserID, Platform: str(d.Platform), OSVersion: str(d.OSVersion),
 				Model: str(d.Model), UserAgent: str(d.UserAgent), RequestIP: str(d.RequestIP), CreatedAt: d.CreatedAt})
+		}
+		if len(page.Devices) == 0 && start < page.Total {
+			// The panel stopped short of what it counted: a partial list.
+			return nil, fmt.Errorf("remnawave: the panel's list ended at %d of %d", len(all), page.Total)
 		}
 		if len(page.Devices) == 0 || start+len(page.Devices) >= page.Total {
 			return all, nil

@@ -90,7 +90,8 @@ type UserBrief struct {
 	TrafficBytes int64     `json:"trafficLimitBytes"` // 0: unlimited
 }
 
-// AbuseUsers reads every user, a thousand per page.
+// AbuseUsers reads every user, a thousand per page. A failing or missing page
+// fails the whole call: a partial list must never be acted on.
 func (c *Client) AbuseUsers(ctx context.Context) ([]UserBrief, error) {
 	const size = 1000
 	var all []UserBrief
@@ -128,6 +129,10 @@ func (c *Client) AbuseUsers(ctx context.Context) ([]UserBrief, error) {
 				b.Tag = *u.Tag
 			}
 			all = append(all, b)
+		}
+		if len(page.Users) == 0 && start < page.Total {
+			// The panel stopped short of what it counted: a partial list.
+			return nil, fmt.Errorf("remnawave: the panel's list ended at %d of %d", len(all), page.Total)
 		}
 		if len(page.Users) == 0 || start+len(page.Users) >= page.Total {
 			return all, nil
