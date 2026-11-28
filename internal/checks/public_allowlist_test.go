@@ -111,8 +111,6 @@ func TestXrayAllowlistAcceptsParsedLinks(t *testing.T) {
 		"ss://" + b64("aes-256-gcm:pw") + "@1.1.1.1:8388#n",
 		"ss://" + b64("aes-256-gcm:pw@1.1.1.1:8388"),
 		uuid + "security=tls&ech=" + url.QueryEscape(echPlus),
-		"hysteria2://auth@1.1.1.1:443?sni=x&insecure=1&pinSHA256=ab&obfs=salamander&obfs-password=p",
-		"hy2://user:pw@1.1.1.1:443,20000-30000",
 		"socks5://u:p@1.1.1.1:1080", "socks://1.1.1.1:1080", "http://u:p@1.1.1.1:8080", "https://1.1.1.1:8443",
 	}
 	// Links used by the xray package's own tests.
@@ -131,7 +129,13 @@ func TestXrayAllowlistAcceptsParsedLinks(t *testing.T) {
 			continue
 		}
 		parsed++
-		if _, err := outboundHosts(l.Outbound, true); err != nil {
+		_, err = outboundHosts(l.Outbound, true)
+		switch {
+		case l.Protocol == "hysteria2":
+			if err == nil { // refused for public runs, see xrayProtocols
+				t.Errorf("%.70s: hysteria allowed", raw)
+			}
+		case err != nil:
 			t.Errorf("%.70s: %v", raw, err)
 		}
 	}

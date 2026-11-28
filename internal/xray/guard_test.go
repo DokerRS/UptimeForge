@@ -2,7 +2,10 @@ package xray
 
 import (
 	"context"
+	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"sync"
 	"sync/atomic"
@@ -89,8 +92,8 @@ func TestGuardedInstanceAsksBeforeDialing(t *testing.T) {
 }
 
 // Dials are told apart by the outbound tag xray carries: a guarded tag is
-// judged (and after Close refuses everything), another tag is not, and a
-// dial without any tag is judged by every running guard.
+// judged (and after Close refuses everything); another tag, or none at all,
+// is not.
 func TestGuardAttribution(t *testing.T) {
 	loop := netip.MustParseAddrPort("127.0.0.1:80")
 	tagged := func(tag string) context.Context {
@@ -101,22 +104,81 @@ func TestGuardAttribution(t *testing.T) {
 	}
 	const tag = guardTagPrefix + "test"
 	guards.Store(tag, &guard{allow: func(ap netip.AddrPort) bool { return ap.Addr().Is4() && !ap.Addr().IsLoopback() }})
-	guardCount.Add(1)
 	if g := guardOf(tagged(tag)); g == nil || g(loop) || !g(netip.MustParseAddrPort("1.1.1.1:443")) {
 		t.Fatal("guarded tag not judged")
 	}
 	if guardOf(tagged("target")) != nil {
 		t.Fatal("another instance's dial was judged")
 	}
-	if g := guardOf(context.Background()); g == nil || g(loop) {
-		t.Fatal("an unattributed dial passed while a guard runs")
+	if guardOf(context.Background()) != nil {
+		t.Fatal("an unattributed dial was judged: it is not the guarded run's")
 	}
 	retireGuard(tag)
 	if g := guardOf(tagged(tag)); g == nil || g(netip.MustParseAddrPort("1.1.1.1:443")) {
 		t.Fatal("a closed guarded instance's tag still dials")
 	}
-	if guardOf(context.Background()) != nil {
-		t.Fatal("a closed guard still judges unattributed dials")
-	}
 	guards.Delete(tag)
+}
+
+// Regular monitoring keeps working while a public run is guarded: an
+// unguarded instance reaches its server on loopback, again and again,
+// while a guarded one keeps being refused next to it.
+func TestRegularInstanceUnaffectedByGuardedOne(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+	server, err := StartServer(fmt.Sprintf(`{"log":{"loglevel":"none"},"inbounds":[{"listen":"127.0.0.1","port":%d,
+		"protocol":"vless","settings":{"clients":[{"id":%q}],"decryption":"none"}}],"outbounds":[{"protocol":"freedom"}]}`, port, testUUID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+	defer target.Close()
+	l, err := ParseLink(fmt.Sprintf("vless://%s@127.0.0.1:%d?type=tcp&security=none#x", testUUID, port))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var refused atomic.Int32
+	guarded, err := StartGuarded(l.Outbound, func(netip.AddrPort) bool { refused.Add(1); return false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guarded.Close()
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				dialThrough(guarded)
+			}
+		}
+	}()
+
+	plain, err := Start(l.Outbound, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plain.Close()
+	for i := range 5 {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		pr := Probe(ctx, plain.DialContext, ProbeOptions{URL: target.URL + "/204"})
+		cancel()
+		if pr.Err != nil {
+			t.Fatalf("regular run %d next to a guarded one: %v", i, pr.Err)
+		}
+	}
+	close(stop)
+	<-done
+	if refused.Load() == 0 {
+		t.Fatal("the guarded instance was never refused")
+	}
 }

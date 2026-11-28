@@ -14,7 +14,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -688,22 +687,6 @@ func TestAgentPrivateDialOnAdminRun(t *testing.T) {
 	res := publicRunOn(t, a, checks.Spec{ID: "p", Type: "tcp", TCP: &checks.TCPParams{Address: "localhost:" + port}}, false)
 	if res.Status != checks.Up || hits.Load() == 0 {
 		t.Fatalf("admin run to loopback: %+v, %d connections", res, hits.Load())
-	}
-}
-
-// A redirect is a new dial: from a public first hop to loopback it is
-// refused, even when the spec lets redirects be followed (an older hub).
-func TestAgentRefusesRedirectToPrivateOnPublicRun(t *testing.T) {
-	inner, hits := countingListener(t)
-	outer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "http://"+inner+"/", http.StatusFound)
-	}))
-	defer outer.Close()
-	defer checks.TreatAsPublicForTest(netip.MustParseAddrPort(strings.TrimPrefix(outer.URL, "http://")))()
-	a := runAgent(t)
-	res := publicRunOn(t, a, checks.Spec{ID: "p", Type: "http", HTTP: &checks.HTTPParams{URL: outer.URL + "/"}}, true)
-	if res.Status != checks.Down || res.Reason != "refused" || hits.Load() != 0 {
-		t.Fatalf("redirect to loopback: %+v, %d connections", res, hits.Load())
 	}
 }
 

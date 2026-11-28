@@ -83,10 +83,11 @@ var (
 	testPublic   = map[netip.AddrPort]bool{}
 )
 
-// TreatAsPublicForTest makes public runs accept connections to ap, so tests
-// can stand up a "public" server on loopback; the returned func undoes it.
-// Nothing but tests calls it.
-func TreatAsPublicForTest(ap netip.AddrPort) (undo func()) {
+// treatAsPublic makes public runs accept connections to ap, so tests can
+// stand up a "public" server on loopback; the returned func undoes it. Only
+// tests reach it: TreatAsPublicForTest exists in this package's test binary
+// (export_test.go) and in builds tagged uftest, never in a release build.
+func treatAsPublic(ap netip.AddrPort) (undo func()) {
 	ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
 	testPublicMu.Lock()
 	testPublic[ap] = true
@@ -105,6 +106,12 @@ func TreatAsPublicForTest(ap netip.AddrPort) (undo func()) {
 func publicGate(s *Spec, env *Env) (r Result, ok bool) {
 	if !publicDialRunnable(s.Type) {
 		return Result{Status: Down, Reason: "refused", Error: "check type " + s.Type + " is not available for public runs"}, false
+	}
+	// The shape PublicTarget accepts is enforced here too (xray outbounds
+	// on the allowlist, no Hysteria, no subscription): the runner does not
+	// take the hub's word for it. Addresses are judged at dial time.
+	if _, err := publicHosts[s.Type](s); err != nil {
+		return Result{Status: Down, Reason: "refused", Error: "this check is not available for public runs"}, false
 	}
 	if env.Via != nil || env.ViaErr != nil {
 		// Where the proxy connects is beyond this probe's sight.

@@ -575,13 +575,15 @@ func TestPrivateTargetRefused(t *testing.T) {
 		"http://192.168.1.1/admin", "https://inside.example/x",
 		"vless://11111111-2222-3333-4444-555555555555@192.168.1.1:443?security=none",
 		"tg://proxy?server=10.0.0.5&port=443&secret=ee0123456789abcdef0123456789abcdef6578616d706c652e636f6d",
+		// Public, but Hysteria: xray-core shares its QUIC clients across runs.
+		"hy2://hysecret0123@1.2.3.4:443?sni=x#h",
 	} {
 		code, raw := pubJSON(t, w.srv.URL, tok, "POST", "/api/v1/public/checks", map[string]any{"target": target, "locations": "all"}, nil)
 		if code != 400 {
 			t.Errorf("%s: %d %s, want 400", target, code, raw)
 			continue
 		}
-		for _, s := range []string{target, "11111111-2222", "0123456789abcdef", "inside.example", "192.168.1.1", "10.0.0.5"} {
+		for _, s := range []string{target, "11111111-2222", "0123456789abcdef", "inside.example", "192.168.1.1", "10.0.0.5", "hysecret0123"} {
 			if strings.Contains(target, s) && strings.Contains(raw, s) {
 				t.Errorf("%s: the refusal repeats %q: %s", target, s, raw)
 			}

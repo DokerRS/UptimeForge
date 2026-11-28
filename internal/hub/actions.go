@@ -184,7 +184,7 @@ const errNeedsTrusted = "needs a trusted agent: the check carries secrets"
 // RunOptions are how a run was asked for. Public marks a run for the public
 // Checks API: it runs only on check points (checkers that are not proxy
 // probes, and the hub's own probe), on agents only when they confine it to
-// public addresses (proto.CapPublicDial), with redirects off, and every
+// public addresses (proto.CapPublicDial), with "http" redirects off, and every
 // connection it makes is judged at dial time (checks.Env.Public).
 type RunOptions struct {
 	Public bool
@@ -201,9 +201,11 @@ func publicPoint(p *probe) bool {
 	return p.cfg.Local || p.cfg.Checker() && !p.cfg.Virtual()
 }
 
-// publicSpec is spec as a public run sends it: HTTP checks follow no
-// redirect, so even a runner that failed to judge the next hop would not
-// reach it. The caller's spec is not changed.
+// publicSpec is spec as a public run sends it: an "http" check (spec.HTTP)
+// follows no redirect, so even a runner that failed to judge the next hop
+// would not reach it. Other types that speak HTTP (websocket-upgrade,
+// rabbitmq, ...) have no such setting and rely on the runner's dial guard
+// for every hop. The caller's spec is not changed.
 func publicSpec(spec checks.Spec) checks.Spec {
 	if spec.HTTP != nil {
 		hp := *spec.HTTP

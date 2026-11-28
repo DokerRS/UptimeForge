@@ -9,9 +9,12 @@ import (
 
 // xrayProtocols are the outbounds a public run may build: they connect to the
 // server they name and nowhere else. freedom, blackhole, loopback, dokodemo
-// and the UDP ones whose server is not read here (hysteria, wireguard) are
-// refused, as is every outbound without a server endpoint. Share links may
-// also be hysteria: their server is the link's host.
+// and wireguard are refused, as is every outbound without a server
+// endpoint. Hysteria (the protocol, hy2:// links, or the transport under
+// another protocol) is refused too: xray-core keeps one QUIC client per
+// server address for the whole process, built from the first instance's
+// settings, so a public run could ride the owner's authenticated session or
+// set one up that the owner's own checks then use.
 var xrayProtocols = []string{"vless", "vmess", "trojan", "shadowsocks", "socks", "http"}
 
 // Schema nodes of the outbound allowlist: obj lists the keys an object may
@@ -64,8 +67,7 @@ var (
 			"xhttpSettings": obj{"path": leaf, "host": leaf, "mode": leaf, "headers": opaque, "extra": xhttpExtraSchema},
 			"tcpSettings": obj{"header": obj{"type": leaf, "request": obj{"version": leaf, "method": leaf,
 				"path": leaf, "headers": opaque}}},
-			"hysteriaSettings": obj{"version": leaf, "auth": leaf, "up": leaf, "down": leaf},
-			"finalmask":        obj{"udp": arr{obj{"type": exact("salamander"), "settings": obj{"password": leaf}}}},
+			"finalmask": obj{"udp": arr{obj{"type": exact("salamander"), "settings": obj{"password": leaf}}}},
 		},
 		"mux": obj{"enabled": leaf, "concurrency": leaf, "xudpConcurrency": leaf, "xudpProxyUDP443": leaf},
 	}
@@ -95,13 +97,14 @@ func outboundHosts(raw any, link bool) ([]string, error) {
 	if err := checkSchema(o, outboundSchema, "", &hosts); err != nil {
 		return nil, err
 	}
-	protos := xrayProtocols
-	if link {
-		protos = append(slices.Clone(protos), "hysteria", "hysteria2")
-	}
 	proto, _ := o["protocol"].(string)
-	if !slices.Contains(protos, strings.ToLower(proto)) {
+	if !slices.Contains(xrayProtocols, strings.ToLower(proto)) {
 		return nil, errNoTarget
+	}
+	if ss, ok := o["streamSettings"].(map[string]any); ok {
+		if n, _ := ss["network"].(string); strings.EqualFold(strings.TrimSpace(n), "hysteria") {
+			return nil, errNoTarget
+		}
 	}
 	if s, ok := o["settings"].(map[string]any); ok {
 		for _, list := range []string{"vnext", "servers"} {

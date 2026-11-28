@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/netip"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	xnet "github.com/xtls/xray-core/common/net"
@@ -25,10 +24,13 @@ import (
 // errors are only logged), hence a dialer of our own.
 //
 // A dial is attributed by the outbound tags xray carries in its context; a
-// guarded instance's outbound has a tag no other one has. A dial that
-// carries no outbound at all cannot be attributed: while any guarded
-// instance runs, it is held to the guards (fail closed), at the cost of an
-// unattributed private dial of an unguarded instance failing meanwhile.
+// guarded instance's outbound has a tag no other one has. Only dials so
+// attributed are judged: one that names no outbound (xray-internal fetches)
+// is not the guarded run's, and judging it would make regular monitoring
+// fail, or mark a public run refused for someone else's dial. Every client
+// transport a public run may use carries the outbounds into DialSystem;
+// Hysteria, whose QUIC clients xray-core shares across instances, is refused
+// for public runs before any of this (checks.PublicTarget).
 
 // ErrNotAllowed is a dial a guarded instance refused.
 var ErrNotAllowed = errors.New("destination not allowed for this run")
@@ -38,9 +40,8 @@ type guard struct {
 }
 
 var (
-	guards     sync.Map     // outbound tag -> *guard (denyAll once closed)
-	guardCount atomic.Int32 // guarded instances running
-	guardOnce  sync.Once
+	guards    sync.Map // outbound tag -> *guard (denyAll once closed)
+	guardOnce sync.Once
 )
 
 // guardTagPrefix marks the outbound tags of guarded instances.
@@ -93,8 +94,7 @@ func (d *guardDialer) Dial(ctx context.Context, src xnet.Address, dest xnet.Dest
 
 // guardOf returns the judgement a dial is held to, nil for none.
 func guardOf(ctx context.Context) func(netip.AddrPort) bool {
-	obs := session.OutboundsFromContext(ctx)
-	for _, ob := range obs {
+	for _, ob := range session.OutboundsFromContext(ctx) {
 		if ob == nil {
 			continue
 		}
@@ -102,19 +102,7 @@ func guardOf(ctx context.Context) func(netip.AddrPort) bool {
 			return g.(*guard).allow
 		}
 	}
-	if len(obs) > 0 || guardCount.Load() == 0 {
-		return nil
-	}
-	return func(ap netip.AddrPort) bool { // unattributed: every running guard must agree
-		ok := true
-		guards.Range(func(_, g any) bool {
-			if g != denyAll {
-				ok = g.(*guard).allow(ap)
-			}
-			return ok
-		})
-		return ok
-	}
+	return nil
 }
 
 // destAddrs resolves dest once.
@@ -157,7 +145,6 @@ func StartGuarded(target Outbound, allow func(netip.AddrPort) bool) (*Instance, 
 	}
 	// Registered before the instance starts, so its very first dial is judged.
 	guards.Store(tag, &guard{allow: allow})
-	guardCount.Add(1)
 	inst, err := startConfig(cfg)
 	if err != nil {
 		retireGuard(tag)
@@ -181,6 +168,5 @@ func retireGuard(tag string) {
 	if !ok || g == denyAll || !guards.CompareAndSwap(tag, g, denyAll) {
 		return
 	}
-	guardCount.Add(-1)
 	time.AfterFunc(guardRetireAfter, func() { guards.CompareAndDelete(tag, denyAll) })
 }

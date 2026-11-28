@@ -14,6 +14,10 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/transport/internet"
+
+	"github.com/wh3r3ar3you/uptimeforge/internal/xray"
 )
 
 // countingListener accepts TCP connections on loopback and counts them.
@@ -216,4 +220,75 @@ func TestPublicXrayReachesPublicServer(t *testing.T) {
 	defer srv.Close()
 	wantUp(t, publicRun(t, &Spec{Type: "xray", Timeout: Duration(10 * time.Second),
 		Xray: &XrayParams{Link: link, URL: srv.URL + "/204", HeavyEvery: -1, Egress: new(bool)}}))
+}
+
+// hysteriaSpecs are public xray runs over Hysteria: xray-core keeps one QUIC
+// client per server address for the whole process, so such a run could
+// ride or set up the owner's own session. They are refused.
+func hysteriaSpecs() map[string]*Spec {
+	return map[string]*Spec{
+		"hy2 link":       {Type: "xray", Xray: &XrayParams{Link: "hy2://pw@1.1.1.1:443?sni=x#h"}},
+		"hysteria2 link": {Type: "xray", Xray: &XrayParams{Link: "hysteria2://pw@1.1.1.1:443?sni=x&obfs=salamander&obfs-password=p"}},
+		"hysteria outbound": {Type: "xray", Xray: &XrayParams{Outbound: map[string]any{"protocol": "hysteria",
+			"settings":       map[string]any{"address": "1.1.1.1", "port": 443, "version": 2},
+			"streamSettings": map[string]any{"network": "hysteria", "hysteriaSettings": map[string]any{"version": 2, "auth": "pw"}}}}},
+		"vless over hysteria transport": {Type: "xray", Xray: &XrayParams{Outbound: map[string]any{"protocol": "vless",
+			"settings": map[string]any{"vnext": []any{map[string]any{"address": "1.1.1.1", "port": 443,
+				"users": []any{map[string]any{"id": "b831381d-6324-4d53-ad4f-8cda48b30811", "encryption": "none"}}}}},
+			"streamSettings": map[string]any{"network": "Hysteria"}}}},
+	}
+}
+
+func TestPublicTargetRefusesHysteria(t *testing.T) {
+	for name, s := range hysteriaSpecs() {
+		if err := PublicTarget(context.Background(), s, noResolve); err == nil {
+			t.Errorf("%s: allowed", name)
+		}
+	}
+}
+
+// The runner refuses them too, before xray starts: the hub's check is not
+// the only one.
+func TestPublicRunRefusesHysteria(t *testing.T) {
+	for name, s := range hysteriaSpecs() {
+		r := publicRun(t, s)
+		if r.Status != Down || r.Reason != "refused" {
+			t.Errorf("%s: %+v", name, r)
+		}
+	}
+}
+
+// A dial xray makes without naming an outbound (none carries a public run's
+// tag) is not the public run's: it is neither judged nor counted against the
+// run, so regular instances keep reaching private servers meanwhile.
+func TestUnattributedDialNotJudged(t *testing.T) {
+	addr, hits := countingListener(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer srv.Close()
+	g := &dialGuard{}
+	l, err := xray.ParseLink("vless://b831381d-6324-4d53-ad4f-8cda48b30811@1.1.1.1:9?type=tcp&security=none#x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst, err := xray.StartGuarded(l.Outbound, g.Allow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inst.Close()
+	dest, err := xnet.ParseDestination("tcp:" + addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := internet.DialSystem(context.Background(), dest, nil)
+	if err != nil {
+		t.Fatalf("an unattributed private dial failed: %v", err)
+	}
+	c.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for hits.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if hits.Load() == 0 || g.refused.Load() {
+		t.Fatalf("connections %d, public run refused %v", hits.Load(), g.refused.Load())
+	}
 }

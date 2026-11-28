@@ -355,7 +355,8 @@ func TestPublicTargetXrayKeyTricks(t *testing.T) {
 	if err := PublicTarget(ctx, link(`{"xPaddingBytes":"100-1000"}`), noResolve); err != nil {
 		t.Errorf("benign link extra refused: %v", err)
 	}
-	if err := PublicTarget(ctx, &Spec{Type: "xray", Xray: &XrayParams{Link: "hysteria2://pw@1.1.1.1:443?sni=x"}}, noResolve); err != nil {
-		t.Errorf("hysteria2 link refused: %v", err)
+	// Hysteria is refused whatever it looks like (TestPublicTargetRefusesHysteria).
+	if err := PublicTarget(ctx, &Spec{Type: "xray", Xray: &XrayParams{Link: "hysteria2://pw@1.1.1.1:443?sni=x"}}, noResolve); err == nil {
+		t.Error("hysteria2 link allowed")
 	}
 }
