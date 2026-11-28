@@ -71,7 +71,14 @@ type Hello struct {
 	// connection itself comes from a private address (a hub behind NAT or a
 	// proxy that hides the client); an address the hub sees always wins.
 	PublicIP string `json:"public_ip,omitempty"`
+	// Caps lists what this agent can do beyond protocol Version (agents
+	// older than the field send none).
+	Caps []string `json:"caps,omitempty"`
 }
+
+// CapPublicDial: the agent confines a Run with Public set to public
+// addresses at dial time. The hub sends public runs to such agents only.
+const CapPublicDial = "public-dial"
 
 type Assign struct {
 	Probe       string          `json:"probe"`
@@ -149,6 +156,9 @@ type HostExt struct {
 type Run struct {
 	ID   string      `json:"id"`
 	Spec checks.Spec `json:"spec"`
+	// Public marks a run for the public Checks API: every connection it makes
+	// must go to a public address (see CapPublicDial).
+	Public bool `json:"public,omitempty"`
 }
 
 type RunResult struct {

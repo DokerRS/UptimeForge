@@ -217,10 +217,12 @@ func (r *Runner) loop(ctx context.Context, j *job) {
 }
 
 // RunOnce runs a check immediately through this probe's dialer, outside the
-// schedule and the concurrency limit (interactive use from the UI).
-func (r *Runner) RunOnce(ctx context.Context, s checks.Spec) checks.Result {
+// schedule and the concurrency limit (interactive use from the UI). A public
+// run (the Checks API) may connect to public addresses only, see
+// checks.Env.Public.
+func (r *Runner) RunOnce(ctx context.Context, s checks.Spec, public bool) checks.Result {
 	r.mu.Lock()
 	dial, via, viaErr, deny := r.dial, r.via, r.viaErr, r.deny
 	r.mu.Unlock()
-	return r.run(ctx, &s, &checks.Env{Dial: dial, Via: via, ViaErr: viaErr}, deny)
+	return r.run(ctx, &s, &checks.Env{Dial: dial, Via: via, ViaErr: viaErr, Public: public}, deny)
 }

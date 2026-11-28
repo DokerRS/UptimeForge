@@ -5335,12 +5335,17 @@ func locHub(t *testing.T) *Hub {
 	return h
 }
 
-// connectFake gives a probe a fake agent connection and returns what the hub
-// sends to it.
+// connectFake gives a probe a fake agent connection, of an agent that
+// enforces public runs, and returns what the hub sends to it.
 func connectFake(h *Hub, id string) chan []byte {
+	return connectFakeHello(h, id, proto.Hello{Proto: proto.Version, Caps: []string{proto.CapPublicDial}})
+}
+
+func connectFakeHello(h *Hub, id string, hello proto.Hello) chan []byte {
 	out := make(chan []byte, 16)
 	h.mu.Lock()
 	h.probes[id].conn = &agentConn{assign: make(chan []byte, 1), out: out}
+	h.probes[id].hello = hello
 	h.mu.Unlock()
 	return out
 }

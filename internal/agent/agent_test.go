@@ -14,11 +14,14 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -609,5 +612,114 @@ func TestHelloPublicIP(t *testing.T) {
 		if hello.PublicIP != tc.want {
 			t.Errorf("urls %v: hello public ip = %q, want %q", tc.urls, hello.PublicIP, tc.want)
 		}
+	}
+}
+
+// publicRunOn sends a run to the agent and returns its answer.
+func publicRunOn(t *testing.T, a *Agent, spec checks.Spec, public bool) checks.Result {
+	t.Helper()
+	a.startRun(context.Background(), proto.Run{ID: "r", Spec: spec, Public: public})
+	select {
+	case msg := <-a.out:
+		var env proto.Envelope
+		var rr proto.RunResult
+		if json.Unmarshal(msg, &env) != nil || env.Type != proto.TypeRunResult || json.Unmarshal(env.Data, &rr) != nil {
+			t.Fatalf("not a run result: %s", msg)
+		}
+		return rr.Result
+	case <-time.After(15 * time.Second):
+		t.Fatal("no answer to the run")
+	}
+	return checks.Result{}
+}
+
+// countingListener accepts TCP connections on loopback and counts them.
+func countingListener(t *testing.T) (addr string, hits *atomic.Int32) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	hits = new(atomic.Int32)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			hits.Add(1)
+			c.Close()
+		}
+	}()
+	return ln.Addr().String(), hits
+}
+
+func runAgent(t *testing.T) *Agent {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	a := New(ctx, Config{MetricsInterval: -1}, slog.New(slog.DiscardHandler))
+	a.out = make(chan []byte, 64)
+	return a
+}
+
+// A public run (the Checks API) may not reach the network around the
+// checker: a name that resolves to loopback when dialed is refused, and
+// nothing connects.
+func TestAgentRefusesPrivateDialOnPublicRun(t *testing.T) {
+	addr, hits := countingListener(t)
+	_, port, _ := net.SplitHostPort(addr)
+	a := runAgent(t)
+	res := publicRunOn(t, a, checks.Spec{ID: "p", Type: "tcp", TCP: &checks.TCPParams{Address: "localhost:" + port}}, true)
+	if res.Status != checks.Down || res.Reason != "refused" {
+		t.Fatalf("public run to loopback: %+v", res)
+	}
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("the public run connected %d times", n)
+	}
+}
+
+// The owner's own runs (the UI tools) still reach anything.
+func TestAgentPrivateDialOnAdminRun(t *testing.T) {
+	addr, hits := countingListener(t)
+	_, port, _ := net.SplitHostPort(addr)
+	a := runAgent(t)
+	res := publicRunOn(t, a, checks.Spec{ID: "p", Type: "tcp", TCP: &checks.TCPParams{Address: "localhost:" + port}}, false)
+	if res.Status != checks.Up || hits.Load() == 0 {
+		t.Fatalf("admin run to loopback: %+v, %d connections", res, hits.Load())
+	}
+}
+
+// A redirect is a new dial: from a public first hop to loopback it is
+// refused, even when the spec lets redirects be followed (an older hub).
+func TestAgentRefusesRedirectToPrivateOnPublicRun(t *testing.T) {
+	inner, hits := countingListener(t)
+	outer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://"+inner+"/", http.StatusFound)
+	}))
+	defer outer.Close()
+	defer checks.TreatAsPublicForTest(netip.MustParseAddrPort(strings.TrimPrefix(outer.URL, "http://")))()
+	a := runAgent(t)
+	res := publicRunOn(t, a, checks.Spec{ID: "p", Type: "http", HTTP: &checks.HTTPParams{URL: outer.URL + "/"}}, true)
+	if res.Status != checks.Down || res.Reason != "refused" || hits.Load() != 0 {
+		t.Fatalf("redirect to loopback: %+v, %d connections", res, hits.Load())
+	}
+}
+
+// The hello says the agent enforces public runs, so the hub may send them.
+func TestHelloAdvertisesPublicDial(t *testing.T) {
+	hub := newUpdateHub(t, nil, "")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	a := New(ctx, Config{HubURL: hub.srv.URL, Token: "t", MetricsInterval: -1, StateDir: t.TempDir()}, slog.New(slog.DiscardHandler))
+	go a.Run(ctx)
+	select {
+	case hello := <-hub.hello:
+		if !slices.Contains(hello.Caps, proto.CapPublicDial) {
+			t.Fatalf("hello caps %v", hello.Caps)
+		}
+	case <-ctx.Done():
+		t.Fatal("no hello")
 	}
 }

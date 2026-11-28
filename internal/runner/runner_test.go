@@ -42,11 +42,11 @@ func TestDeniedTypes(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("no result")
 	}
-	if res := r.RunOnce(context.Background(), checks.Spec{ID: "b", Type: "tcp", TCP: &checks.TCPParams{Address: "127.0.0.1:1"}}); res.Reason != "unavailable" {
+	if res := r.RunOnce(context.Background(), checks.Spec{ID: "b", Type: "tcp", TCP: &checks.TCPParams{Address: "127.0.0.1:1"}}, false); res.Reason != "unavailable" {
 		t.Fatalf("RunOnce: %+v", res)
 	}
 	if res := r.RunOnce(context.Background(), checks.Spec{ID: "c", Type: "dns", DNS: &checks.DNSParams{Name: "x.invalid", Server: "127.0.0.1:1"},
-		Timeout: checks.Duration(time.Second)}); res.Reason == "unavailable" {
+		Timeout: checks.Duration(time.Second)}, false); res.Reason == "unavailable" {
 		t.Fatalf("an allowed type was refused: %+v", res)
 	}
 }
@@ -83,7 +83,7 @@ func TestBrokenViaReportsDown(t *testing.T) {
 	r.Apply(proto.Assign{Via: via, Checks: []checks.Spec{{ID: "a", Type: "tcp",
 		Interval: checks.Duration(time.Second), TCP: &checks.TCPParams{Address: "127.0.0.1:1"}}}})
 	// A run from the UI says the same.
-	if res := r.RunOnce(context.Background(), checks.Spec{ID: "b", Type: "tcp", TCP: &checks.TCPParams{Address: "127.0.0.1:1"}}); res.Reason != "via" {
+	if res := r.RunOnce(context.Background(), checks.Spec{ID: "b", Type: "tcp", TCP: &checks.TCPParams{Address: "127.0.0.1:1"}}, false); res.Reason != "via" {
 		t.Fatalf("RunOnce: got %+v, want reason via", res)
 	}
 }

@@ -346,6 +346,7 @@ func (a *Agent) session(ctx context.Context) error {
 	hello, _ := proto.Encode(proto.TypeHello, proto.Hello{
 		Proto: proto.Version, Version: version.Version, Hostname: host, OS: runtime.GOOS, Arch: runtime.GOARCH,
 		Launcher: a.cfg.Launcher, PublicIP: a.pub.get(ctx, client, a.cfg.PublicIPURLs),
+		Caps: []string{proto.CapPublicDial},
 	})
 	if err := conn.Write(ctx, websocket.MessageText, hello); err != nil {
 		return err
@@ -562,7 +563,7 @@ func (a *Agent) startRun(ctx context.Context, run proto.Run) {
 	}
 	go func() {
 		defer func() { <-a.runs }()
-		a.reply(ctx, run.ID, a.runner.RunOnce(ctx, run.Spec))
+		a.reply(ctx, run.ID, a.runner.RunOnce(ctx, run.Spec, run.Public))
 	}()
 }
 

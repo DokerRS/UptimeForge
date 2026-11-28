@@ -182,9 +182,36 @@ type RunOutcome struct {
 const errNeedsTrusted = "needs a trusted agent: the check carries secrets"
 
 // RunOptions are how a run was asked for. Public marks a run for the public
-// API (not sent to agents yet).
+// Checks API: it runs only on check points (checkers that are not proxy
+// probes, and the hub's own probe), on agents only when they confine it to
+// public addresses (proto.CapPublicDial), with redirects off, and every
+// connection it makes is judged at dial time (checks.Env.Public).
 type RunOptions struct {
 	Public bool
+}
+
+// errUnavailable is the outcome of a public run on a probe that may not or
+// cannot take it.
+const errUnavailable = "unavailable"
+
+// publicPoint reports whether p may take a public run now: what was listed
+// when the run was asked for may have changed since (a checker turned
+// server, a proxy added).
+func publicPoint(p *probe) bool {
+	return p.cfg.Local || p.cfg.Checker() && !p.cfg.Virtual()
+}
+
+// publicSpec is spec as a public run sends it: HTTP checks follow no
+// redirect, so even a runner that failed to judge the next hop would not
+// reach it. The caller's spec is not changed.
+func publicSpec(spec checks.Spec) checks.Spec {
+	if spec.HTTP != nil {
+		hp := *spec.HTTP
+		zero := 0
+		hp.MaxRedirects = &zero
+		spec.HTTP = &hp
+	}
+	return spec
 }
 
 // RunOnce runs spec right now on the given probes and waits for every
@@ -219,7 +246,9 @@ func (h *Hub) RunStream(ctx context.Context, spec checks.Spec, probeIDs []string
 // runStream is RunStream with each told the outcome's place among the
 // probes that exist.
 func (h *Hub) runStream(ctx context.Context, spec checks.Spec, probeIDs []string, opts RunOptions, each func(int, RunOutcome)) {
-	_ = opts.Public // carried for the agents, which do not get it yet
+	if opts.Public {
+		spec = publicSpec(spec)
+	}
 	if spec.ID == "" {
 		spec.ID = "_run"
 	}
@@ -253,12 +282,17 @@ func (h *Hub) runStream(ctx context.Context, spec checks.Spec, probeIDs []string
 		}
 		t := target{out: RunOutcome{Probe: id, Name: p.cfg.Name, Region: p.cfg.Labels[h.cfg.RegionLabel]}}
 		switch {
+		case opts.Public && !publicPoint(p):
+			t.out.Error = errUnavailable
 		case secret && p.cfg.Checker() && !p.cfg.Trusted:
 			// Someone else's machine nobody vouched for gets no secrets, even on request.
 			t.out.Result = &checks.Result{CheckID: spec.ID, Status: checks.Down, Reason: "unavailable", At: time.Now(),
 				Error: errNeedsTrusted}
 		case p.runner != nil:
 			t.runner = p.runner
+		case p.conn != nil && opts.Public && !slices.Contains(p.hello.Caps, proto.CapPublicDial):
+			// An agent that would run it without confining it gets nothing.
+			t.out.Error = errUnavailable
 		case p.conn != nil:
 			t.conn = p.conn
 		default:
@@ -284,12 +318,12 @@ func (h *Hub) runStream(ctx context.Context, spec checks.Spec, probeIDs []string
 		case t.runner != nil:
 			r := t.runner
 			go func() {
-				res := r.RunOnce(ctx, spec)
+				res := r.RunOnce(ctx, spec, opts.Public)
 				o.Result = &res
 				answers <- answer{i, o}
 			}()
 		case t.conn != nil:
-			wait, err := h.sendRun(t.conn, spec)
+			wait, err := h.sendRun(t.conn, spec, opts.Public)
 			if err != nil {
 				targets[i].out.Error = err.Error()
 				now = append(now, i)
@@ -350,7 +384,7 @@ func (h *Hub) runStream(ctx context.Context, spec checks.Spec, probeIDs []string
 
 // sendRun asks an agent to run spec now and returns how to wait for its
 // answer.
-func (h *Hub) sendRun(conn *agentConn, spec checks.Spec) (wait func(context.Context) (checks.Result, error), err error) {
+func (h *Hub) sendRun(conn *agentConn, spec checks.Spec, public bool) (wait func(context.Context) (checks.Result, error), err error) {
 	id := newID()
 	ch := make(chan checks.Result, 1)
 	h.pmu.Lock()
@@ -361,7 +395,7 @@ func (h *Hub) sendRun(conn *agentConn, spec checks.Spec) (wait func(context.Cont
 		delete(h.pending, id)
 		h.pmu.Unlock()
 	}
-	msg, err := proto.Encode(proto.TypeRun, proto.Run{ID: id, Spec: spec})
+	msg, err := proto.Encode(proto.TypeRun, proto.Run{ID: id, Spec: spec, Public: public})
 	if err != nil {
 		forget()
 		return nil, err
