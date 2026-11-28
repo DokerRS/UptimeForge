@@ -599,7 +599,7 @@ export interface TrialsRule {
 }
 export interface TrialCase {
   at: string; trial: number; previous: number; hash: string; others: number; platform?: string; model?: string; os?: string;
-  device_at: string; action: 'notify' | 'disable' | 'disable_failed' | 'spared' | ''; error?: string; trial_name?: string; previous_name?: string;
+  device_at: string; action: 'notify' | 'disable' | 'disable_failed' | 'spared' | 'already_disabled' | ''; error?: string; trial_name?: string; previous_name?: string;
 }
 export interface TrialsView { mode: string; at?: string; error?: string; cases: TrialCase[] }
 export interface TrialDevice {
@@ -610,4 +610,5 @@ export interface TrialPreview { profile: TrialProfile; users: number }
 
 export const useTrials = () => useQuery({ queryKey: ['trials'], queryFn: () => api<TrialsView>('GET', '/api/v1/trials'), refetchInterval: 30_000 });
 export const useTrialHwid = (hash: string | null) =>
-  useQuery({ enabled: !!hash, queryKey: ['trials', 'hwid', hash], queryFn: () => api<TrialHwidView>('GET', `/api/v1/trials/hwid/${hash}`) });
+  // One read walks every device page of the panel: keep it a minute, not per focus.
+  useQuery({ enabled: !!hash, queryKey: ['trials', 'hwid', hash], queryFn: () => api<TrialHwidView>('GET', `/api/v1/trials/hwid/${hash}`), staleTime: 60_000, refetchOnWindowFocus: false });

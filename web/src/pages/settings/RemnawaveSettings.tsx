@@ -61,8 +61,8 @@ const L = {
     tr_recent: 'Устройство новое, если добавлено за', tr_recent_hint: 'Старше — это не повтор, а давний клиент',
     tr_interval: 'Проверять раз в', tr_ignore: 'Игнорировать устройства, если аккаунтов на них больше', tr_ignore_hint: '0 — не игнорировать. Общие устройства вроде тестовых стендов',
     tr_ignore_bad: '0 или не меньше 2',
-    tr_spare: 'Не отключать, если прежний аккаунт активен и оплачен', tr_spare_hint: 'Такой случай придёт уведомлением без отключения',
-    t0: 'без допуска', tr_how: 'Белый список общий с антифродом: id пользователей и теги. Сырой HWID хранится только в панели, в хабе лежит его SHA-256.',
+    tr_spare: 'Не отключать, если на устройстве есть активный оплаченный аккаунт', tr_spare_hint: 'Такой случай придёт уведомлением без отключения',
+    tr_how: 'Белый список общий с антифродом: id пользователей и теги. Сырой HWID хранится только в панели, в хабе лежит его SHA-256.',
     m2: '2 мин', m5: '5 мин', m10: '10 мин', h6: '6 часов', h12: '12 часов', h24: '24 часа', h48: '2 дня', d3: '3 дня', d7: '7 дней', d14: '14 дней',
   },
   en: {
@@ -112,8 +112,8 @@ const L = {
     tr_recent: 'A device is new if added within', tr_recent_hint: 'Older is a long-time customer, not a repeat',
     tr_interval: 'Check every', tr_ignore: 'Ignore devices with more accounts than', tr_ignore_hint: '0 turns it off. Shared devices such as test benches',
     tr_ignore_bad: '0 or at least 2',
-    tr_spare: 'Do not disable when the previous account is active and paid', tr_spare_hint: 'Such a case comes as a notice without disabling',
-    t0: 'no tolerance', tr_how: 'The allowlist is shared with the antifraud: user ids and tags. The raw HWID stays in the panel; the hub keeps only its SHA-256.',
+    tr_spare: 'Do not disable when an active paid account is on the device', tr_spare_hint: 'Such a case comes as a notice without disabling',
+    tr_how: 'The allowlist is shared with the antifraud: user ids and tags. The raw HWID stays in the panel; the hub keeps only its SHA-256.',
     m2: '2 min', m5: '5 min', m10: '10 min', h6: '6 hours', h12: '12 hours', h24: '24 hours', h48: '2 days', d3: '3 days', d7: '7 days', d14: '14 days',
   },
 };
@@ -415,7 +415,7 @@ export default function RemnawaveSettings() {
                 </Stack>
                 <SimpleGrid cols={{ base: 1, sm: 3 }} spacing="md">
                   <Select label={t('tr_tolerance')} description={t('tr_tolerance_hint')} value={tol} allowDeselect={false} disabled={off}
-                    data={dur([['0s', 't0'], ['1h', 'h1'], ['6h', 'h6'], ['12h', 'h12'], ['24h', 'h24'], ['48h', 'h48'], ['72h', 'd3']], tol)}
+                    data={dur([['1h', 'h1'], ['6h', 'h6'], ['12h', 'h12'], ['24h', 'h24'], ['48h', 'h48'], ['72h', 'd3']], tol)}
                     onChange={(v) => v && setTr((a) => { a.tolerance = v; })} />
                   <Select label={t('tr_recent')} description={t('tr_recent_hint')} value={recent} allowDeselect={false} disabled={off}
                     data={dur([['1h', 'h1'], ['6h', 'h6'], ['12h', 'h12'], ['24h', 'h24'], ['48h', 'h48'], ['72h', 'd3'], ['168h', 'd7'], ['336h', 'd14']], recent)}

@@ -32,7 +32,8 @@ const L = {
     tr_off_hint: 'Проверка триалов выключена. Включить: Настройки → Remnawave → Повторные триалы.',
     tr_new: 'Новый триал', tr_prev: 'Прежний аккаунт', tr_device: 'Устройство', tr_added: 'Добавлено', tr_action: 'Действие',
     tr_polled: 'Опрос {0}', tr_wait: 'Ещё не опрашивал',
-    ta_notify: 'уведомление', ta_disable: 'отключён', ta_disable_failed: 'не удалось отключить', ta_spared: 'пощажён', ta_pending: 'ожидает',
+    ta_notify: 'уведомление', ta_disable: 'отключён', ta_disable_failed: 'не удалось отключить', ta_spared: 'пощажён', ta_already_disabled: 'уже отключён', ta_pending: 'прервано — проверьте в панели',
+    tm_off: 'Выключено', tm_notify: 'Уведомления', tm_disable: 'Уведомления и отключение',
     tr_devices: 'Аккаунты на устройстве', tr_user: 'Аккаунт', tr_hwid: 'HWID', tr_ip: 'Адрес', tr_created: 'Создано', tr_no_dev: 'Устройств нет',
     tr_disable: 'Отключить', tr_enable: 'Включить', tr_allow: 'В белый список',
     tr_disable_title: 'Отключить триал?', tr_disable_body: 'Подписка {0} будет отключена в панели, а её подключения оборваны.', tr_disable_ok: 'Триал отключён',
@@ -57,7 +58,8 @@ const L = {
     tr_off_hint: 'The trial check is off. Turn it on in Settings → Remnawave → Repeat trials.',
     tr_new: 'New trial', tr_prev: 'Previous account', tr_device: 'Device', tr_added: 'Added', tr_action: 'Action',
     tr_polled: 'Polled {0}', tr_wait: 'Not polled yet',
-    ta_notify: 'notice', ta_disable: 'disabled', ta_disable_failed: 'disable failed', ta_spared: 'spared', ta_pending: 'pending',
+    ta_notify: 'notice', ta_disable: 'disabled', ta_disable_failed: 'disable failed', ta_spared: 'spared', ta_already_disabled: 'already disabled', ta_pending: 'interrupted — check the panel',
+    tm_off: 'Off', tm_notify: 'Notify', tm_disable: 'Notify and disable',
     tr_devices: 'Accounts on this device', tr_user: 'Account', tr_hwid: 'HWID', tr_ip: 'Address', tr_created: 'Created', tr_no_dev: 'No devices',
     tr_disable: 'Disable', tr_enable: 'Enable', tr_allow: 'Allowlist',
     tr_disable_title: 'Disable the trial?', tr_disable_body: 'The subscription of {0} is disabled in the panel and its connections are closed.', tr_disable_ok: 'Trial disabled',
@@ -239,7 +241,7 @@ function Addresses() {
   );
 }
 
-const ACTION_COLOR: Record<string, string> = { notify: 'blue', disable: 'red', disable_failed: 'orange', spared: 'teal', pending: 'gray' };
+const ACTION_COLOR: Record<string, string> = { notify: 'blue', disable: 'red', disable_failed: 'orange', spared: 'teal', already_disabled: 'gray', pending: 'yellow' };
 
 function trialWho(id: number, name?: string) {
   return name ? `${name} · ${id}` : String(id);
@@ -386,15 +388,20 @@ export default function Abuse() {
   const q = useAbuse();
   const [params, setParams] = useSearchParams();
   const tab = params.get('tab') === 'trials' ? 'trials' : 'addr';
+  const tq = useTrials();
   const cov = q.data?.coverage;
-  const modeColor = cov?.mode === 'ban' ? 'red' : cov?.mode === 'off' ? 'gray' : 'orange';
+  // The badge is the mode of the tab on screen: the antifraud's or the trial check's.
+  const mode = tab === 'trials' ? tq.data?.mode : cov?.mode;
+  const shown = tab === 'trials' ? tq.data != null : cov != null;
+  const modeColor = mode === 'ban' || mode === 'disable' ? 'red' : mode === 'off' ? 'gray' : 'orange';
+  const modeText = tab === 'trials' ? t(`tm_${mode || 'notify'}` as 'tm_off') : t(`mode_${mode || 'notify'}` as 'mode_off');
   return (
     <>
       <PageHeader
         title={t('title')} subtitle={t('subtitle')}
-        right={cov && (
+        right={shown && (
           <Group gap="sm">
-            <Badge size="lg" variant="light" color={modeColor} leftSection={<IconShieldLock size={14} />}>{t(`mode_${cov.mode || 'notify'}` as 'mode_off')}</Badge>
+            <Badge size="lg" variant="light" color={modeColor} leftSection={<IconShieldLock size={14} />}>{modeText}</Badge>
             <Anchor component={Link} to="/settings/remnawave" size="sm">{t('settings')}</Anchor>
           </Group>
         )}
