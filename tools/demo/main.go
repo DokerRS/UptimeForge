@@ -42,6 +42,7 @@ import (
 	"github.com/wh3r3ar3you/uptimeforge/internal/hub"
 	"github.com/wh3r3ar3you/uptimeforge/internal/model"
 	"github.com/wh3r3ar3you/uptimeforge/internal/store"
+	"github.com/wh3r3ar3you/uptimeforge/internal/trials"
 )
 
 const uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
@@ -103,7 +104,8 @@ func main() {
 		Alerts:   hub.Alerts{QuietHours: "01:00-08:00", RemindEvery: &remind},
 		Telegram: &hub.Telegram{Token: "1:demo", ChatID: -1001, APIURL: tg.URL},
 		Remnawave: &hub.Remnawave{URL: rw.URL, Token: "demo", Abuse: &abuse.Rule{ // short holds so the demo shows results within minutes
-			Notify: &abuse.Threshold{Hold: checks.Duration(5 * time.Minute)}, Ban: &abuse.Threshold{Hold: checks.Duration(10 * time.Minute)}}},
+			Notify: &abuse.Threshold{Hold: checks.Duration(5 * time.Minute)}, Ban: &abuse.Threshold{Hold: checks.Duration(10 * time.Minute)}},
+			Trials: &trials.Rule{Interval: checks.Duration(2 * time.Minute)}},
 		Baseline: []checks.Spec{{Type: "tcp", TCP: &checks.TCPParams{Address: tcpOK}}},
 	}))
 
@@ -489,10 +491,25 @@ func fakeRemnawave() http.Handler {
 		case "/api/users":
 			// Three subscribers for the antifraud: one subscription shared far and
 			// wide, a family within its limit, and two phones over a limit of one.
-			io.WriteString(w, `{"response":{"total":3,"users":[
-{"id":1001,"username":"shared_sub","telegramId":777000111,"status":"ACTIVE","tag":null,"hwidDeviceLimit":1,"vlessUuid":"00000000-0000-4000-8000-000000000001"},
-{"id":1002,"username":"family","telegramId":null,"status":"ACTIVE","tag":null,"hwidDeviceLimit":3},
-{"id":1003,"username":"two_phones","telegramId":777000333,"status":"ACTIVE","tag":null,"hwidDeviceLimit":1}]}}`)
+			// Plus a fresh trial (2 devices, 30 GB, 7 days) that sits on a device an
+			// expired paid account had before: a repeat trial for the new tab.
+			old := start.Add(-90 * 24 * time.Hour).UTC().Format(time.RFC3339)
+			made := start.UTC().Format(time.RFC3339)
+			until := start.Add(7 * 24 * time.Hour).UTC().Format(time.RFC3339)
+			far := start.Add(300 * 24 * time.Hour).UTC().Format(time.RFC3339)
+			fmt.Fprintf(w, `{"response":{"total":5,"users":[
+{"id":1001,"username":"shared_sub","telegramId":777000111,"status":"ACTIVE","tag":null,"hwidDeviceLimit":1,"vlessUuid":"00000000-0000-4000-8000-000000000001","createdAt":%[1]q,"expireAt":%[4]q,"trafficLimitBytes":0},
+{"id":1002,"username":"family","telegramId":null,"status":"ACTIVE","tag":null,"hwidDeviceLimit":3,"createdAt":%[1]q,"expireAt":%[4]q,"trafficLimitBytes":0},
+{"id":1003,"username":"two_phones","telegramId":777000333,"status":"ACTIVE","tag":null,"hwidDeviceLimit":1,"createdAt":%[1]q,"expireAt":%[4]q,"trafficLimitBytes":0},
+{"id":1004,"username":"new_trial","telegramId":777000444,"status":"ACTIVE","tag":null,"hwidDeviceLimit":2,"createdAt":%[2]q,"expireAt":%[3]q,"trafficLimitBytes":32212254720},
+{"id":1005,"username":"old_paid","telegramId":777000555,"status":"EXPIRED","tag":null,"hwidDeviceLimit":3,"createdAt":%[1]q,"expireAt":%[1]q,"trafficLimitBytes":0}]}}`, old, made, until, far)
+		case "/api/hwid/devices":
+			old := start.Add(-80 * 24 * time.Hour).UTC().Format(time.RFC3339)
+			made := start.UTC().Format(time.RFC3339)
+			fmt.Fprintf(w, `{"response":{"total":3,"devices":[
+{"hwid":"demo-device-shared-0001","userId":1005,"platform":"android","osVersion":"14","deviceModel":"Pixel 8","userAgent":"Happ/1.0","requestIp":"198.51.100.7","createdAt":%[1]q},
+{"hwid":"demo-device-shared-0001","userId":1004,"platform":"android","osVersion":"14","deviceModel":"Pixel 8","userAgent":"Happ/1.0","requestIp":"198.51.100.7","createdAt":%[2]q},
+{"hwid":"demo-device-other-0002","userId":1002,"platform":"ios","osVersion":"18","deviceModel":"iPhone 15","userAgent":"Happ/1.0","requestIp":"198.51.100.9","createdAt":%[1]q}]}}`, old, made)
 		case "/api/subscription-settings":
 			io.WriteString(w, `{"response":{"hwidSettings":{"enabled":true,"fallbackDeviceLimit":5,"maxDevicesAnnounce":null}}}`)
 		case "/api/connections/drop":

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/wh3r3ar3you/uptimeforge/internal/abuse"
+	"github.com/wh3r3ar3you/uptimeforge/internal/hub"
 	"github.com/wh3r3ar3you/uptimeforge/internal/notify"
 	"github.com/wh3r3ar3you/uptimeforge/internal/remnawave"
 	"github.com/wh3r3ar3you/uptimeforge/internal/store"
@@ -81,9 +82,13 @@ func (a *App) pollAbuse(ctx context.Context) {
 	}
 }
 
-func (a *App) abuseClient() (*remnawave.Client, bool) {
-	cfg := a.Hub.Config()
-	if cfg.Remnawave == nil {
+func (a *App) abuseClient() (*remnawave.Client, bool) { return panelClient(a.Hub.Config()) }
+
+// panelClient is the panel client of one config snapshot. A round takes its
+// rule and its client from the same snapshot: a second read could find
+// Remnawave removed (no client) or pointed at another panel.
+func panelClient(cfg *hub.Config) (*remnawave.Client, bool) {
+	if cfg == nil || cfg.Remnawave == nil {
 		return nil, false
 	}
 	c := remnawave.New(cfg.Remnawave.URL, cfg.Remnawave.Token)
@@ -106,7 +111,7 @@ func (a *App) abuseRound(ctx context.Context, at time.Time) {
 		r.mu.Unlock()
 		return
 	}
-	c, _ := a.abuseClient()
+	c, _ := panelClient(cfg) // cfg.Remnawave is set: there is a client
 	a.abuseLoad(ctx, at, rule)
 	a.wantGeo() // the operators of the addresses come from the hub's offline GeoIP database
 

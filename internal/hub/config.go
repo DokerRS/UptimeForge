@@ -19,6 +19,7 @@ import (
 
 	"github.com/wh3r3ar3you/uptimeforge/internal/abuse"
 	"github.com/wh3r3ar3you/uptimeforge/internal/checks"
+	"github.com/wh3r3ar3you/uptimeforge/internal/trials"
 	"github.com/wh3r3ar3you/uptimeforge/internal/xray"
 )
 
@@ -248,6 +249,10 @@ type Remnawave struct {
 	// reports (or, in ban mode, disables) one far over its device limit.
 	// nil means on in notify mode with defaults.
 	Abuse *abuse.Rule `yaml:"abuse" json:"abuse,omitempty"`
+	// Trials reports (or, in disable mode, switches off) a trial account that
+	// shows up on a device another account already had. nil means notify
+	// mode with defaults.
+	Trials *trials.Rule `yaml:"trials" json:"trials,omitempty"`
 }
 
 var envRef = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
@@ -488,6 +493,9 @@ func (c *Config) normalize() error {
 			return err
 		}
 		if err := c.Remnawave.Abuse.Effective().Validate(); err != nil {
+			return err
+		}
+		if err := c.Remnawave.Trials.Effective().Validate(); err != nil {
 			return err
 		}
 	}

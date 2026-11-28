@@ -55,7 +55,7 @@ const (
 )
 
 // Events lists every routable event.
-var Events = []string{EventDown, EventBlocked, EventPartial, EventProbeOffline, EventProbeNoNet, EventSubscription, EventHost, EventUsersDrop, EventAbuse, EventResolved, EventRemind, EventReport}
+var Events = []string{EventDown, EventBlocked, EventPartial, EventProbeOffline, EventProbeNoNet, EventSubscription, EventHost, EventUsersDrop, EventAbuse, EventTrial, EventResolved, EventRemind, EventReport}
 
 // Route says where one kind of event goes. Zero values mean the main chat, no
 // topic, on, with sound.
@@ -689,6 +689,11 @@ func (t *Telegram) SendTest(ctx context.Context, event string) error {
 		return fmt.Errorf("unknown event %q", event)
 	}
 	to := t.route(event, nil)
+	if event == EventTrial {
+		n := SampleTrial()
+		_, err := t.sendCard(ctx, to, t.f.RichTrial(n), t.f.Trial(n), false, nil)
+		return err
+	}
 	if event == EventAbuse { // a sample card shows what the real ones look like
 		n := SampleAbuse()
 		_, err := t.sendCard(ctx, to, t.f.RichAbuse(n), t.f.Abuse(n), false, nil)

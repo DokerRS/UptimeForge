@@ -64,6 +64,7 @@ type App struct {
 	rec       *recorder
 	rw        remnawaveState
 	abuse     abuseRun
+	trials    trialsRun
 	nodes     nodeSnapshot
 	addrs     nodeAddrs // what the nodes' host names resolve to
 	geo       geoDB
@@ -330,11 +331,12 @@ func (a *App) Run(ctx context.Context) error {
 	a.mu.Unlock()
 
 	var wg sync.WaitGroup
-	wg.Add(5)
+	wg.Add(6)
 	go func() { defer wg.Done(); a.rec.run(ctx, a.Store, a.Log) }()
 	go func() { defer wg.Done(); a.keepGeo(ctx, sleepCtx) }()
 	go func() { defer wg.Done(); a.pollRemnawave(ctx) }()
 	go func() { defer wg.Done(); a.pollAbuse(ctx) }()
+	go func() { defer wg.Done(); a.pollTrials(ctx) }()
 	go func() { defer wg.Done(); a.reportLoop(ctx) }()
 	err := a.Hub.Run(ctx)
 	wg.Wait()

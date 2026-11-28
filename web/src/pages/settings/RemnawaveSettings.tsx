@@ -1,9 +1,10 @@
 import {
-  Alert, Button, Group, NumberInput, PasswordInput, SegmentedControl, Select, SimpleGrid, Skeleton, Stack, Switch, TagsInput, Text, TextInput,
+  Alert, ActionIcon, Button, Group, NumberInput, PasswordInput, SegmentedControl, Select, SimpleGrid, Skeleton, Stack, Switch, TagsInput, Text, TextInput,
 } from '@mantine/core';
-import { IconAffiliate, IconCircleCheck, IconPlugConnected, IconRefresh, IconShieldLock, IconTrendingDown } from '@tabler/icons-react';
+import { IconAffiliate, IconCircleCheck, IconPlugConnected, IconPlus, IconRefresh, IconRepeat, IconShieldLock, IconTrash, IconTrendingDown } from '@tabler/icons-react';
+import { useQuery } from '@tanstack/react-query';
 import { useRef, useState } from 'react';
-import { api, ApiError, useRemnawave, type AbuseRule, type HubConfig } from '../../api';
+import { api, ApiError, useRemnawave, type AbuseRule, type HubConfig, type TrialPreview, type TrialProfile, type TrialsRule } from '../../api';
 import { confirmThen } from '../../components/guards';
 import { PageHeader } from '../../components/Misc';
 import { compactDuration, KeyValueEditor, MASK, SaveBar, SettingsCard, useSettingsDraft } from '../../components/SettingsKit';
@@ -49,6 +50,19 @@ const L = {
     af_retention: 'Хранить адреса', af_allow_users: 'Не трогать: id пользователей', af_allow_users_hint: 'Служебные пользователи мостов и проверенные клиенты. Enter после каждого',
     af_allow_tags: 'Не трогать: теги', af_allow_tags_hint: 'Например WHITELIST',
     af_how: 'Адрес IPv6 считается по /64, адреса нод и мостов не считаются. Лимит устройств — из пользователя в панели, без него — общий из настроек подписки. Пользователь с лимитом 0 не проверяется. Пока панель не отвечает, отсчёт стоит на паузе.',
+    tr: 'Повторные триалы', tr_desc: 'Раз в несколько минут хаб смотрит новые аккаунты, похожие на триал, и сверяет их устройства (HWID) с другими аккаунтами. Если триал сидит с устройства, где уже был чужой аккаунт, приходит сообщение в Telegram. Отключение — отдельный режим.',
+    tr_mode: 'Режим', tr_off: 'Выключен', tr_notify: 'Уведомлять', tr_disable: 'Уведомлять и отключать',
+    tr_disable_title: 'Включить автоотключение триалов?', tr_disable_confirm: 'Включить',
+    tr_disable_body: 'Триал, который появился на устройстве другого аккаунта, будет отключён в панели, а его подключения оборваны. Прежний аккаунт не трогается. Включить подписку обратно можно на странице «Антифрод» → «Триалы» или в панели. Перед включением посмотрите на уведомления за несколько дней.',
+    tr_profiles: 'Профили триала', tr_profiles_hint: 'Аккаунт считается триалом, если лимит устройств, трафик и срок совпадают с одним из профилей',
+    tr_devices: 'Устройств', tr_traffic: 'Трафик, ГБ', tr_days: 'Дней', tr_add: 'Добавить профиль', tr_remove: 'Убрать профиль',
+    tr_match: 'Сейчас подходит: {0}',
+    tr_tolerance: 'Допуск по сроку', tr_tolerance_hint: 'Насколько срок аккаунта может отличаться от профиля',
+    tr_recent: 'Устройство новое, если добавлено за', tr_recent_hint: 'Старше — это не повтор, а давний клиент',
+    tr_interval: 'Проверять раз в', tr_ignore: 'Игнорировать устройства, если аккаунтов на них больше', tr_ignore_hint: '0 — не игнорировать. Общие устройства вроде тестовых стендов',
+    tr_ignore_bad: '0 или не меньше 2',
+    tr_spare: 'Не отключать, если на устройстве есть активный оплаченный аккаунт', tr_spare_hint: 'Такой случай придёт уведомлением без отключения',
+    tr_how: 'Белый список общий с антифродом: id пользователей и теги. Сырой HWID хранится только в панели, в хабе лежит его SHA-256.',
     m2: '2 мин', m5: '5 мин', m10: '10 мин', h6: '6 часов', h12: '12 часов', h24: '24 часа', h48: '2 дня', d3: '3 дня', d7: '7 дней', d14: '14 дней',
   },
   en: {
@@ -87,6 +101,19 @@ const L = {
     af_retention: 'Keep addresses for', af_allow_users: 'Leave alone: user ids', af_allow_users_hint: 'Bridge service users and known subscribers. Enter after each',
     af_allow_tags: 'Leave alone: tags', af_allow_tags_hint: 'E.g. WHITELIST',
     af_how: 'IPv6 counts per /64; node and bridge addresses do not count. The device limit is the user\x27s own in the panel, else the subscription settings\x27 fallback. A user with limit 0 is not judged. While the panel does not answer, the count is paused.',
+    tr: 'Repeat trials', tr_desc: 'Every few minutes the hub looks at new accounts that look like a trial and checks their devices (HWID) against other accounts. When a trial sits on a device another account already had, a message goes to Telegram. Disabling is a mode of its own.',
+    tr_mode: 'Mode', tr_off: 'Off', tr_notify: 'Notify', tr_disable: 'Notify and disable',
+    tr_disable_title: 'Turn on automatic trial disabling?', tr_disable_confirm: 'Turn on',
+    tr_disable_body: 'A trial that shows up on a device another account already had is disabled in the panel and its connections are closed. The previous account is never touched. Turn it back on in Antifraud → Trials or in the panel. Before turning this on, look at a few days of notices.',
+    tr_profiles: 'Trial profiles', tr_profiles_hint: 'An account counts as a trial when its device limit, traffic and term match one of the profiles',
+    tr_devices: 'Devices', tr_traffic: 'Traffic, GB', tr_days: 'Days', tr_add: 'Add a profile', tr_remove: 'Remove the profile',
+    tr_match: 'Matching now: {0}',
+    tr_tolerance: 'Term tolerance', tr_tolerance_hint: 'How far a term may differ from the profile',
+    tr_recent: 'A device is new if added within', tr_recent_hint: 'Older is a long-time customer, not a repeat',
+    tr_interval: 'Check every', tr_ignore: 'Ignore devices with more accounts than', tr_ignore_hint: '0 turns it off. Shared devices such as test benches',
+    tr_ignore_bad: '0 or at least 2',
+    tr_spare: 'Do not disable when an active paid account is on the device', tr_spare_hint: 'Such a case comes as a notice without disabling',
+    tr_how: 'The allowlist is shared with the antifraud: user ids and tags. The raw HWID stays in the panel; the hub keeps only its SHA-256.',
     m2: '2 min', m5: '5 min', m10: '10 min', h6: '6 hours', h12: '12 hours', h24: '24 hours', h48: '2 days', d3: '3 days', d7: '7 days', d14: '14 days',
   },
 };
@@ -95,6 +122,18 @@ type Rw = NonNullable<HubConfig['remnawave']>;
 type Check = { nodes: number; online: number; users: number };
 
 const WINDOWS = [['15m', 'm15'], ['30m', 'm30'], ['1h', 'h1'], ['2h', 'h2'], ['3h', 'h3']] as const;
+
+const TRIAL_DEFAULT: TrialProfile = { devices: 2, traffic_gb: 30, days: 7 };
+const sameProfile = (a: TrialProfile, b: TrialProfile) => a.devices === b.devices && a.traffic_gb === b.traffic_gb && a.days === b.days;
+
+/** The panel counts accounts per profile of the SAVED rule, so the counts are looked up by profile value and refetched after a save. */
+function useTrialPreview(saved: TrialProfile[] | undefined, enabled: boolean) {
+  const key = JSON.stringify(saved ?? []);
+  return useQuery({
+    enabled, queryKey: ['trials', 'preview', key], retry: false, staleTime: 60_000,
+    queryFn: () => api<TrialPreview[]>('GET', '/api/v1/trials/profiles/preview'),
+  });
+}
 
 export default function RemnawaveSettings() {
   const t = useT(L);
@@ -106,6 +145,8 @@ export default function RemnawaveSettings() {
   const lastRw = useRef<Rw | null>(null);
   const [testing, setTesting] = useState(false);
   const [check, setCheck] = useState<{ ok: Check } | { err: string } | null>(null);
+  const savedTrials = server?.config.remnawave?.trials;
+  const preview = useTrialPreview(savedTrials?.profiles, !!server?.config.remnawave?.url);
 
   if (s.query.isError) {
     return (<><PageHeader title={t('title')} /><Alert color="red">{s.query.error.message}</Alert></>);
@@ -314,6 +355,80 @@ export default function RemnawaveSettings() {
                     value={af.allow_tags ?? []} onChange={(v) => setAf((a) => { a.allow_tags = v.length ? v : undefined; })} />
                 </SimpleGrid>
                 <Text size="xs" c="dimmed">{t('af_how')}</Text>
+              </>
+            );
+          })()}
+        </SettingsCard>
+
+        <SettingsCard icon={IconRepeat} title={t('tr')} description={t('tr_desc')} managed={m}>
+          {!rw ? <Text size="sm" c="dimmed">{t('need_rw')}</Text> : (() => {
+            const tr: TrialsRule = rw.trials ?? {};
+            const mode = tr.mode ?? 'notify';
+            const off = m || mode === 'off';
+            const profiles = tr.profiles?.length ? tr.profiles : [TRIAL_DEFAULT];
+            const setTr = (fn: (a: TrialsRule) => void) => setRw((r) => { const a = { ...(r.trials ?? {}) }; fn(a); r.trials = a; });
+            const setProfile = (i: number, patch: Partial<TrialProfile>) => setTr((a) => { a.profiles = profiles.map((p, j) => (j === i ? { ...p, ...patch } : p)); });
+            const dur = (opts: readonly (readonly [string, string])[], cur: string) =>
+              opts.map(([v, k]): { value: string; label: string } => ({ value: v, label: t(k as 'm5') })).concat(opts.some(([v]) => v === cur) ? [] : [{ value: cur, label: cur }]);
+            const tol = compactDuration(tr.tolerance ?? '24h') || '24h';
+            const recent = compactDuration(tr.recent ?? '24h') || '24h';
+            const every = compactDuration(tr.interval ?? '5m') || '5m';
+            const count = (p: TrialProfile) => {
+              const hit = preview.data?.find((x) => sameProfile(x.profile, p));
+              return hit && !preview.isError ? String(hit.users) : '—';
+            };
+            return (
+              <>
+                <SegmentedControl
+                  value={mode} disabled={m} style={{ alignSelf: 'flex-start' }} maw="100%"
+                  data={[{ value: 'off', label: t('tr_off') }, { value: 'notify', label: t('tr_notify') }, { value: 'disable', label: t('tr_disable') }]}
+                  onChange={(v) => {
+                    const apply = () => setTr((a) => { a.mode = v as TrialsRule['mode']; });
+                    if (v === 'disable') confirmThen({ title: t('tr_disable_title'), body: t('tr_disable_body'), confirm: t('tr_disable_confirm'), cancel: c('cancel'), onConfirm: apply });
+                    else apply();
+                  }}
+                />
+                <Stack gap={6}>
+                  <Text size="sm" fw={600}>{t('tr_profiles')}</Text>
+                  <Text size="xs" c="dimmed">{t('tr_profiles_hint')}</Text>
+                  {profiles.map((p, i) => (
+                    <Stack key={i} gap={2}>
+                      <Group gap="sm" wrap="nowrap" align="flex-end">
+                        <SimpleGrid cols={3} spacing="md" style={{ flex: 1 }}>
+                          <NumberInput label={i === 0 ? t('tr_devices') : undefined} aria-label={t('tr_devices')} value={p.devices} min={1} max={100} allowDecimal={false} disabled={off}
+                            onChange={(v) => typeof v === 'number' && setProfile(i, { devices: v })} />
+                          <NumberInput label={i === 0 ? t('tr_traffic') : undefined} aria-label={t('tr_traffic')} value={p.traffic_gb} min={0} allowDecimal={false} disabled={off}
+                            onChange={(v) => typeof v === 'number' && setProfile(i, { traffic_gb: v })} />
+                          <NumberInput label={i === 0 ? t('tr_days') : undefined} aria-label={t('tr_days')} value={p.days} min={1} max={365} allowDecimal={false} disabled={off}
+                            onChange={(v) => typeof v === 'number' && setProfile(i, { days: v })} />
+                        </SimpleGrid>
+                        <ActionIcon variant="subtle" color="red" size="lg" aria-label={t('tr_remove')} title={t('tr_remove')} disabled={off || profiles.length <= 1}
+                          onClick={() => setTr((a) => { a.profiles = profiles.filter((_, j) => j !== i); })}>
+                          <IconTrash size={16} />
+                        </ActionIcon>
+                      </Group>
+                      <Text size="xs" c="dimmed">{t('tr_match', count(p))}</Text>
+                    </Stack>
+                  ))}
+                  <Button variant="light" size="xs" style={{ alignSelf: 'flex-start' }} leftSection={<IconPlus size={14} />} disabled={off}
+                    onClick={() => setTr((a) => { a.profiles = [...profiles, { ...TRIAL_DEFAULT }]; })}>{t('tr_add')}</Button>
+                </Stack>
+                <SimpleGrid cols={{ base: 1, sm: 3 }} spacing="md">
+                  <Select label={t('tr_tolerance')} description={t('tr_tolerance_hint')} value={tol} allowDeselect={false} disabled={off}
+                    data={dur([['1h', 'h1'], ['6h', 'h6'], ['12h', 'h12'], ['24h', 'h24'], ['48h', 'h48'], ['72h', 'd3']], tol)}
+                    onChange={(v) => v && setTr((a) => { a.tolerance = v; })} />
+                  <Select label={t('tr_recent')} description={t('tr_recent_hint')} value={recent} allowDeselect={false} disabled={off}
+                    data={dur([['1h', 'h1'], ['6h', 'h6'], ['12h', 'h12'], ['24h', 'h24'], ['48h', 'h48'], ['72h', 'd3'], ['168h', 'd7'], ['336h', 'd14']], recent)}
+                    onChange={(v) => v && setTr((a) => { a.recent = v; })} />
+                  <Select label={t('tr_interval')} value={every} allowDeselect={false} disabled={off}
+                    data={dur([['2m', 'm2'], ['5m', 'm5'], ['10m', 'm10'], ['15m', 'm15'], ['30m', 'm30'], ['1h', 'h1']], every)}
+                    onChange={(v) => v && setTr((a) => { a.interval = v; })} />
+                </SimpleGrid>
+                <NumberInput label={t('tr_ignore')} description={t('tr_ignore_hint')} value={tr.ignore_over ?? 0} min={0} allowDecimal={false} disabled={off} maw={260} error={tr.ignore_over === 1 ? t('tr_ignore_bad') : undefined}
+                  onChange={(v) => typeof v === 'number' && setTr((a) => { a.ignore_over = v; })} />
+                <Switch label={t('tr_spare')} description={t('tr_spare_hint')} checked={tr.spare_paid !== false} disabled={off}
+                  onChange={(e) => { const on = e.currentTarget.checked; setTr((a) => { a.spare_paid = on ? undefined : false; }); }} />
+                <Text size="xs" c="dimmed">{t('tr_how')}</Text>
               </>
             );
           })()}
