@@ -140,6 +140,13 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/v1/abuse/{id}", admin(s.abuseUser))
 	mux.Handle("POST /api/v1/abuse/{id}/enable", admin(s.abuseEnable))
 	mux.Handle("POST /api/v1/abuse/{id}/allow", admin(s.abuseAllow))
+	// Trial cases carry device ids and client addresses: admins only.
+	mux.Handle("GET /api/v1/trials", admin(s.trialList))
+	mux.Handle("GET /api/v1/trials/hwid/{hash}", admin(s.trialHWID))
+	mux.Handle("GET /api/v1/trials/profiles/preview", admin(s.trialPreview))
+	mux.Handle("POST /api/v1/trials/{user}/disable", admin(s.trialDisable))
+	mux.Handle("POST /api/v1/trials/{user}/enable", admin(s.trialEnable))
+	mux.Handle("POST /api/v1/trials/{user}/allow", admin(s.trialAllow))
 
 	mux.Handle("GET /api/v1/users", admin(s.listUsers))
 	mux.Handle("POST /api/v1/users", admin(s.createUser))

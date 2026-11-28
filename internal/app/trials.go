@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -254,4 +255,138 @@ func (a *App) TrialCases(ctx context.Context) TrialsView {
 		v.Cases = cases
 	}
 	return v
+}
+
+// TrialDevice is one account on a device, for the admin who follows a case.
+// The raw HWID and the address are read live from the panel and never stored
+// or logged.
+type TrialDevice struct {
+	User      int64     `json:"user"`
+	Username  string    `json:"username"`
+	Status    string    `json:"status"`
+	HWID      string    `json:"hwid"`
+	Platform  string    `json:"platform,omitempty"`
+	OS        string    `json:"os,omitempty"`
+	Model     string    `json:"model,omitempty"`
+	UserAgent string    `json:"user_agent,omitempty"`
+	IP        string    `json:"ip,omitempty"`
+	Created   time.Time `json:"created"`
+}
+
+// TrialHWIDView is every account that has the device with this hash.
+type TrialHWIDView struct {
+	Hash    string        `json:"hash"`
+	Devices []TrialDevice `json:"devices"`
+}
+
+var errNoRemnawave = errors.New("Remnawave is not configured")
+
+// TrialHWID reads the panel and lists every account on the device whose HWID
+// hashes to hash, oldest record first.
+func (a *App) TrialHWID(ctx context.Context, hash string) (TrialHWIDView, error) {
+	v := TrialHWIDView{Hash: hash, Devices: []TrialDevice{}}
+	c, ok := a.abuseClient()
+	if !ok {
+		return v, invalid(errNoRemnawave)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	hw, err := c.HWIDDevices(ctx)
+	if err != nil {
+		return v, err
+	}
+	var found []remnawave.HWIDDevice
+	for _, d := range hw {
+		if trials.HashHWID(d.HWID) == hash {
+			found = append(found, d)
+		}
+	}
+	if len(found) == 0 {
+		return v, nil
+	}
+	list, err := c.AbuseUsers(ctx)
+	if err != nil {
+		return v, err
+	}
+	byID := make(map[int64]remnawave.UserBrief, len(list))
+	for _, u := range list {
+		byID[u.ID] = u
+	}
+	slices.SortStableFunc(found, func(x, y remnawave.HWIDDevice) int { return x.CreatedAt.Compare(y.CreatedAt) })
+	for _, d := range found {
+		u := byID[d.UserID]
+		v.Devices = append(v.Devices, TrialDevice{User: d.UserID, Username: u.Username, Status: u.Status, HWID: d.HWID, Platform: d.Platform,
+			OS: d.OSVersion, Model: d.Model, UserAgent: d.UserAgent, IP: d.RequestIP, Created: d.CreatedAt})
+	}
+	return v, nil
+}
+
+// TrialDisable disables an account by hand and closes its connections, as the
+// watch does. It is no case action: the stored cases are not touched.
+func (a *App) TrialDisable(ctx context.Context, id int64) error {
+	c, ok := a.abuseClient()
+	if !ok {
+		return invalid(errNoRemnawave)
+	}
+	if err := c.DisableUser(ctx, id); err != nil {
+		return err
+	}
+	return c.DropUserConnections(ctx, []int64{id})
+}
+
+// TrialEnable enables an account by hand.
+func (a *App) TrialEnable(ctx context.Context, id int64) error {
+	c, ok := a.abuseClient()
+	if !ok {
+		return invalid(errNoRemnawave)
+	}
+	return c.EnableUser(ctx, id)
+}
+
+// TrialProfileCount is how many panel accounts look like one profile.
+type TrialProfileCount struct {
+	Profile trials.Profile `json:"profile"`
+	Users   int            `json:"users"`
+}
+
+// TrialProfilesPreview counts the panel's accounts per profile with the
+// current rule's tolerance, so the admin sees what a profile would match
+// before saving it.
+func (a *App) TrialProfilesPreview(ctx context.Context) ([]TrialProfileCount, error) {
+	cfg := a.Hub.Config()
+	c, ok := a.abuseClient()
+	if !ok {
+		return nil, invalid(errNoRemnawave)
+	}
+	rule := cfg.Remnawave.Trials.Effective()
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	list, err := c.AbuseUsers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	fallback := 0
+	for _, u := range list {
+		if u.DeviceLimit == nil {
+			if fallback, err = c.FallbackDeviceLimit(ctx); err != nil {
+				return nil, err
+			}
+			break
+		}
+	}
+	out := make([]TrialProfileCount, len(rule.Profiles))
+	for i, p := range rule.Profiles {
+		out[i].Profile = p
+		one := trials.Rule{Profiles: []trials.Profile{p}, Tolerance: rule.Tolerance}
+		for _, u := range list {
+			limit := fallback
+			if u.DeviceLimit != nil {
+				limit = *u.DeviceLimit
+			}
+			if one.IsTrial(trials.User{DeviceLimit: limit, TrafficBytes: u.TrafficBytes, CreatedAt: u.CreatedAt, ExpireAt: u.ExpireAt}) {
+				out[i].Users++
+			}
+		}
+	}
+	return out, nil
 }
