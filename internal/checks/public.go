@@ -2,7 +2,6 @@ package checks
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net"
 	"net/netip"
@@ -233,121 +232,6 @@ func publicHost(ctx context.Context, host string, resolve func(context.Context, 
 	for _, a := range addrs {
 		if !IsPublicAddr(a) {
 			return errNotPublic
-		}
-	}
-	return nil
-}
-
-// xrayProtocols are the outbounds a public run may build: they connect to the
-// server they name and nowhere else. freedom, blackhole, loopback, dokodemo
-// and the UDP ones whose server is not read here (hysteria, wireguard) are
-// refused, as is every outbound without a server endpoint. Share links may
-// also be hysteria: their server is the link's host.
-var xrayProtocols = []string{"vless", "vmess", "trojan", "shadowsocks", "socks", "http"}
-
-// xrayForbidden are keys that send a connection somewhere else than the
-// server named, or hide another stream config (downloadSettings) from the
-// checks here. They are refused at any depth.
-var xrayForbidden = []string{"redirect", "proxysettings", "dialerproxy", "reverse", "downloadsettings"}
-
-// outboundHosts returns every server address of an outbound. Xray decodes
-// outbounds with encoding/json, which matches keys case-insensitively and
-// with Unicode folding, so the outbound is walked as a whole: keys with
-// non-ASCII bytes or two keys equal under case folding are ambiguous and
-// refused, every other key is read case-insensitively, and every "address"
-// at any depth is a host that must be public. link relaxes the shape to what
-// ParseLink builds: hysteria is allowed and no endpoint is needed (the
-// caller adds the link's host).
-func outboundHosts(raw any, link bool) ([]string, error) {
-	b, err := json.Marshal(raw)
-	if err != nil {
-		return nil, errNoTarget
-	}
-	var o map[string]any
-	if json.Unmarshal(b, &o) != nil || o == nil {
-		return nil, errNoTarget
-	}
-	var hosts []string
-	if err := scanOutbound(o, &hosts); err != nil {
-		return nil, err
-	}
-	protos := xrayProtocols
-	if link {
-		protos = append(slices.Clone(protos), "hysteria", "hysteria2")
-	}
-	proto, _ := lookupKey(o, "protocol").(string)
-	if !slices.Contains(protos, strings.ToLower(proto)) {
-		return nil, errNoTarget
-	}
-	if s, ok := lookupKey(o, "settings").(map[string]any); ok {
-		for _, list := range []string{"vnext", "servers"} {
-			raw := lookupKey(s, list)
-			if raw == nil {
-				continue
-			}
-			l, _ := raw.([]any)
-			if len(l) == 0 {
-				return nil, errNoTarget
-			}
-			for _, e := range l {
-				if m, ok := e.(map[string]any); !ok || lookupKey(m, "address") == nil {
-					return nil, errNoTarget
-				}
-			}
-		}
-	}
-	if len(hosts) == 0 && !link {
-		return nil, errNoTarget
-	}
-	return hosts, nil
-}
-
-// lookupKey finds a key of an ASCII-only, fold-unique map ignoring case.
-func lookupKey(m map[string]any, name string) any {
-	for k, v := range m {
-		if strings.EqualFold(k, name) {
-			return v
-		}
-	}
-	return nil
-}
-
-func scanOutbound(v any, hosts *[]string) error {
-	switch v := v.(type) {
-	case map[string]any:
-		seen := map[string]bool{}
-		for k := range v {
-			if slices.ContainsFunc([]byte(k), func(c byte) bool { return c >= 0x80 }) {
-				return errNoTarget
-			}
-			lk := strings.ToLower(k)
-			if seen[lk] {
-				return errNoTarget
-			}
-			seen[lk] = true
-		}
-		for k, e := range v {
-			lk := strings.ToLower(k)
-			if slices.Contains(xrayForbidden, lk) {
-				return errNoTarget
-			}
-			if lk == "address" {
-				h, ok := e.(string)
-				if !ok || h == "" {
-					return errNoTarget
-				}
-				*hosts = append(*hosts, h)
-				continue
-			}
-			if err := scanOutbound(e, hosts); err != nil {
-				return err
-			}
-		}
-	case []any:
-		for _, e := range v {
-			if err := scanOutbound(e, hosts); err != nil {
-				return err
-			}
 		}
 	}
 	return nil

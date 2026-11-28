@@ -206,7 +206,7 @@ func TestPublicTargetXrayOutbounds(t *testing.T) {
 	good := []*Spec{
 		ob("vless", map[string]any{"vnext": []any{srv("1.1.1.1"), srv("8.8.8.8")}}, nil),
 		ob("shadowsocks", map[string]any{"servers": []any{srv("1.1.1.1")}}, nil),
-		ob("trojan", map[string]any{"servers": []any{srv("1.1.1.1")}}, map[string]any{"streamSettings": map[string]any{"network": "ws", "sockopt": map[string]any{"mark": 1}}}),
+		ob("trojan", map[string]any{"servers": []any{srv("1.1.1.1")}}, map[string]any{"streamSettings": map[string]any{"network": "ws", "wsSettings": map[string]any{"path": "/x"}}}),
 		ob("socks", map[string]any{"address": "1.1.1.1", "port": 1080}, nil),
 	}
 	for i, s := range good {
@@ -319,9 +319,10 @@ func TestPublicTargetXrayKeyTricks(t *testing.T) {
 			"streamSettings": map[string]any{"xhttpSettings": map[string]any{"extra": map[string]any{"downloadSettings": map[string]any{"address": "10.0.0.1"}}}}},
 		"extra Address private": {"protocol": "vless", "settings": map[string]any{"vnext": vn("1.1.1.1")},
 			"streamSettings": map[string]any{"xhttpSettings": map[string]any{"extra": []any{map[string]any{"Address": "10.0.0.1"}}}}},
-		"duplicate by case":  {"protocol": "vless", "settings": map[string]any{"vnext": vn("10.0.0.1")}, "Settings": map[string]any{"vnext": vn("1.1.1.1")}},
-		"empty address":      {"protocol": "vless", "settings": map[string]any{"vnext": vn("1.1.1.1")}, "streamSettings": map[string]any{"x": map[string]any{"address": ""}}},
-		"non-string address": {"protocol": "vless", "settings": map[string]any{"vnext": vn("1.1.1.1")}, "streamSettings": map[string]any{"x": map[string]any{"address": 7}}},
+		"duplicate by case":   {"protocol": "vless", "settings": map[string]any{"vnext": vn("10.0.0.1")}, "Settings": map[string]any{"vnext": vn("1.1.1.1")}},
+		"mixed case spelling": {"Protocol": "Vless", "Settings": map[string]any{"VNext": []any{map[string]any{"Address": "1.1.1.1", "Port": 443}}}},
+		"empty address":       {"protocol": "vless", "settings": map[string]any{"vnext": vn("1.1.1.1")}, "streamSettings": map[string]any{"x": map[string]any{"address": ""}}},
+		"non-string address":  {"protocol": "vless", "settings": map[string]any{"vnext": vn("1.1.1.1")}, "streamSettings": map[string]any{"x": map[string]any{"address": 7}}},
 	}
 	for name, o := range bad {
 		if err := PublicTarget(ctx, spec(o), noResolve); err == nil {
@@ -330,7 +331,6 @@ func TestPublicTargetXrayKeyTricks(t *testing.T) {
 	}
 	good := map[string]map[string]any{
 		"VLESS upper":  {"protocol": "VLESS", "settings": map[string]any{"vnext": vn("1.1.1.1")}},
-		"mixed case":   {"Protocol": "Vless", "Settings": map[string]any{"VNext": []any{map[string]any{"Address": "1.1.1.1", "Port": 443}}}},
 		"benign extra": {"protocol": "vless", "settings": map[string]any{"vnext": vn("1.1.1.1")}, "streamSettings": map[string]any{"xhttpSettings": map[string]any{"extra": map[string]any{"xPaddingBytes": "100-1000"}}}},
 	}
 	for name, o := range good {
