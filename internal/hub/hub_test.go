@@ -28,6 +28,7 @@ import (
 	"github.com/wh3r3ar3you/uptimeforge/internal/geoip"
 	"github.com/wh3r3ar3you/uptimeforge/internal/model"
 	"github.com/wh3r3ar3you/uptimeforge/internal/proto"
+	"github.com/wh3r3ar3you/uptimeforge/internal/trials"
 	"github.com/wh3r3ar3you/uptimeforge/internal/xray"
 )
 
@@ -5286,5 +5287,26 @@ func TestRemnawaveAbuseValidation(t *testing.T) {
 		if err := base(r).normalize(); err == nil || !strings.Contains(err.Error(), name) {
 			t.Errorf("%s: %v", name, err)
 		}
+	}
+}
+
+// remnawave.trials is checked with the rest of the config: an empty profile
+// list takes the default one, a polling interval below the floor is refused.
+func TestRemnawaveTrialsValidation(t *testing.T) {
+	base := func(r *trials.Rule) *Config {
+		return &Config{DataDir: t.TempDir(), Probes: []ProbeConfig{{ID: "hub", Local: true}}, Remnawave: &Remnawave{URL: "https://panel", Token: "x", Trials: r}}
+	}
+	if err := base(nil).normalize(); err != nil {
+		t.Fatalf("no trials section: %v", err)
+	}
+	if err := base(&trials.Rule{Mode: trials.ModeDisable}).normalize(); err != nil {
+		t.Fatalf("omitted profiles take the default one: %v", err)
+	}
+	if err := base(&trials.Rule{Profiles: []trials.Profile{}}).normalize(); err == nil || !strings.Contains(err.Error(), "remnawave.trials.profiles") {
+		t.Fatalf("explicit empty profiles: %v", err)
+	}
+	err := base(&trials.Rule{Interval: checks.Duration(30 * time.Second)}).normalize()
+	if err == nil || !strings.Contains(err.Error(), "remnawave.trials.interval") {
+		t.Fatalf("interval 30s: %v", err)
 	}
 }
