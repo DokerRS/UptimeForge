@@ -1,0 +1,261 @@
+package app
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/wh3r3ar3you/uptimeforge/internal/hub"
+	"github.com/wh3r3ar3you/uptimeforge/internal/notify"
+	"github.com/wh3r3ar3you/uptimeforge/internal/store/pgtest"
+	"github.com/wh3r3ar3you/uptimeforge/internal/trials"
+)
+
+// trialT0 is now: the Trials tab lists the cases of the last 30 days.
+var trialT0 = time.Now().UTC().Truncate(time.Minute)
+
+const trialHWID = "HWID-0f9e8d7c-raw"
+
+// trialPanel is a Remnawave panel with a paid account (10) that had a device
+// since October, and a fresh trial (20, 2 devices · 30 GB · 7 days) that got
+// the same device an hour ago. The device list says it has a second page.
+type trialPanel struct {
+	failDis   atomic.Bool // disable answers 500
+	page2Down atomic.Bool // the second page of devices fails
+	disabled  atomic.Bool // the trial is DISABLED in the panel already
+	mu        sync.Mutex
+	actions   []string
+	*httptest.Server
+}
+
+func newTrialPanel(t *testing.T) *trialPanel {
+	p := &trialPanel{}
+	p.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.Path
+		switch {
+		case path == "/api/users":
+			status := "ACTIVE"
+			if p.disabled.Load() {
+				status = "DISABLED"
+			}
+			created := trialT0.Add(-2 * time.Hour)
+			fmt.Fprintf(w, `{"response":{"total":2,"users":[
+				{"id":10,"username":"paid_one","telegramId":111,"status":"ACTIVE","tag":null,"hwidDeviceLimit":null,"createdAt":"2026-10-01T00:00:00Z","expireAt":"2027-01-01T00:00:00Z","trafficLimitBytes":0,"subscriptionUrl":"https://sub/s3cr3t"},
+				{"id":20,"username":"trial_again","telegramId":222,"status":"%s","tag":null,"hwidDeviceLimit":2,"createdAt":"%s","expireAt":"%s","trafficLimitBytes":%d,"vlessUuid":"11111111-2222-3333-4444-555555555555"}]}}`,
+				status, created.Format(time.RFC3339), created.Add(7*24*time.Hour).Format(time.RFC3339), int64(30)<<30)
+		case path == "/api/subscription-settings":
+			io.WriteString(w, `{"response":{"hwidSettings":{"enabled":true,"fallbackDeviceLimit":5,"maxDevicesAnnounce":null}}}`)
+		case path == "/api/hwid/devices":
+			if r.URL.Query().Get("start") != "0" {
+				if p.page2Down.Load() {
+					w.WriteHeader(502)
+					io.WriteString(w, `{"message":"bad gateway"}`)
+					return
+				}
+				io.WriteString(w, `{"response":{"total":2,"devices":[]}}`)
+				return
+			}
+			total := 2
+			if p.page2Down.Load() {
+				total = 3000
+			}
+			fmt.Fprintf(w, `{"response":{"total":%d,"devices":[
+				{"hwid":"%s","userId":10,"platform":"Android","osVersion":"14","deviceModel":"Pixel 8","userAgent":"Happ/3.1","requestIp":"83.1.2.3","createdAt":"2026-10-01T10:00:00Z"},
+				{"hwid":"%s","userId":20,"platform":"Android","osVersion":"14","deviceModel":"Pixel 8","userAgent":"Happ/3.1","requestIp":"83.1.2.3","createdAt":"%s"}]}}`,
+				total, trialHWID, trialHWID, trialT0.Add(-time.Hour).Format(time.RFC3339))
+		case r.Method == "POST" && (strings.HasSuffix(path, "/actions/disable") || strings.HasSuffix(path, "/actions/enable") || path == "/api/connections/drop"):
+			body, _ := io.ReadAll(r.Body)
+			p.mu.Lock()
+			p.actions = append(p.actions, strings.TrimSpace(path+" "+string(body)))
+			p.mu.Unlock()
+			if strings.HasSuffix(path, "/disable") && p.failDis.Load() {
+				w.WriteHeader(500)
+				io.WriteString(w, `{"message":"boom"}`)
+				return
+			}
+			io.WriteString(w, `{"response":{}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(p.Close)
+	return p
+}
+
+func (p *trialPanel) acts() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.actions...)
+}
+
+// trialApp is an app on the panel with the repeat-trial cards captured.
+func trialApp(t *testing.T, dbURL string, p *trialPanel, rule *trials.Rule) (*App, func() []notify.TrialNotice) {
+	t.Helper()
+	a := newApp(t, Options{DatabaseURL: dbURL, DataDir: t.TempDir()})
+	t.Cleanup(func() { a.Store.Close() })
+	if err := a.SaveSettings(context.Background(), hub.Config{Remnawave: &hub.Remnawave{URL: p.URL, Token: "t0ken-s3cr3t", Trials: rule}}); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var sent []notify.TrialNotice
+	a.trials.notify = func(_ context.Context, n notify.TrialNotice) error {
+		mu.Lock()
+		defer mu.Unlock()
+		sent = append(sent, n)
+		return nil
+	}
+	return a, func() []notify.TrialNotice {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]notify.TrialNotice(nil), sent...)
+	}
+}
+
+func oneCase(t *testing.T, a *App) TrialsView {
+	t.Helper()
+	v := a.TrialCases(context.Background())
+	if len(v.Cases) != 1 {
+		t.Fatalf("cases %+v", v)
+	}
+	c := v.Cases[0]
+	if c.Trial != 20 || c.Previous != 10 || c.Hash != trials.HashHWID(trialHWID) || c.TrialName != "trial_again" || c.PreviousName != "paid_one" ||
+		c.Platform != "Android" || c.Model != "Pixel 8" || c.OS != "14" || !c.DeviceAt.Equal(trialT0.Add(-time.Hour)) {
+		t.Fatalf("case %+v", c)
+	}
+	return v
+}
+
+func TestTrialNotifyModeOnlyNotifies(t *testing.T) {
+	p := newTrialPanel(t)
+	a, sent := trialApp(t, pgtest.URL(t), p, nil)
+	a.trialsRound(context.Background(), trialT0)
+	a.trialsRound(context.Background(), trialT0.Add(5*time.Minute))
+	s := sent()
+	if len(s) != 1 {
+		t.Fatalf("cards %+v", s)
+	}
+	n := s[0]
+	if n.Action != "notify" || n.Trial.ID != 20 || n.Trial.Username != "trial_again" || n.Trial.TelegramID != 222 || n.Trial.Paid ||
+		!n.Trial.CreatedAt.Equal(trialT0.Add(-2*time.Hour)) || n.Previous.ID != 10 || !n.Previous.Paid || n.Previous.Status != "ACTIVE" ||
+		!n.Previous.CreatedAt.Equal(time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)) || n.Others != 0 ||
+		n.Platform != "Android" || n.Model != "Pixel 8" || n.OS != "14" || !n.AddedAt.Equal(trialT0.Add(-time.Hour)) || n.Error != "" {
+		t.Fatalf("card %+v", n)
+	}
+	if acts := p.acts(); len(acts) != 0 {
+		t.Fatalf("notify mode touched the panel: %v", acts)
+	}
+	v := oneCase(t, a)
+	if v.Mode != "notify" || v.Error != "" || !v.At.Equal(trialT0.Add(5*time.Minute)) || v.Cases[0].Action != "notify" {
+		t.Fatalf("view %+v", v)
+	}
+}
+
+func TestTrialDisableMode(t *testing.T) {
+	p := newTrialPanel(t)
+	a, sent := trialApp(t, pgtest.URL(t), p, &trials.Rule{Mode: trials.ModeDisable})
+	a.trialsRound(context.Background(), trialT0)
+	if acts := p.acts(); strings.Join(acts, "|") != `/api/users/20/actions/disable|/api/connections/drop {"dropBy":{"by":"userIds","userIds":[20]}}` {
+		t.Fatalf("panel calls %v", acts)
+	}
+	if s := sent(); len(s) != 1 || s[0].Action != "disable" || s[0].Error != "" {
+		t.Fatalf("cards %+v", s)
+	}
+	if v := oneCase(t, a); v.Cases[0].Action != "disable" || v.Cases[0].Error != "" {
+		t.Fatalf("case %+v", v.Cases[0])
+	}
+}
+
+func TestTrialDisableFailureIsStored(t *testing.T) {
+	p := newTrialPanel(t)
+	p.failDis.Store(true)
+	a, sent := trialApp(t, pgtest.URL(t), p, &trials.Rule{Mode: trials.ModeDisable})
+	a.trialsRound(context.Background(), trialT0)
+	a.trialsRound(context.Background(), trialT0.Add(5*time.Minute)) // not retried silently
+	if acts := p.acts(); len(acts) != 1 || acts[0] != "/api/users/20/actions/disable" {
+		t.Fatalf("panel calls %v", acts)
+	}
+	s := sent()
+	if len(s) != 1 || s[0].Action != "disable_failed" || !strings.Contains(s[0].Error, "HTTP 500") {
+		t.Fatalf("cards %+v", s)
+	}
+	if strings.Contains(s[0].Error, "t0ken") || strings.Contains(s[0].Error, trialHWID) {
+		t.Fatalf("a secret in the card: %q", s[0].Error)
+	}
+	if v := oneCase(t, a); v.Cases[0].Action != "disable_failed" || !strings.Contains(v.Cases[0].Error, "HTTP 500") {
+		t.Fatalf("case %+v", v.Cases[0])
+	}
+}
+
+func TestTrialCaseOnceAcrossRestart(t *testing.T) {
+	p := newTrialPanel(t)
+	db := pgtest.URL(t)
+	a, sentA := trialApp(t, db, p, &trials.Rule{Mode: trials.ModeDisable})
+	a.trialsRound(context.Background(), trialT0)
+	b, sentB := trialApp(t, db, p, &trials.Rule{Mode: trials.ModeDisable}) // the hub restarted
+	b.trialsRound(context.Background(), trialT0.Add(5*time.Minute))
+	if len(sentA()) != 1 || len(sentB()) != 0 {
+		t.Fatalf("cards before %d, after the restart %d", len(sentA()), len(sentB()))
+	}
+	if acts := p.acts(); len(acts) != 2 {
+		t.Fatalf("acted again after a restart: %v", acts)
+	}
+	oneCase(t, b)
+}
+
+func TestPartialDevicesActOnNothing(t *testing.T) {
+	p := newTrialPanel(t)
+	p.page2Down.Store(true)
+	a, sent := trialApp(t, pgtest.URL(t), p, &trials.Rule{Mode: trials.ModeDisable})
+	a.trialsRound(context.Background(), trialT0)
+	if s := sent(); len(s) != 0 {
+		t.Fatalf("acted on a partial list: %+v", s)
+	}
+	if acts := p.acts(); len(acts) != 0 {
+		t.Fatalf("panel calls %v", acts)
+	}
+	v := a.TrialCases(context.Background())
+	if len(v.Cases) != 0 || v.Error == "" || strings.Contains(v.Error, "t0ken") {
+		t.Fatalf("view %+v", v)
+	}
+	// The panel is whole again: the case is found, and the error is gone.
+	p.page2Down.Store(false)
+	a.trialsRound(context.Background(), trialT0.Add(5*time.Minute))
+	if v := oneCase(t, a); v.Error != "" {
+		t.Fatalf("error kept: %q", v.Error)
+	}
+}
+
+func TestAlreadyDisabledTrialIsNotDisabledAgain(t *testing.T) {
+	p := newTrialPanel(t)
+	p.disabled.Store(true)
+	a, sent := trialApp(t, pgtest.URL(t), p, &trials.Rule{Mode: trials.ModeDisable})
+	a.trialsRound(context.Background(), trialT0)
+	if acts := p.acts(); len(acts) != 0 {
+		t.Fatalf("disabled again: %v", acts)
+	}
+	if s := sent(); len(s) != 1 || s[0].Action != "notify" || s[0].Trial.Status != "DISABLED" {
+		t.Fatalf("cards %+v", s)
+	}
+	if v := oneCase(t, a); v.Cases[0].Action != "notify" {
+		t.Fatalf("case %+v", v.Cases[0])
+	}
+}
+
+func TestTrialOffDoesNotPoll(t *testing.T) {
+	p := newTrialPanel(t)
+	a, sent := trialApp(t, pgtest.URL(t), p, &trials.Rule{Mode: trials.ModeOff})
+	a.trialsRound(context.Background(), trialT0)
+	if len(sent()) != 0 || len(p.acts()) != 0 {
+		t.Fatal("off mode acted")
+	}
+	if v := a.TrialCases(context.Background()); v.Mode != "off" || len(v.Cases) != 0 {
+		t.Fatalf("view %+v", v)
+	}
+}
