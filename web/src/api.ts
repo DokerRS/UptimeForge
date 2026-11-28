@@ -65,8 +65,12 @@ export interface ProbeStatus {
 
 export interface NetworkView {
   ip?: string; country?: string; asn?: string; org?: string; isp?: string; at: string;
+  /** The address is what the agent reported (the hub saw a private one, or a domestic service's answer). */
+  reported?: boolean;
   /** Where a checker's foreign traffic leaves from when its router sends it through a VPN. */
   via?: NetworkView;
+  /** The home network the agent reported, unverified: shown, never used for labels. */
+  hint?: NetworkView;
 }
 
 export interface Spec {

@@ -117,6 +117,7 @@ func (h *Hub) handleAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	hello.PublicIPs = capPublicIPs(hello.PublicIPs)
 	ac := &agentConn{conn: conn, assign: make(chan []byte, 1), out: make(chan []byte, 16), cancel: cancel}
 	remote := ClientIP(r)
 	ip, claimed := AgentAddr(remote, hello.PublicIP)
@@ -207,6 +208,11 @@ func (h *Hub) handleAgent(w http.ResponseWriter, r *http.Request) {
 			var ur proto.UpdateResult
 			if json.Unmarshal(env.Data, &ur) == nil {
 				h.updateResult(id, ur)
+			}
+		case proto.TypePublicAddrs:
+			var pa proto.PublicAddrs
+			if json.Unmarshal(env.Data, &pa) == nil {
+				h.publicAddrs(id, ac, pa.IPs)
 			}
 		}
 	}

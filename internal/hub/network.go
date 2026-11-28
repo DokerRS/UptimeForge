@@ -33,6 +33,10 @@ type NetworkView struct {
 	// router sends it through a VPN: what global services see, while the
 	// fields above are what domestic ones see (SetSplitNetwork).
 	Via *NetworkView `json:"via,omitempty"`
+	// Hint is the home network the agent's domestic services reported when
+	// the hub cannot verify it (an untrusted checker, or a report that does
+	// not match the connection): shown, never used for labels.
+	Hint *NetworkView `json:"hint,omitempty"`
 }
 
 // AgentAddr is the address an agent's network is judged by: where the
@@ -110,35 +114,97 @@ func (h *Hub) SetNetwork(probeID string, n geoip.Network) {
 	h.setNetwork(probeID, p, n, nil)
 }
 
-// SetSplitNetwork records a checker whose router sends foreign traffic
-// through a VPN: domestic services saw it at local, global ones at global.
-// It is labelled by local, which is what the country's sites see (a label
-// the admin set by hand stays), and reassigned as SetNetwork does; global is
-// kept as the network's Via. Our servers are matched to panel nodes by the
-// address they connect from, so they are never split: they get whichever
-// side that address is. A lookup for addresses the agent no longer reports
-// is ignored.
-func (h *Hub) SetSplitNetwork(probeID string, local, global geoip.Network) {
+// SetSplitNetwork records a checker whose domestic "what is my address"
+// services saw another network than the hub: seen is the address the hub
+// judges it by (as SetNetwork's n), local the domestic services' answer and
+// via the global answer that differs from local (zero for none).
+//
+// A trusted checker whose report the hub can tie to the connection (one of
+// its global answers is the public address it connects from, or the hub
+// sees no public one) is labelled by local alone, which is what the
+// country's sites see; a label the admin set by hand stays, and it is
+// reassigned as SetNetwork does. via is only shown: it may change from one
+// connect to the next without touching the labels. Anyone else is labelled
+// by seen, and local is shown as an unverified hint: a volunteer must not
+// pick its own labels by lying. Our servers are never split. A lookup for
+// addresses the agent no longer reports is ignored.
+func (h *Hub) SetSplitNetwork(probeID string, seen, local, via geoip.Network) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	p := h.probes[probeID]
 	if p == nil || p.cfg.Virtual() {
 		return
 	}
-	local.IP, global.IP = local.IP.Unmap(), global.IP.Unmap()
-	if !p.cfg.Checker() {
-		for _, n := range []geoip.Network{global, local} {
-			if n.IP == p.addr {
-				h.setNetwork(probeID, p, n, nil)
-				return
-			}
+	seen.IP, local.IP, via.IP = seen.IP.Unmap(), local.IP.Unmap(), via.IP.Unmap()
+	if p.addr.IsValid() && seen.IP.IsValid() && seen.IP != p.addr || !p.reports(local.IP) || !p.reports(via.IP) {
+		return
+	}
+	now := time.Now()
+	switch {
+	case !p.cfg.Checker():
+		h.setNetwork(probeID, p, seen, nil)
+	case p.cfg.Trusted && p.tiedToConn():
+		var v *NetworkView
+		if via.IP.IsValid() {
+			v = p.view(via, now)
 		}
+		h.setNetwork(probeID, p, local, v)
+	default:
+		h.setNetwork(probeID, p, seen, nil)
+		if TwoNetworks(local, seen) {
+			p.network.Hint = p.view(local, now)
+		}
+	}
+}
+
+// tiedToConn says the agent's report can be tied to its connection: one of
+// its global answers is the public address the hub sees it connect from, or
+// the hub sees none (the address is the agent's own claim, or private).
+// Callers hold h.mu.
+func (p *probe) tiedToConn() bool {
+	if p.addrClaimed || !publicAddr(p.addr) {
+		return true
+	}
+	for _, r := range p.hello.PublicIPs {
+		if a, err := netip.ParseAddr(r.IP); err == nil && r.Group == proto.PublicIPGlobal && a.Unmap() == p.addr {
+			return true
+		}
+	}
+	return false
+}
+
+// TwoNetworks says a and b are two networks: both known, and their country
+// or operator differ. One ASN is one network, whatever the address family or
+// the country the databases put each address in.
+func TwoNetworks(a, b geoip.Network) bool {
+	known := func(n geoip.Network) bool { return n.Country != "" || n.ASN != "" }
+	if !known(a) || !known(b) || a.ASN != "" && a.ASN == b.ASN {
+		return false
+	}
+	return a.Country != b.Country || a.ASN != b.ASN
+}
+
+// capPublicIPs is an agent's answers as the hub keeps them: at most
+// proto.MaxPublicIPs.
+func capPublicIPs(ips []proto.PublicIP) []proto.PublicIP {
+	return slices.Clone(ips[:min(len(ips), proto.MaxPublicIPs)])
+}
+
+// publicAddrs takes the answers an agent sent after its hello (it learnt it
+// is a checker) over connection ac, and has its network looked up again.
+func (h *Hub) publicAddrs(probeID string, ac *agentConn, ips []proto.PublicIP) {
+	h.mu.Lock()
+	p := h.probes[probeID]
+	if p == nil || p.conn != ac {
+		h.mu.Unlock()
 		return
 	}
-	if !p.reports(local.IP) || !p.reports(global.IP) {
-		return
+	p.hello.PublicIPs = capPublicIPs(ips)
+	addr, others := p.addr, slices.Clone(p.hello.PublicIPs)
+	h.mu.Unlock()
+	if h.OnAgentAddr != nil && addr.IsValid() {
+		h.OnAgentAddr(probeID, addr, others)
 	}
-	h.setNetwork(probeID, p, local, p.view(global, time.Now()))
 }
 
 // reports says ip is where the agent connected from or one of the addresses

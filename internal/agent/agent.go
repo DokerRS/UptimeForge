@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -63,10 +64,10 @@ type Config struct {
 	// which the hello carries (DefaultPublicIPURLs; nil asks none): a hub
 	// behind NAT judges the agent's network by it.
 	PublicIPURLs []string
-	// LocalIPURLs are domestic services asked alongside (DefaultLocalIPURLs,
-	// UF_PUBLIC_IP_LOCAL; nil asks none): behind a router that sends foreign
-	// traffic through a VPN they see the home network, and the hub labels a
-	// checker by it.
+	// LocalIPURLs are domestic services asked alongside, once the hub says
+	// the agent is a checker (DefaultLocalIPURLs, UF_PUBLIC_IP_LOCAL; nil
+	// asks none): behind a router that sends foreign traffic through a VPN
+	// they see the home network. Our servers never ask them.
 	LocalIPURLs []string
 	// DenyTypes are check types this probe refuses to run, whatever the hub
 	// assigns (e.g. docker, real-browser, system-service).
@@ -116,7 +117,10 @@ type Agent struct {
 	srcAt int
 	srcOK string // last address the hub was reached from, for the log
 	pub   publicIP
-	local func() []string
+	// localIP: the hub said this agent is a checker (Assign.LocalIP), so the
+	// domestic services are asked too.
+	localIP atomic.Bool
+	local   func() []string
 
 	updating    atomic.Bool   // an update is being installed (or was, and the restart is due)
 	marked      atomic.Bool   // connected marker written
@@ -139,7 +143,34 @@ func New(ctx context.Context, cfg Config, log *slog.Logger) *Agent {
 	if cfg.MetricsInterval > 0 {
 		a.sys = sysmon.New(cfg.NICs)
 	}
+	if cfg.StateDir != "" && len(cfg.LocalIPURLs) > 0 {
+		if _, err := os.Stat(filepath.Join(cfg.StateDir, checkerMarker)); err == nil {
+			a.localIP.Store(true) // a checker before the restart: its first hello asks them too
+		}
+	}
 	return a
+}
+
+// checkerMarker in the state dir says the hub last called this agent a
+// checker (Assign.LocalIP), so a restart asks the domestic services before
+// the hello: a split checker is not relabelled by its VPN exit and back.
+const checkerMarker = "checker"
+
+// rememberChecker writes or removes checkerMarker.
+func (a *Agent) rememberChecker(on bool) {
+	if a.cfg.StateDir == "" {
+		return
+	}
+	path := filepath.Join(a.cfg.StateDir, checkerMarker)
+	var err error
+	if on {
+		err = os.WriteFile(path, nil, 0o600)
+	} else if err = os.Remove(path); os.IsNotExist(err) {
+		err = nil
+	}
+	if err != nil {
+		a.log.Warn("cannot record whether this agent is a checker", "err", err)
+	}
 }
 
 // WSURL normalises a hub address into the agent WebSocket endpoint.
@@ -348,7 +379,7 @@ func (a *Agent) session(ctx context.Context) error {
 	if host == "" {
 		host, _ = os.Hostname()
 	}
-	pub, pubs := a.pub.get(ctx, client, a.cfg.PublicIPURLs, a.cfg.LocalIPURLs)
+	pub, pubs := a.pub.get(ctx, client, a.cfg.PublicIPURLs, a.localIPURLs())
 	hello, _ := proto.Encode(proto.TypeHello, proto.Hello{
 		Proto: proto.Version, Version: version.Version, Hostname: host, OS: runtime.GOOS, Arch: runtime.GOARCH,
 		Launcher: a.cfg.Launcher, PublicIP: pub, PublicIPs: pubs,
@@ -392,6 +423,7 @@ func (a *Agent) sendSysInfo(ctx context.Context, conn *websocket.Conn) error {
 // hub from the session's source address.
 func (a *Agent) readLoop(ctx context.Context, conn *websocket.Conn, client *http.Client) error {
 	sysSent := false
+	markerSynced := false // checkerMarker matches the hub's word on this connection
 	for {
 		_, data, err := conn.Read(ctx)
 		if err != nil {
@@ -425,6 +457,14 @@ func (a *Agent) readLoop(ctx context.Context, conn *websocket.Conn, client *http
 					return err
 				}
 			}
+			want := as.LocalIP && len(a.cfg.LocalIPURLs) > 0
+			if was := a.localIP.Swap(want); was != want || !markerSynced {
+				markerSynced = true
+				a.rememberChecker(want)
+				if want && !was {
+					go a.sendPublicAddrs(ctx, client) // the hello went out without them
+				}
+			}
 			a.log.Info("assignment received", "probe", as.Probe, "checks", len(as.Checks))
 		case proto.TypeLive:
 			var l proto.Live
@@ -443,6 +483,30 @@ func (a *Agent) readLoop(ctx context.Context, conn *websocket.Conn, client *http
 				a.startUpdate(ctx, u.Version, client)
 			}
 		}
+	}
+}
+
+// localIPURLs is the domestic services to ask: none until the hub says the
+// agent is a checker.
+func (a *Agent) localIPURLs() []string {
+	if !a.localIP.Load() {
+		return nil
+	}
+	return a.cfg.LocalIPURLs
+}
+
+// sendPublicAddrs asks every service again, domestic ones included, and
+// tells the hub what they answered.
+func (a *Agent) sendPublicAddrs(ctx context.Context, client *http.Client) {
+	a.pub.expire()
+	_, all := a.pub.get(ctx, client, a.cfg.PublicIPURLs, a.localIPURLs())
+	msg, err := proto.Encode(proto.TypePublicAddrs, proto.PublicAddrs{IPs: all})
+	if err != nil {
+		return
+	}
+	select {
+	case a.out <- msg:
+	case <-ctx.Done():
 	}
 }
 

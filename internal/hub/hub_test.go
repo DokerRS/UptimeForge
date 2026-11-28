@@ -3313,103 +3313,189 @@ func splitConnected(h *Hub, id string) {
 	p.hello.PublicIPs = []proto.PublicIP{{IP: "203.0.113.7", Group: proto.PublicIPLocal}, {IP: "198.51.100.9", Group: proto.PublicIPGlobal}}
 }
 
-// A checker whose router sends foreign traffic through a VPN is labelled by
-// its home network, which is what Russian sites see; the foreign exit is shown
-// as via. It is reassigned like any checker whose labels change.
-func TestSplitNetworkLabelsByLocal(t *testing.T) {
-	h := checkerHub(t, false, tcpCheck("rt", "isp=rostelecom"), tcpCheck("spain", "country=es"))
-	splitConnected(h, "chk")
-	h.SetSplitNetwork("chk", rtkNet(), h2Net())
-
+func probeLabels(h *Hub, id string) map[string]string {
 	h.mu.Lock()
-	labels := maps.Clone(h.probes["chk"].cfg.Labels)
-	h.mu.Unlock()
-	if labels["country"] != "ru" || labels["asn"] != "as12389" || labels["isp"] != "rostelecom" {
-		t.Fatalf("labels %v, want the home network's", labels)
+	defer h.mu.Unlock()
+	return maps.Clone(h.probes[id].cfg.Labels)
+}
+
+func probeView(h *Hub, id string) *NetworkView {
+	for _, p := range h.Snapshot().Probes {
+		if p.ID == id {
+			return p.Network
+		}
+	}
+	return nil
+}
+
+// A trusted checker whose router sends foreign traffic through a VPN is
+// labelled by its home network, which is what the country's sites see; the
+// foreign exit is shown as via. It is reassigned like any checker whose
+// labels change.
+func TestSplitNetworkLabelsByLocal(t *testing.T) {
+	h := checkerHub(t, true, tcpCheck("rt", "isp=rostelecom"), tcpCheck("spain", "country=es"))
+	splitConnected(h, "chk")
+	h.SetSplitNetwork("chk", h2Net(), rtkNet(), h2Net())
+
+	if l := probeLabels(h, "chk"); l["country"] != "ru" || l["asn"] != "as12389" || l["isp"] != "rostelecom" {
+		t.Fatalf("labels %v, want the home network's", l)
 	}
 	if got := assignedIDs(h, "chk"); !slices.Equal(got, []string{"rt"}) {
 		t.Fatalf("assigned %v, want [rt]", got)
 	}
-	var n *NetworkView
-	for _, p := range h.Snapshot().Probes {
-		if p.ID == "chk" {
-			n = p.Network
-		}
-	}
-	if n == nil || n.IP != "203.0.113.7" || n.Country != "ru" || n.ISP != "rostelecom" || !n.Reported {
+	n := probeView(h, "chk")
+	if n == nil || n.IP != "203.0.113.7" || n.Country != "ru" || n.ISP != "rostelecom" || !n.Reported || n.Hint != nil {
 		t.Fatalf("network view %+v", n)
 	}
 	if v := n.Via; v == nil || v.IP != "198.51.100.9" || v.Country != "es" || v.ASN != "as215540" || v.ISP != "h2nexus" || v.Reported || v.Via != nil {
 		t.Fatalf("via %+v", n.Via)
 	}
 
-	// A plain network afterwards (the router lost its VPN) drops via.
-	h.SetNetwork("chk", h2Net())
-	for _, p := range h.Snapshot().Probes {
-		if p.ID == "chk" && (p.Network == nil || p.Network.Via != nil || p.Network.Country != "es") {
-			t.Fatalf("after a plain network %+v", p.Network)
-		}
-	}
-
 	// A lookup for addresses the agent no longer reports is ignored.
 	h.mu.Lock()
-	h.probes["chk"].hello.PublicIPs = nil
+	h.probes["chk"].hello.PublicIPs = []proto.PublicIP{{IP: "198.51.100.9", Group: proto.PublicIPGlobal}}
 	h.mu.Unlock()
-	h.SetSplitNetwork("chk", rtkNet(), h2Net())
+	other := geoip.Network{IP: netip.MustParseAddr("192.0.2.80"), Country: "kz", ASN: "as9198", Org: "Kazakhtelecom"}
+	h.SetSplitNetwork("chk", h2Net(), other, h2Net())
+	if l := probeLabels(h, "chk"); l["country"] != "ru" {
+		t.Fatalf("a split with an address the agent never reported relabelled it: %v", l)
+	}
+}
+
+// Labels follow the domestic answer alone: what the global services say may
+// change via, never the labels. A dual-stack line whose IPv6 goes direct
+// answers the global services from home one time and from the VPN the next
+// (Happy Eyeballs): the checker keeps its labels and what it measured.
+func TestSplitViaFlapKeepsLabels(t *testing.T) {
+	h := checkerHub(t, true, tcpCheck("rt", "isp=rostelecom"))
+	splitConnected(h, "chk")
+	h.SetSplitNetwork("chk", h2Net(), rtkNet(), h2Net())
 	h.mu.Lock()
-	country := h.probes["chk"].cfg.Labels["country"]
+	h.probes["chk"].online, h.probes["chk"].since = true, time.Now().Add(-time.Hour)
 	h.mu.Unlock()
-	if country != "es" {
-		t.Fatalf("a stale split relabelled the checker: country=%s", country)
+	h.Ingest("chk", []checks.Result{res("rt", true)})
+	home6 := geoip.Network{IP: netip.MustParseAddr("2001:db8::7"), Country: "ru", ASN: "as12389", Org: "Rostelecom"}
+	for i, via := range []geoip.Network{{}, h2Net(), {}, h2Net()} {
+		seen := home6
+		if via.IP.IsValid() {
+			seen = h2Net()
+		}
+		h.mu.Lock()
+		p := h.probes["chk"]
+		p.addr = seen.IP
+		p.hello.PublicIPs = []proto.PublicIP{{IP: "203.0.113.7", Group: proto.PublicIPLocal},
+			{IP: "2001:db8::7", Group: proto.PublicIPGlobal}, {IP: "198.51.100.9", Group: proto.PublicIPGlobal}}
+		h.mu.Unlock()
+		h.SetSplitNetwork("chk", seen, rtkNet(), via)
+		if l := probeLabels(h, "chk"); l["country"] != "ru" || l["isp"] != "rostelecom" {
+			t.Fatalf("round %d relabelled: %v", i, l)
+		}
+		if n := probeView(h, "chk"); (n.Via != nil) != via.IP.IsValid() {
+			t.Fatalf("round %d: via %+v", i, n.Via)
+		}
+		h.mu.Lock()
+		_, kept := h.checks["rt"].state["chk"]
+		h.mu.Unlock()
+		if !kept {
+			t.Fatalf("round %d dropped what the checker measured", i)
+		}
+	}
+}
+
+// A volunteer reports its domestic answer itself: an untrusted checker could
+// pick its own labels by lying. Its home network is only shown as a hint;
+// the labels come from where the hub sees it, and nothing is reassigned.
+func TestUntrustedSplitIsAHint(t *testing.T) {
+	h := checkerHub(t, false, tcpCheck("rt", "isp=rostelecom"))
+	splitConnected(h, "chk")
+	h.SetSplitNetwork("chk", h2Net(), rtkNet(), h2Net())
+	if l := probeLabels(h, "chk"); l["country"] != "es" || l["isp"] != "h2nexus" {
+		t.Fatalf("labels %v, want the network the hub sees", l)
+	}
+	if got := assignedIDs(h, "chk"); len(got) != 0 {
+		t.Fatalf("assigned %v by a network the agent claims", got)
+	}
+	n := probeView(h, "chk")
+	if n == nil || n.Country != "es" || n.Via != nil || n.Hint == nil || n.Hint.Country != "ru" || n.Hint.ISP != "rostelecom" || !n.Hint.Reported {
+		t.Fatalf("network %+v", n)
+	}
+}
+
+// Even a trusted checker is relabelled only when the hub can tie its report
+// to the connection: one of its global answers is the public address the hub
+// sees it connect from.
+func TestTrustedSplitNeedsMatchingAddress(t *testing.T) {
+	h := checkerHub(t, true)
+	splitConnected(h, "chk")
+	seen := geoip.Network{IP: netip.MustParseAddr("192.0.2.80"), Country: "kz", ASN: "as9198", Org: "Kazakhtelecom"}
+	h.mu.Lock()
+	h.probes["chk"].addr = seen.IP // the connection comes from elsewhere
+	h.mu.Unlock()
+	h.SetSplitNetwork("chk", seen, rtkNet(), h2Net())
+	if l := probeLabels(h, "chk"); l["country"] != "kz" {
+		t.Fatalf("labels %v, want the connection's network", l)
+	}
+	if n := probeView(h, "chk"); n.Hint == nil || n.Hint.Country != "ru" || n.Via != nil {
+		t.Fatalf("network %+v", n)
+	}
+
+	// Behind NAT the hub sees no public address: nothing to tie to, the
+	// trusted report stands.
+	h.mu.Lock()
+	h.probes["chk"].addr, h.probes["chk"].addrClaimed = h2Net().IP, true
+	h.mu.Unlock()
+	h.SetSplitNetwork("chk", h2Net(), rtkNet(), h2Net())
+	if l := probeLabels(h, "chk"); l["country"] != "ru" {
+		t.Fatalf("behind NAT: labels %v", l)
 	}
 }
 
 // A label the admin set by hand stays whatever the split says.
 func TestLockedLabelsWinOverSplit(t *testing.T) {
 	cfg := &Config{DataDir: t.TempDir(), Baseline: []checks.Spec{},
-		Probes: []ProbeConfig{{ID: "chk", Token: "token-chk-0123456789", Role: RoleChecker,
+		Probes: []ProbeConfig{{ID: "chk", Token: "token-chk-0123456789", Role: RoleChecker, Trusted: true,
 			Labels: map[string]string{"country": "ge", "isp": "magti"}, LabelsLocked: []string{"country", "isp"}}}}
 	h, err := New(cfg, quietLog())
 	if err != nil {
 		t.Fatal(err)
 	}
 	splitConnected(h, "chk")
-	h.SetSplitNetwork("chk", rtkNet(), h2Net())
-	h.mu.Lock()
-	labels := maps.Clone(h.probes["chk"].cfg.Labels)
-	via := h.probes["chk"].network.Via
-	h.mu.Unlock()
-	if labels["country"] != "ge" || labels["isp"] != "magti" || labels["asn"] != "as12389" {
-		t.Fatalf("labels %v: locked ones must stay, the rest from the home network", labels)
+	h.SetSplitNetwork("chk", h2Net(), rtkNet(), h2Net())
+	if l := probeLabels(h, "chk"); l["country"] != "ge" || l["isp"] != "magti" || l["asn"] != "as12389" {
+		t.Fatalf("labels %v: locked ones must stay, the rest from the home network", l)
 	}
-	if via == nil || via.Country != "es" {
-		t.Fatalf("via %+v", via)
+	if n := probeView(h, "chk"); n.Via == nil || n.Via.Country != "es" {
+		t.Fatalf("via %+v", n.Via)
 	}
 }
 
 // Our own servers are matched to panel nodes by the address they connect
-// from: they are never split.
+// from: they are never split, nor given a hint, nor asked for domestic
+// answers.
 func TestServerAgentNotSplit(t *testing.T) {
-	h := checkerHub(t, false)
+	h := checkerHub(t, true)
 	splitConnected(h, "srv")
-	h.SetSplitNetwork("srv", rtkNet(), h2Net())
+	h.SetSplitNetwork("srv", h2Net(), rtkNet(), h2Net())
+	n := probeView(h, "srv")
+	if l := probeLabels(h, "srv"); n == nil || n.Via != nil || n.Hint != nil || n.IP != "198.51.100.9" || n.Country != "es" || l["country"] != "" {
+		t.Fatalf("server agent split: %+v %v", n, l)
+	}
 	h.mu.Lock()
-	n, labels := h.probes["srv"].network, maps.Clone(h.probes["srv"].cfg.Labels)
-	h.mu.Unlock()
-	if n == nil || n.Via != nil || n.IP != "198.51.100.9" || labels["country"] != "" {
-		t.Fatalf("server agent split: %+v %v", n, labels)
+	defer h.mu.Unlock()
+	if !h.assignmentFor(h.probes["chk"]).LocalIP || h.assignmentFor(h.probes["srv"]).LocalIP {
+		t.Fatal("only checkers are asked for their domestic answers")
 	}
 }
 
 // The public API shows a checker's foreign exit, but not its address.
 func TestLocationsCarryVia(t *testing.T) {
 	h := locHub(t)
-	connectFake(h, "chk-petya")
-	splitConnected(h, "chk-petya")
-	h.SetSplitNetwork("chk-petya", rtkNet(), h2Net())
+	connectFake(h, "chk-vasya")
+	splitConnected(h, "chk-vasya")
+	h.SetSplitNetwork("chk-vasya", h2Net(), rtkNet(), h2Net())
 	var got *Location
 	for _, l := range h.Locations([]byte("0123456789abcdef0123456789abcdef"), false) {
-		if l.Country == "ru" && l.ASN == "as12389" && l.ISP == "rostelecom" && !l.Secrets {
+		if l.Country == "ru" && l.ASN == "as12389" && l.Secrets {
 			got = &l
 		}
 	}
@@ -3425,8 +3511,51 @@ func TestLocationsCarryVia(t *testing.T) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.probes["chk-petya"].network.Via.IP == "" {
+	if h.probes["chk-vasya"].network.Via.IP == "" {
 		t.Fatal("Locations cleared the hub's own view")
+	}
+}
+
+// An agent that learns it is a checker sends its domestic answers after the
+// hello: the hub keeps at most MaxPublicIPs of them (as from a hello) and
+// looks the agent up again. Answers over an older connection are ignored.
+func TestPublicAddrsMessage(t *testing.T) {
+	h := checkerHub(t, true)
+	type call struct {
+		ip     netip.Addr
+		others []proto.PublicIP
+	}
+	got := make(chan call, 4)
+	h.OnAgentAddr = func(id string, ip netip.Addr, others []proto.PublicIP) { got <- call{ip, others} }
+	ac := &agentConn{assign: make(chan []byte, 1), out: make(chan []byte, 16)}
+	h.mu.Lock()
+	p := h.probes["chk"]
+	p.conn, p.addr = ac, h2Net().IP
+	h.mu.Unlock()
+	var many []proto.PublicIP
+	for i := range 12 {
+		many = append(many, proto.PublicIP{IP: fmt.Sprintf("192.0.2.%d", i+1), Group: proto.PublicIPLocal})
+	}
+	h.publicAddrs("chk", ac, many)
+	select {
+	case c := <-got:
+		if c.ip != h2Net().IP || len(c.others) != proto.MaxPublicIPs || c.others[0].IP != "192.0.2.1" {
+			t.Fatalf("lookup %v %+v", c.ip, c.others)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no lookup after public_addrs")
+	}
+	if n := len(h.PublicIPs("chk")); n != proto.MaxPublicIPs {
+		t.Fatalf("kept %d answers", n)
+	}
+	h.publicAddrs("chk", &agentConn{}, many[:1]) // an older connection
+	select {
+	case c := <-got:
+		t.Fatalf("a stale connection's answers were looked up: %+v", c)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if len(capPublicIPs(many)) != proto.MaxPublicIPs || len(capPublicIPs(many[:3])) != 3 {
+		t.Fatal("capPublicIPs")
 	}
 }
 

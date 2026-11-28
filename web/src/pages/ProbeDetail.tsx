@@ -11,7 +11,7 @@ import { api, enc, isChecker, queryClient, useChecks, useMeta, useOverview, useP
 import { Section, StatCard, Tiles } from '../components/Cards';
 import { HostCharts } from '../components/HostCharts';
 import { clickableRow, notifyError, notifyOk, PageHeader, QueryError } from '../components/Misc';
-import { ProbeForm, TokenModal, viaText } from '../components/ProbeForm';
+import { netText, ProbeForm, TokenModal, viaText } from '../components/ProbeForm';
 import { OnlineDot, VerdictBadge } from '../components/Status';
 import { ago, bitrate, bytes, days, flag, ms, pct, since } from '../format';
 import { useCommon, useLang, useT } from '../i18n';
@@ -33,7 +33,9 @@ const L = {
     never_viewer: 'Агент ещё ни разу не подключался.', show_install: 'Показать команду установки',
     more: 'Ещё действия', vcpu: '{0} vCPU', iowait_steal: 'iowait {0}% · steal {1}%', tcp_n: 'TCP {0}', load_failed: 'Не удалось загрузить серверы',
     network: 'Сеть', n_country: 'Страна', n_isp: 'Оператор', n_asn: 'ASN', n_ip: 'IP-адрес', n_ip_hint: 'Видят только администраторы', n_at: 'Определено {0}',
-    abroad_via: 'зарубеж через {0}', via_hint: 'Роутер точки отправляет зарубежный трафик через VPN: российские сайты она открывает напрямую, остальные через этот выход',
+    abroad_via: 'за рубеж через {0}', via_hint: 'Роутер точки отправляет зарубежный трафик через VPN: российские сайты она открывает напрямую, остальные через этот выход',
+    hint: 'по данным агента: {0}', hint_tip: 'Так домашнюю сеть видят отечественные сервисы, по словам самого агента. Хаб не может это проверить, поэтому метки точки по-прежнему по сети, из которой она подключается. Доверенной точке, чей отчёт совпадает с её подключением, метки ставятся по домашней сети.',
+    reported: 'по данным агента', reported_tip: 'Этот адрес сообщил сам агент: хаб видит его подключение с частного адреса или адрес назвал отечественный сервис',
     checkers: 'Агенты проверок', m_checker: 'агент проверок', trusted: 'доверенный', untrusted: 'недоверенный',
     no_metrics_checker: 'Агент проверок не присылает метрики хоста: это чужая машина, её нагрузка нас не касается.',
     confirm_checker: 'Удалить агента проверок «{0}»? Его токен перестанет работать; чтобы вернуть точку, нужно новое приглашение.',
@@ -54,6 +56,8 @@ const L = {
     more: 'More actions', vcpu: '{0} vCPU', iowait_steal: 'iowait {0}% · steal {1}%', tcp_n: 'TCP {0}', load_failed: 'Could not load the servers',
     network: 'Network', n_country: 'Country', n_isp: 'Operator', n_asn: 'ASN', n_ip: 'IP address', n_ip_hint: 'Only admins see it', n_at: 'Looked up {0}',
     abroad_via: 'abroad via {0}', via_hint: 'The point’s router sends foreign traffic through a VPN: it opens domestic sites directly and the rest through this exit',
+    hint: 'reported by the agent: {0}', hint_tip: 'This is the home network as domestic services see it, according to the agent itself. The hub cannot verify it, so the point keeps the labels of the network it connects from. A trusted point whose report matches its connection is labelled by its home network.',
+    reported: 'reported by the agent', reported_tip: 'The agent reported this address itself: the hub sees it connect from a private address, or a domestic service named it',
     checkers: 'Checker agents', m_checker: 'checker agent', trusted: 'trusted', untrusted: 'untrusted',
     no_metrics_checker: 'A checker agent sends no host metrics: it is someone else’s machine and its load is none of our business.',
     confirm_checker: 'Delete checker agent “{0}”? Its token stops working; bringing the point back takes a new invite.',
@@ -88,12 +92,27 @@ function NetworkCard({ n, admin }: { n: NetworkView; admin: boolean }) {
         {n.via && (
           <Tooltip label={t('via_hint')} multiline maw={360}>
             <Text size="sm" mt="sm">
-              {[flag(n.country), n.org || n.isp].filter(Boolean).join(' ')} · {t('abroad_via', viaText(n.via))}
+              {netText(n)} · {t('abroad_via', viaText(n.via))}
               {admin && n.via.ip && <Text span ff="monospace" size="xs" c="dimmed"> ({n.via.ip})</Text>}
             </Text>
           </Tooltip>
         )}
-        {n.at && <Text size="xs" c="dimmed" mt="sm">{t('n_at', ago(n.at, lang))}</Text>}
+        {n.hint && (
+          <Tooltip label={t('hint_tip')} multiline maw={360}>
+            <Text size="sm" c="dimmed" mt="sm">
+              {t('hint', netText(n.hint))}
+              {admin && n.hint.ip && <Text span ff="monospace" size="xs"> ({n.hint.ip})</Text>}
+            </Text>
+          </Tooltip>
+        )}
+        <Group gap={8} mt="sm">
+          {n.at && <Text size="xs" c="dimmed">{t('n_at', ago(n.at, lang))}</Text>}
+          {n.reported && (
+            <Tooltip label={t('reported_tip')} multiline maw={360}>
+              <Badge variant="light" color="gray" size="xs">{t('reported')}</Badge>
+            </Tooltip>
+          )}
+        </Group>
       </Card>
     </Section>
   );

@@ -96,7 +96,7 @@ The script runs the agent in a locked-down Docker container (host network, read-
 **What makes it a checker, not a server**
 - **Untrusted by default.** An untrusted point never receives a check that carries a secret: Xray links and subscriptions, MTProto secrets, passwords, tokens, keys, headers and bodies. The check form shows such points as disabled with a hint. Turn *trusted* on only for people you would hand a VPN link to (the UI asks to confirm).
 - **Assigned explicitly.** A check runs on a checker only when its *Probes* selector names it: `id=…`, `role=checker`, `country=…`, `isp=…`. An empty list and `*` never include a checker, so adding a volunteer changes none of your existing checks. The picker has two groups: *Our infrastructure* and *Checker agents* (all of them, by country, by operator).
-- **Labels set themselves.** The hub looks up the agent's public address (honouring `UF_TRUSTED_PROXIES`) in the DB-IP country and ASN databases and sets `role=checker`, `country`, `asn` and `isp`. A label you set by hand is never overwritten; when the point changes network its labels and assignments follow. Only admins see the address. A point whose router sends foreign traffic through a VPN is labelled by its home network, as domestic services see it (`UF_PUBLIC_IP_LOCAL`); the VPN exit is shown as "abroad via".
+- **Labels set themselves.** The hub looks up the agent's public address (honouring `UF_TRUSTED_PROXIES`) in the DB-IP country and ASN databases and sets `role=checker`, `country`, `asn` and `isp`. A label you set by hand is never overwritten; when the point changes network its labels and assignments follow. Only admins see the address. Checkers also ask a domestic "what is my IP" service (`UF_PUBLIC_IP_LOCAL`): a trusted point whose router sends foreign traffic through a VPN, and whose report matches the address it connects from, is labelled by its home network and the VPN exit is shown as "abroad via"; for anyone else the reported home network is only shown ("reported by the agent"). Our servers never ask domestic services.
 - **No host metrics.** A checker sends no CPU, memory or disk data, and the hub drops any it receives. Its page shows the network, version, assigned checks and recent results.
 - **Silent when offline.** A checker going offline or losing internet raises no alert: volunteers switch machines off. Its rows drop out of verdicts like any silent probe.
 
@@ -251,7 +251,7 @@ Forgot the password: `docker compose exec hub uptimeforge-hub admin --username a
 | `UF_METRICS_INTERVAL` | host metrics interval (default `15s`, `0` to disable) |
 | `UF_NIC` | interfaces counted as traffic (default: physical ones) |
 | `UF_DENY_TYPES` | check types this agent refuses to run, e.g. `docker,real-browser` |
-| `UF_PUBLIC_IP_LOCAL` | domestic "what is my IP" services, comma-separated (default Yandex and RU-CENTER; empty asks none): a point whose router sends foreign traffic through a VPN is labelled by its home network, the VPN exit is shown as "abroad via" |
+| `UF_PUBLIC_IP_LOCAL` | domestic "what is my IP" services a checker asks, comma-separated (default RU-CENTER `https://ip.nic.ru`; empty asks none): they see the home network of a point whose router sends foreign traffic through a VPN |
 | `UF_INSECURE` | `1` allows an `http://` hub outside loopback (the token then travels in clear text) |
 | `UF_BROWSER_NO_SANDBOX` | `1` runs Chromium for `real-browser` checks without its sandbox |
 

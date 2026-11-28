@@ -101,11 +101,6 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 // path, hands the result to the hub and saves the labels a checker got from
 // it with the probe, so they are there after a restart. Without a database
 // (or for a private address) the hub still learns the address.
-//
-// A checker whose domestic services saw another network than its global ones
-// (its router sends foreign traffic through a VPN) is split: labelled by the
-// domestic answer, with the global one (or the hub's address, from agents
-// that report none) as via.
 func (a *App) agentAddr(probeID string, ip netip.Addr, others []proto.PublicIP) {
 	a.mu.Lock()
 	parent := a.ctx
@@ -113,72 +108,73 @@ func (a *App) agentAddr(probeID string, ip netip.Addr, others []proto.PublicIP) 
 	if parent == nil {
 		parent = context.Background()
 	}
-	local, global := reportedAddr(others, proto.PublicIPLocal), reportedAddr(others, proto.PublicIPGlobal)
-	if !global.IsValid() {
-		global = ip
-	}
-	if !local.IsValid() || local == global || !a.isChecker(probeID) {
-		local = netip.Addr{}
-	}
-	if publicAddr(ip) || publicAddr(local) {
+	if publicAddr(ip) || reportedAddr(others, proto.PublicIPLocal).IsValid() {
 		a.wantGeo()
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(parent, networkLookupTimeout)
-		defer cancel()
-		if !a.setSplitNetwork(ctx, probeID, local, global) {
-			n, err := a.geo.Network(ctx, ip)
-			if err != nil {
-				if publicAddr(ip) {
-					a.Log.Warn("agent network lookup failed", "probe", probeID, "err", err)
-				}
-				n = geoip.Network{IP: ip}
+	go a.lookupAgent(parent, probeID, ip, others)
+}
+
+// lookupAgent is agentAddr's lookup. A checker that reported a domestic
+// answer goes to SetSplitNetwork, which decides what its labels follow; its
+// via is the global answer on another network than the domestic one, the
+// one the hub sees it connect from first.
+func (a *App) lookupAgent(parent context.Context, probeID string, ip netip.Addr, others []proto.PublicIP) {
+	ctx, cancel := context.WithTimeout(parent, networkLookupTimeout)
+	defer cancel()
+	look := func(addr netip.Addr) geoip.Network {
+		n, err := a.geo.Network(ctx, addr)
+		if err != nil {
+			if publicAddr(addr) {
+				a.Log.Warn("agent network lookup failed", "probe", probeID, "err", err)
 			}
-			a.Hub.SetNetwork(probeID, n)
+			return geoip.Network{IP: addr}
 		}
-		if err := a.saveNetworkLabels(ctx, probeID); err != nil && parent.Err() == nil {
-			a.Log.Warn("save the labels of an agent's network", "probe", probeID, "err", err)
+		return n
+	}
+	seen := look(ip)
+	local := reportedAddr(others, proto.PublicIPLocal)
+	if local.IsValid() && a.isChecker(probeID) {
+		ln := look(local)
+		var via geoip.Network
+		globals := reportedAddrs(others, proto.PublicIPGlobal)
+		if len(globals) == 0 {
+			globals = []netip.Addr{ip} // only the address the hub sees
 		}
-	}()
+		for _, g := range globals {
+			gn := seen
+			if g != ip {
+				gn = look(g)
+			}
+			if hub.TwoNetworks(ln, gn) && (!via.IP.IsValid() || g == ip) {
+				via = gn
+			}
+		}
+		a.Hub.SetSplitNetwork(probeID, seen, ln, via)
+	} else {
+		a.Hub.SetNetwork(probeID, seen)
+	}
+	if err := a.saveNetworkLabels(ctx, probeID); err != nil && parent.Err() == nil {
+		a.Log.Warn("save the labels of an agent's network", "probe", probeID, "err", err)
+	}
 }
 
-// setSplitNetwork looks both addresses up and, when they are two networks,
-// hands them to the hub. False leaves it to the plain lookup: no domestic
-// answer, a failed lookup, or one network.
-func (a *App) setSplitNetwork(ctx context.Context, probeID string, local, global netip.Addr) bool {
-	if !local.IsValid() || !global.IsValid() {
-		return false
+// reportedAddrs is the distinct public addresses of group among an agent's
+// answers, in order.
+func reportedAddrs(others []proto.PublicIP, group string) []netip.Addr {
+	var out []netip.Addr
+	for _, r := range others {
+		if a, err := netip.ParseAddr(r.IP); err == nil && r.Group == group && publicAddr(a.Unmap()) && !slices.Contains(out, a.Unmap()) {
+			out = append(out, a.Unmap())
+		}
 	}
-	ln, err := a.geo.Network(ctx, local)
-	if err != nil {
-		return false
-	}
-	gn, err := a.geo.Network(ctx, global)
-	if err != nil || !splitNetwork(ln, gn) {
-		return false
-	}
-	a.Hub.SetSplitNetwork(probeID, ln, gn)
-	return true
-}
-
-// splitNetwork says local and global are two networks: both known, and their
-// country or operator differ. One ASN is one network, whatever the address
-// family or the country the databases put each address in.
-func splitNetwork(local, global geoip.Network) bool {
-	known := func(n geoip.Network) bool { return n.Country != "" || n.ASN != "" }
-	if !known(local) || !known(global) || local.ASN != "" && local.ASN == global.ASN {
-		return false
-	}
-	return local.Country != global.Country || local.ASN != global.ASN
+	return out
 }
 
 // reportedAddr is the first public address of group among an agent's
 // answers, or the zero Addr.
 func reportedAddr(others []proto.PublicIP, group string) netip.Addr {
-	for _, r := range others {
-		if a, err := netip.ParseAddr(r.IP); err == nil && r.Group == group && publicAddr(a.Unmap()) {
-			return a.Unmap()
-		}
+	if as := reportedAddrs(others, group); len(as) > 0 {
+		return as[0]
 	}
 	return netip.Addr{}
 }
@@ -189,8 +185,9 @@ func publicAddr(ip netip.Addr) bool {
 	return ip.IsGlobalUnicast() && !ip.IsPrivate()
 }
 
-// isChecker says the probe is a checker: only checkers are split (our
-// servers are matched to panel nodes by the address they connect from).
+// isChecker says the probe is a checker: only checkers report domestic
+// answers that matter (our servers are matched to panel nodes by the address
+// they connect from).
 func (a *App) isChecker(probeID string) bool {
 	for _, p := range a.Hub.Config().Probes {
 		if p.ID == probeID {

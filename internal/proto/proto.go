@@ -23,6 +23,7 @@ const (
 	// on success it restarts into it and reports nothing.
 	TypeUpdate       = "update"        // hub -> agent
 	TypeUpdateResult = "update_result" // agent -> hub, only when an update failed
+	TypePublicAddrs  = "public_addrs"  // agent -> hub, PublicAddrs once the hub asked for the domestic ones
 )
 
 // Update names the release the agent should install.
@@ -86,12 +87,22 @@ type PublicIP struct {
 	Group string `json:"group"` // PublicIPLocal or PublicIPGlobal
 }
 
-// Public address groups: domestic services (Yandex and the like, reached
+// Public address groups: domestic services (RU-CENTER and the like, reached
 // the way the agent's country's sites are) and global ones (Cloudflare…).
 const (
 	PublicIPLocal  = "local"
 	PublicIPGlobal = "global"
 )
+
+// MaxPublicIPs is how many answers the hub takes from one agent.
+const MaxPublicIPs = 8
+
+// PublicAddrs is every answer of the agent's "what is my address" services,
+// sent after the hello when the assignment asked for the domestic ones
+// (Assign.LocalIP) and the hello went out without them.
+type PublicAddrs struct {
+	IPs []PublicIP `json:"ips"`
+}
 
 // CapPublicDial: the agent confines a Run with Public set to public
 // addresses at dial time. The hub sends public runs to such agents only.
@@ -105,6 +116,9 @@ type Assign struct {
 	// Metrics false tells the agent to send no host metrics or sysinfo; nil
 	// (older hubs) means send them.
 	Metrics *bool `json:"metrics,omitempty"`
+	// LocalIP asks the agent to ask its domestic "what is my address"
+	// services too: it is a checker. Our servers never ask them.
+	LocalIP bool `json:"local_ip,omitempty"`
 }
 
 type Results struct {

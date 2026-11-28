@@ -898,20 +898,29 @@ func TestViewerDoesNotSeeAgentIP(t *testing.T) {
 		t.Errorf("admin overview: network %+v", n)
 	}
 
-	// A checker that routes abroad: its VPN exit's address is hidden too.
-	a.Hub.SetSplitNetwork("home", geoip.Network{IP: netip.MustParseAddr("203.0.113.7"), Country: "ru", ASN: "as12389", Org: "Rostelecom"},
-		geoip.Network{IP: netip.MustParseAddr("198.51.100.9"), Country: "es", ASN: "as215540", Org: "H2nexus"})
-	for _, path := range []string{"/api/v1/overview", "/api/v1/probes", "/api/v1/checks"} {
-		n, raw := network(viewer, path)
-		if n == nil || n.Via == nil || n.Via.Country != "es" || n.Via.ISP != "h2nexus" {
-			t.Errorf("viewer %s: network %+v", path, n)
+	// A checker that routes abroad: its VPN exit's address and the home
+	// address it reported are hidden too (untrusted: the home is a hint;
+	// trusted: the exit is via).
+	rtk := geoip.Network{IP: netip.MustParseAddr("192.0.2.70"), Country: "ru", ASN: "as12389", Org: "Rostelecom"}
+	h2 := geoip.Network{IP: netip.MustParseAddr("198.51.100.9"), Country: "es", ASN: "as215540", Org: "H2nexus"}
+	for _, trusted := range []bool{false, true} {
+		if code := admin.do("PUT", "/api/v1/probes/home", map[string]any{"id": "home", "role": "checker", "trusted": trusted}, nil); code != 200 {
+			t.Fatalf("trusted=%v: %d", trusted, code)
 		}
-		if strings.Contains(raw, "198.51.100.9") || strings.Contains(raw, "203.0.113.7") {
-			t.Errorf("viewer reads an address of the split agent from %s", path)
+		a.Hub.SetSplitNetwork("home", h2, rtk, h2)
+		for _, path := range []string{"/api/v1/overview", "/api/v1/probes", "/api/v1/checks"} {
+			n, raw := network(viewer, path)
+			if n == nil || !trusted && n.Hint == nil || trusted && n.Via == nil {
+				t.Errorf("viewer %s trusted=%v: network %+v", path, trusted, n)
+			}
+			if strings.Contains(raw, "198.51.100.9") || strings.Contains(raw, "192.0.2.70") {
+				t.Errorf("viewer reads an address of the split agent from %s (trusted=%v)", path, trusted)
+			}
 		}
-	}
-	if n, _ := network(admin, "/api/v1/probes"); n == nil || n.Via == nil || n.Via.IP != "198.51.100.9" {
-		t.Errorf("admin probes: network %+v", n)
+		n, _ := network(admin, "/api/v1/probes")
+		if n == nil || !trusted && (n.Hint == nil || n.Hint.IP != "192.0.2.70") || trusted && (n.Via == nil || n.Via.IP != "198.51.100.9") {
+			t.Errorf("admin probes trusted=%v: network %+v", trusted, n)
+		}
 	}
 }
 

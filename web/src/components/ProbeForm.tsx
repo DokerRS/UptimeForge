@@ -131,6 +131,11 @@ export function viaText(v: NetworkView): string {
   return [flag(v.country), v.isp || v.org || v.country?.toUpperCase()].filter(Boolean).join(' ');
 }
 
+/** netText is a network as "🇷🇺 Rostelecom". */
+export function netText(n: NetworkView): string {
+  return [flag(n.country), n.org || n.isp || n.country?.toUpperCase()].filter(Boolean).join(' ');
+}
+
 /** networkLabels are the values the hub would give a checker from its network. */
 export function networkLabels(n?: NetworkView): Record<string, string> {
   return { country: n?.country?.toLowerCase() ?? '', asn: n?.asn ?? '', isp: n?.isp ?? '' };
