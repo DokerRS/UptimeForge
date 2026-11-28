@@ -75,7 +75,13 @@ func (a *App) trialsRound(ctx context.Context, at time.Time) {
 		fail(fmt.Errorf("load the stored cases: %w", err))
 		return
 	}
-	c, _ := a.abuseClient()
+	// The client comes from the same snapshot as the rule, and the actions
+	// below use it too: Remnawave removed or moved mid-round must neither
+	// crash the hub nor send the disable to another panel.
+	c, ok := panelClient(cfg)
+	if !ok {
+		return
+	}
 	rctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	list, err := c.AbuseUsers(rctx)
 	var devs []trials.Device
@@ -117,9 +123,19 @@ func (a *App) trialsRound(ctx context.Context, at time.Time) {
 	r.mu.Unlock()
 
 	var errs []error
+	// The trials disabled in this round: a trial with two devices the earlier
+	// account had is two cases, and the second must not disable it again.
+	disabled := map[int64]bool{}
 	for _, k := range cases {
-		if err := a.trialAct(ctx, at, rule, k); err != nil {
+		if disabled[k.Trial.ID] {
+			k.Trial.Status = "DISABLED"
+		}
+		ok, err := a.trialAct(ctx, at, c, rule, k)
+		if err != nil {
 			errs = append(errs, err)
+		}
+		if ok {
+			disabled[k.Trial.ID] = true
 		}
 	}
 	r.mu.Lock()
@@ -151,17 +167,23 @@ func (a *App) trialsLoad(ctx context.Context) error {
 	return nil
 }
 
-// trialAct stores a case and acts on it once: in disable mode it disables the
-// trial and then closes its connections (a refused disable closes nothing);
-// the previous account is never touched. A trial whose earlier
-// account is active and paid is spared (action "spared"). Then the card goes out. The error
-// returned is the store's: the case is not acted on.
-func (a *App) trialAct(ctx context.Context, at time.Time, rule trials.Rule, k trials.Case) error {
-	disable := rule.Mode == trials.ModeDisable && k.Trial.Status != "DISABLED"
+// trialAct stores a case and acts on it once through the round's client c: in
+// disable mode it disables the trial and then closes its connections (a
+// refused disable closes nothing); the previous account is never touched. A
+// trial on a device where another account is active and paid is spared
+// (action "spared"); one the panel has disabled already is not disabled again
+// (action "already_disabled"). Then the card goes out. disabled tells the
+// panel took the disable; the error returned is the store's: the case is not
+// acted on.
+func (a *App) trialAct(ctx context.Context, at time.Time, c *remnawave.Client, rule trials.Rule, k trials.Case) (disabled bool, _ error) {
+	disable := rule.Mode == trials.ModeDisable
 	action := "notify"
-	if disable && rule.Spares(k) {
+	switch {
+	case disable && k.Trial.Status == "DISABLED":
+		disable, action = false, "already_disabled"
+	case disable && rule.Spares(k):
 		disable, action = false, "spared" // reported, never disabled
-	} else if disable {
+	case disable:
 		action = "" // until the panel answers
 	}
 	tc := store.TrialCase{At: at, Trial: k.Trial.ID, Previous: k.Previous.ID, Hash: k.Hash, Others: k.Others,
@@ -170,14 +192,14 @@ func (a *App) trialAct(ctx context.Context, at time.Time, rule trials.Rule, k tr
 	added, err := a.Store.AddTrialCase(ctx, tc)
 	if err != nil {
 		a.Log.Warn("trials: store a case", "user", k.Trial.ID, "err", err)
-		return fmt.Errorf("store a case: %w", err)
+		return false, fmt.Errorf("store a case: %w", err)
 	}
 	r := &a.trials
 	r.mu.Lock()
 	r.keys[trialKey(k.Trial.ID, k.Hash)] = true
 	r.mu.Unlock()
 	if !added {
-		return nil // stored before: acted on already
+		return false, nil // stored before: acted on already
 	}
 	// From here on the case is stored as acted on: a shutdown must not cut
 	// the disable, its record or the card short, or the case would stay
@@ -190,12 +212,11 @@ func (a *App) trialAct(ctx context.Context, at time.Time, rule trials.Rule, k tr
 			Paid: !rule.IsTrial(k.Previous), CreatedAt: k.Previous.CreatedAt},
 		Others: k.Others, Platform: k.Device.Platform, Model: k.Device.Model, OS: k.Device.OSVersion, AddedAt: k.Device.CreatedAt}
 	if disable {
-		c, _ := a.abuseClient()
 		actx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		if err := c.DisableUser(actx, k.Trial.ID); err != nil {
 			n.Action, n.Error = "disable_failed", err.Error()
 		} else {
-			n.Action, n.Trial.Status = "disable", "DISABLED"
+			n.Action, n.Trial.Status, disabled = "disable", "DISABLED", true
 			if derr := c.DropUserConnections(actx, []int64{k.Trial.ID}); derr != nil {
 				a.Log.Warn("trials: close the connections of a disabled trial", "user", k.Trial.ID, "err", derr)
 				n.Error = derr.Error()
@@ -214,7 +235,7 @@ func (a *App) trialAct(ctx context.Context, at time.Time, rule trials.Rule, k tr
 		tg := a.tg
 		a.mu.Unlock()
 		if tg == nil {
-			return nil
+			return disabled, nil
 		}
 		send = tg.NotifyTrial
 	}
@@ -223,7 +244,7 @@ func (a *App) trialAct(ctx context.Context, at time.Time, rule trials.Rule, k tr
 	if err := send(sctx, n); err != nil {
 		a.Log.Warn("trials: send a card", "user", k.Trial.ID, "err", err)
 	}
-	return nil
+	return disabled, nil
 }
 
 // TrialsView is the Trials tab: how the last round went and the cases of the
@@ -354,7 +375,7 @@ type TrialProfileCount struct {
 // before saving it.
 func (a *App) TrialProfilesPreview(ctx context.Context) ([]TrialProfileCount, error) {
 	cfg := a.Hub.Config()
-	c, ok := a.abuseClient()
+	c, ok := panelClient(cfg) // the rule and the client of one snapshot
 	if !ok {
 		return nil, invalid(errNoRemnawave)
 	}

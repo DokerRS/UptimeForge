@@ -30,11 +30,16 @@ type trialPanel struct {
 	failDis   atomic.Bool // disable answers 500
 	page2Down atomic.Bool // the second page of devices fails
 	disabled  atomic.Bool // the trial is DISABLED in the panel already
+	prevGone  atomic.Bool // the paid account (10) has EXPIRED
+	twoDevs   atomic.Bool // both accounts share a second device too
 	mu        sync.Mutex
 	actions   []string
 	onDisable func() // runs when a disable arrives
+	onDevices func() // runs when the device list is read
 	*httptest.Server
 }
+
+const trialHWID2 = "HWID-second-tablet"
 
 func newTrialPanel(t *testing.T) *trialPanel {
 	p := &trialPanel{}
@@ -47,13 +52,23 @@ func newTrialPanel(t *testing.T) *trialPanel {
 				status = "DISABLED"
 			}
 			created := trialT0.Add(-2 * time.Hour)
+			prev := "ACTIVE"
+			if p.prevGone.Load() {
+				prev = "EXPIRED"
+			}
 			fmt.Fprintf(w, `{"response":{"total":2,"users":[
-				{"id":10,"username":"paid_one","telegramId":111,"status":"ACTIVE","tag":null,"hwidDeviceLimit":null,"createdAt":"2026-10-01T00:00:00Z","expireAt":"2027-01-01T00:00:00Z","trafficLimitBytes":0,"subscriptionUrl":"https://sub/s3cr3t"},
+				{"id":10,"username":"paid_one","telegramId":111,"status":"%s","tag":null,"hwidDeviceLimit":null,"createdAt":"2026-10-01T00:00:00Z","expireAt":"2027-01-01T00:00:00Z","trafficLimitBytes":0,"subscriptionUrl":"https://sub/s3cr3t"},
 				{"id":20,"username":"trial_again","telegramId":222,"status":"%s","tag":null,"hwidDeviceLimit":2,"createdAt":"%s","expireAt":"%s","trafficLimitBytes":%d,"vlessUuid":"11111111-2222-3333-4444-555555555555"}]}}`,
-				status, created.Format(time.RFC3339), created.Add(7*24*time.Hour).Format(time.RFC3339), int64(30)<<30)
+				prev, status, created.Format(time.RFC3339), created.Add(7*24*time.Hour).Format(time.RFC3339), int64(30)<<30)
 		case path == "/api/subscription-settings":
 			io.WriteString(w, `{"response":{"hwidSettings":{"enabled":true,"fallbackDeviceLimit":5,"maxDevicesAnnounce":null}}}`)
 		case path == "/api/hwid/devices":
+			p.mu.Lock()
+			hook := p.onDevices
+			p.mu.Unlock()
+			if hook != nil {
+				hook()
+			}
 			if r.URL.Query().Get("start") != "0" {
 				if p.page2Down.Load() {
 					w.WriteHeader(502)
@@ -64,13 +79,21 @@ func newTrialPanel(t *testing.T) *trialPanel {
 				return
 			}
 			total := 2
+			second := ""
+			if p.twoDevs.Load() {
+				total = 4
+				second = fmt.Sprintf(`,
+				{"hwid":"%s","userId":10,"platform":"iPadOS","osVersion":"18","deviceModel":"iPad","createdAt":"2026-10-02T10:00:00Z"},
+				{"hwid":"%s","userId":20,"platform":"iPadOS","osVersion":"18","deviceModel":"iPad","createdAt":"%s"}`,
+					trialHWID2, trialHWID2, trialT0.Add(-50*time.Minute).Format(time.RFC3339))
+			}
 			if p.page2Down.Load() {
 				total = 3000
 			}
 			fmt.Fprintf(w, `{"response":{"total":%d,"devices":[
 				{"hwid":"%s","userId":10,"platform":"Android","osVersion":"14","deviceModel":"Pixel 8","userAgent":"Happ/3.1","requestIp":"83.1.2.3","createdAt":"2026-10-01T10:00:00Z"},
-				{"hwid":"%s","userId":20,"platform":"Android","osVersion":"14","deviceModel":"Pixel 8","userAgent":"Happ/3.1","requestIp":"83.1.2.3","createdAt":"%s"}]}}`,
-				total, trialHWID, trialHWID, trialT0.Add(-time.Hour).Format(time.RFC3339))
+				{"hwid":"%s","userId":20,"platform":"Android","osVersion":"14","deviceModel":"Pixel 8","userAgent":"Happ/3.1","requestIp":"83.1.2.3","createdAt":"%s"}%s]}}`,
+				total, trialHWID, trialHWID, trialT0.Add(-time.Hour).Format(time.RFC3339), second)
 		case r.Method == "POST" && (strings.HasSuffix(path, "/actions/disable") || strings.HasSuffix(path, "/actions/enable") || path == "/api/connections/drop"):
 			body, _ := io.ReadAll(r.Body)
 			p.mu.Lock()
@@ -245,11 +268,23 @@ func TestAlreadyDisabledTrialIsNotDisabledAgain(t *testing.T) {
 	if acts := p.acts(); len(acts) != 0 {
 		t.Fatalf("disabled again: %v", acts)
 	}
-	if s := sent(); len(s) != 1 || s[0].Action != "notify" || s[0].Trial.Status != "DISABLED" {
+	if s := sent(); len(s) != 1 || s[0].Action != "already_disabled" || s[0].Trial.Status != "DISABLED" {
 		t.Fatalf("cards %+v", s)
 	}
-	if v := oneCase(t, a); v.Cases[0].Action != "notify" {
+	if v := oneCase(t, a); v.Cases[0].Action != "already_disabled" {
 		t.Fatalf("case %+v", v.Cases[0])
+	}
+}
+
+// In notify mode a disabled trial is a plain notice: auto-disable is off, so
+// the card's hint to turn it on holds.
+func TestAlreadyDisabledTrialInNotifyMode(t *testing.T) {
+	p := newTrialPanel(t)
+	p.disabled.Store(true)
+	a, sent := trialApp(t, pgtest.URL(t), p, nil)
+	a.trialsRound(context.Background(), trialT0)
+	if s := sent(); len(s) != 1 || s[0].Action != "notify" || s[0].Trial.Status != "DISABLED" || len(p.acts()) != 0 {
+		t.Fatalf("cards %+v, calls %v", s, p.acts())
 	}
 }
 
@@ -314,5 +349,73 @@ func TestDisableModeSparesActivePaid(t *testing.T) {
 	}
 	if v := oneCase(t, a); v.Cases[0].Action != "spared" || v.Cases[0].Error != "" {
 		t.Fatalf("case %+v", v.Cases[0])
+	}
+}
+
+// Spare_paid is on by default, but nobody pays on the device: the earlier
+// account has expired, so the trial is disabled.
+func TestTrialDefaultDisableWhenNobodyPays(t *testing.T) {
+	p := newTrialPanel(t)
+	p.prevGone.Store(true)
+	a, sent := trialApp(t, pgtest.URL(t), p, &trials.Rule{Mode: trials.ModeDisable})
+	a.trialsRound(context.Background(), trialT0)
+	if acts := p.acts(); strings.Join(acts, "|") != `/api/users/20/actions/disable|/api/connections/drop {"dropBy":{"by":"userIds","userIds":[20]}}` {
+		t.Fatalf("panel calls %v", acts)
+	}
+	if s := sent(); len(s) != 1 || s[0].Action != "disable" || s[0].Previous.Status != "EXPIRED" {
+		t.Fatalf("cards %+v", s)
+	}
+}
+
+// The trial got two devices the paid account had: two cases in one round. The
+// first disables; the second must not disable again (a second "could not
+// disable" would be false) and says the trial is disabled already.
+func TestTwoCasesOfOneTrialInOneRound(t *testing.T) {
+	p := newTrialPanel(t)
+	p.twoDevs.Store(true)
+	a, sent := trialApp(t, pgtest.URL(t), p, &trials.Rule{Mode: trials.ModeDisable, SparePaid: &noSpare})
+	a.trialsRound(context.Background(), trialT0)
+	if acts := p.acts(); strings.Join(acts, "|") != `/api/users/20/actions/disable|/api/connections/drop {"dropBy":{"by":"userIds","userIds":[20]}}` {
+		t.Fatalf("panel calls %v", acts)
+	}
+	s := sent()
+	if len(s) != 2 || s[0].Action != "disable" || s[1].Action != "already_disabled" || s[1].Trial.Status != "DISABLED" || s[1].Error != "" {
+		t.Fatalf("cards %+v", s)
+	}
+	v := a.TrialCases(context.Background())
+	got := map[string]string{}
+	for _, c := range v.Cases {
+		got[c.Hash] = c.Action
+	}
+	if len(v.Cases) != 2 || got[trials.HashHWID(trialHWID)] != "disable" || got[trials.HashHWID(trialHWID2)] != "already_disabled" {
+		t.Fatalf("cases %+v", v.Cases)
+	}
+}
+
+// Remnawave is removed from the settings while a round reads the panel: the
+// round acts with the client it read with, and does not crash the hub on a
+// client that is gone.
+func TestTrialRoundKeepsItsPanelClient(t *testing.T) {
+	p := newTrialPanel(t)
+	a, sent := trialApp(t, pgtest.URL(t), p, &trials.Rule{Mode: trials.ModeDisable, SparePaid: &noSpare})
+	var once sync.Once
+	p.mu.Lock()
+	p.onDevices = func() {
+		once.Do(func() {
+			if err := a.SaveSettings(context.Background(), hub.Config{}); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	p.mu.Unlock()
+	a.trialsRound(context.Background(), trialT0)
+	if a.Hub.Config().Remnawave != nil {
+		t.Fatal("the settings change did not land mid-round")
+	}
+	if acts := p.acts(); len(acts) != 2 || !strings.HasSuffix(acts[0], "/users/20/actions/disable") {
+		t.Fatalf("panel calls %v", acts)
+	}
+	if s := sent(); len(s) != 1 || s[0].Action != "disable" {
+		t.Fatalf("cards %+v", s)
 	}
 }
