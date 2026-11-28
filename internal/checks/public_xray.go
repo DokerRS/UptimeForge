@@ -1,6 +1,7 @@
 package checks
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"slices"
 	"strings"
@@ -23,6 +24,7 @@ type (
 	leafT  struct{}
 	opaqT  struct{}
 	leafEx struct{} // the ECH config: a string that cannot name a server
+	exact  string   // a string that must equal this value
 )
 
 var (
@@ -63,7 +65,7 @@ var (
 			"tcpSettings": obj{"header": obj{"type": leaf, "request": obj{"version": leaf, "method": leaf,
 				"path": leaf, "headers": opaque}}},
 			"hysteriaSettings": obj{"version": leaf, "auth": leaf, "up": leaf, "down": leaf},
-			"finalmask":        obj{"udp": arr{obj{"type": leaf, "settings": obj{"password": leaf}}}},
+			"finalmask":        obj{"udp": arr{obj{"type": exact("salamander"), "settings": obj{"password": leaf}}}},
 		},
 		"mux": obj{"enabled": leaf, "concurrency": leaf, "xudpConcurrency": leaf, "xudpProxyUDP443": leaf},
 	}
@@ -145,10 +147,18 @@ func checkSchema(v, s any, key string, hosts *[]string) error {
 			return errNoTarget
 		}
 	case leafEx:
-		// echConfigList also accepts "domain+https://server" forms, with which
-		// xray queries a server of the config's choosing.
+		// xray treats a value containing "://" as "[domain+]server" to query
+		// for the config (a server of the config's choosing); anything else
+		// is decoded as standard base64. Only such a literal config passes.
 		str, ok := v.(string)
-		if !ok || strings.Contains(str, "://") || strings.Contains(str, "+") {
+		if !ok || strings.Contains(str, "://") {
+			return errNoTarget
+		}
+		if _, err := base64.StdEncoding.DecodeString(str); err != nil {
+			return errNoTarget
+		}
+	case exact:
+		if str, ok := v.(string); !ok || str != string(s) {
 			return errNoTarget
 		}
 	case opaqT:
