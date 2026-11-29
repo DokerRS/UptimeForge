@@ -2,6 +2,7 @@ package checks
 
 import (
 	"bytes"
+	"context"
 	"crypto/aes"
 	"crypto/rand"
 	"crypto/sha1"
@@ -236,7 +237,7 @@ func parseResPQ(p []byte) (*resPQInfo, error) {
 // createAuthKey makes an auth key with the DC that sent pq, on the same
 // connection: req_DH_params, server_DH_params_ok, set_client_DH_params,
 // dh_gen_ok.
-func createAuthKey(mc *mtConn, ids *mtMsgIDs, pq *resPQInfo, dc int) (*mtSession, error) {
+func createAuthKey(ctx context.Context, mc *mtConn, ids *mtMsgIDs, pq *resPQInfo, dc int) (*mtSession, error) {
 	var key *mtRSAKey
 	for _, fp := range pq.fps {
 		for i := range mtprotoRSAKeys {
@@ -252,9 +253,9 @@ func createAuthKey(mc *mtConn, ids *mtMsgIDs, pq *resPQInfo, dc int) (*mtSession
 	if key == nil {
 		return nil, fmt.Errorf("DC offers no RSA key the check knows (fingerprints %x): not Telegram's DC", pq.fps)
 	}
-	p, q, ok := factorPQ(pq.pq)
+	p, q, ok := factorPQ(ctx, pq.pq)
 	if !ok {
-		return nil, fmt.Errorf("cannot factor pq %#x", pq.pq)
+		return nil, fmt.Errorf("pq %#x is not two primes as a DC sends: not Telegram's DC", pq.pq)
 	}
 	newNonce := make([]byte, 32)
 	rand.Read(newNonce)
@@ -503,8 +504,16 @@ func transportError(p []byte) (int32, bool) {
 	return code, code < 0
 }
 
-// walkMT calls f on each message of body, inside containers and rpc_result.
+// walkMT calls f on each message of body, inside containers and rpc_result
+// (nested a few levels at most: DCs do not nest deeper).
 func walkMT(body []byte, f func(uint32, *tlReader) error) error {
+	return walkMTDepth(body, f, 0)
+}
+
+func walkMTDepth(body []byte, f func(uint32, *tlReader) error, depth int) error {
+	if depth > 3 {
+		return errors.New("DC message nested too deep")
+	}
 	r := &tlReader{b: body}
 	switch c := r.u32(); c {
 	case ctorMsgContainer:
@@ -517,14 +526,14 @@ func walkMT(body []byte, f func(uint32, *tlReader) error) error {
 			if r.err != nil {
 				break
 			}
-			if err := walkMT(inner, f); err != nil {
+			if err := walkMTDepth(inner, f, depth+1); err != nil {
 				return err
 			}
 		}
 		return r.err
 	case ctorRPCResult:
 		r.u64()
-		return walkMT(r.b[r.off:], f)
+		return walkMTDepth(r.b[r.off:], f, depth+1)
 	default:
 		return f(c, r)
 	}
@@ -658,13 +667,13 @@ func igeDecrypt(src, key, iv []byte) []byte {
 	return out
 }
 
-// factorPQ splits pq into p < q with Pollard's rho (Brent).
-func factorPQ(n uint64) (p, q uint64, ok bool) {
-	if n < 4 {
+// factorPQ splits pq into p < q with Pollard's rho (Brent). A DC's pq is
+// two primes of about 31 bits each; anything a DC would not send (small,
+// prime) is refused before any work, and the work is bounded and stops with
+// ctx, since the pq comes from whatever the target proxy relays.
+func factorPQ(ctx context.Context, n uint64) (p, q uint64, ok bool) {
+	if n < 1<<32 || n%2 == 0 || new(big.Int).SetUint64(n).ProbablyPrime(20) {
 		return 0, 0, false
-	}
-	if n%2 == 0 {
-		return 2, n / 2, true
 	}
 	mul := func(a, b uint64) uint64 {
 		hi, lo := bits.Mul64(a, b)
@@ -676,12 +685,19 @@ func factorPQ(n uint64) (p, q uint64, ok bool) {
 		}
 		return a
 	}
-	for c := uint64(1); c < 64; c++ {
+	dist := func(a, b uint64) uint64 {
+		if a < b {
+			return b - a
+		}
+		return a - b
+	}
+	// Factors near 2^32 take about 2^16 steps; 2^20 per start is plenty.
+	const m, maxR = 128, 1 << 20
+	for c := uint64(1); c <= 4; c++ {
 		f := func(x uint64) uint64 { return (mul(x, x) + c) % n }
-		y, r, g, qq := uint64(2), uint64(1), uint64(1), uint64(1)
+		y, r, g, acc := uint64(2), uint64(1), uint64(1), uint64(1)
 		var x, ys uint64
-		const m = 128
-		for g == 1 {
+		for g == 1 && r <= maxR && ctx.Err() == nil {
 			x = y
 			for range r {
 				y = f(y)
@@ -690,30 +706,23 @@ func factorPQ(n uint64) (p, q uint64, ok bool) {
 				ys = y
 				for i := uint64(0); i < min(m, r-k); i++ {
 					y = f(y)
-					d := x - y
-					if x < y {
-						d = y - x
-					}
-					qq = mul(qq, d)
+					acc = mul(acc, dist(x, y))
 				}
-				g = gcd(qq, n)
+				g = gcd(acc, n)
 			}
 			r *= 2
-			if r > 1<<22 {
-				break
-			}
 		}
-		if g == n {
-			for {
+		if g == n { // overshot: step back one at a time, at most one block
+			g = 1
+			for range m {
 				ys = f(ys)
-				d := x - ys
-				if x < ys {
-					d = ys - x
-				}
-				if g = gcd(d, n); g > 1 {
+				if g = gcd(dist(x, ys), n); g > 1 {
 					break
 				}
 			}
+		}
+		if ctx.Err() != nil {
+			return 0, 0, false
 		}
 		if g > 1 && g < n {
 			p, q = g, n/g

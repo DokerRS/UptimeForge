@@ -191,7 +191,7 @@ func askDC(ctx context.Context, px *mtProxy, dc int, env *Env, again bool) Resul
 			return down("handshake", fmt.Errorf("DC %d: %w", dc, err))
 		}
 		t = time.Now()
-		made, err := createAuthKey(mc, &mtMsgIDs{}, info, dc)
+		made, err := createAuthKey(ctx, mc, &mtMsgIDs{}, info, dc)
 		if err != nil {
 			return down("handshake", fmt.Errorf("DC %d answered resPQ, but no auth key was made through the proxy: %w", dc, cmp.Or(ctx.Err(), err)))
 		}

@@ -2,6 +2,7 @@ package checks
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha1"
@@ -270,16 +271,39 @@ func (d *fakeDC) forget() {
 }
 
 func TestFactorPQ(t *testing.T) {
+	ctx := context.Background()
 	for _, c := range [][3]uint64{
 		{0x17ed48941a08f981, 0x494c553b, 0x53911073},
-		{1229739323 * 1402015859, 1229739323, 1402015859},
 		{4294967291 * 4294967279, 4294967279, 4294967291},
-		{15, 3, 5},
+		{2147483647 * 2147483629, 2147483629, 2147483647},
 	} {
-		p, q, ok := factorPQ(c[0])
+		p, q, ok := factorPQ(ctx, c[0])
 		if !ok || p != c[1] || q != c[2] {
 			t.Errorf("factor %#x: %d %d %v, want %d %d", c[0], p, q, ok, c[1], c[2])
 		}
+	}
+}
+
+// A pq no DC sends is refused at once; whatever the target relays, the
+// work stops with the check's deadline.
+func TestFactorPQBounded(t *testing.T) {
+	for _, n := range []uint64{15, 1 << 40, 18446744073709551557 /* prime */, 4294967291 * 4294967291 * 0} {
+		start := time.Now()
+		if _, _, ok := factorPQ(context.Background(), n); ok || time.Since(start) > 100*time.Millisecond {
+			t.Errorf("pq %d: ok %v after %s", n, ok, time.Since(start))
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, ok := factorPQ(ctx, 4294967291*4294967279); ok {
+		t.Error("factored after the deadline")
+	}
+	// A semiprime with a small factor and a large one is beyond a DC's pq
+	// but must still end quickly.
+	start := time.Now()
+	factorPQ(context.Background(), 3*6148914691236517199)
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("lopsided pq took %s", d)
 	}
 }
 
