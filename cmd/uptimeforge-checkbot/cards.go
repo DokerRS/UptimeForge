@@ -234,6 +234,12 @@ func ReasonText(r string) string {
 
 func isHub(l Location) bool { return l.Kind == "hub" }
 
+// defaultHubLabel names the hub's point unless HUB_LABEL says otherwise.
+const defaultHubLabel = "🏠 Хаб"
+
+// hubLabel is the hub's button and heading, set once at start (HUB_LABEL).
+var hubLabel = defaultHubLabel
+
 // maxHeading caps a group label: the owner's region label can be long.
 const maxHeading = 64
 
@@ -242,7 +248,7 @@ const maxHeading = 64
 func groupLabel(l Location) string {
 	switch {
 	case isHub(l):
-		return "🏠 Хаб"
+		return hubLabel
 	case strings.TrimSpace(l.Region) != "":
 		return truncate(flagOf(l.Country)+" "+strings.TrimSpace(l.Region), maxHeading)
 	}
@@ -252,7 +258,7 @@ func groupLabel(l Location) string {
 // shortLabel is groupLabel cut to the flag, for a result too long to send.
 func shortLabel(l Location) string {
 	if isHub(l) {
-		return "🏠"
+		return strings.Fields(hubLabel)[0]
 	}
 	return flagOf(l.Country)
 }
@@ -661,7 +667,7 @@ func resultRich(rows []resultRow, layout int, title, target, stamp string) strin
 	for _, r := range rows {
 		label, out := esc(groupLabel(r.loc)), r.out
 		if layout >= layoutCompact {
-			label, out = shortLabel(r.loc), out.short()
+			label, out = esc(shortLabel(r.loc)), out.short()
 		}
 		op := esc(resultOperator(r.loc))
 		if m := pointMeta(r.loc); m != "" && layout == layoutFull {

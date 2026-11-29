@@ -735,3 +735,28 @@ func TestPointMetaIgnoresVia(t *testing.T) {
 		t.Errorf("pointMeta = %q, want AS12389", got)
 	}
 }
+
+// HUB_LABEL renames the hub's point in the picker and the result, escaped;
+// the compact layout keeps its first word (the flag).
+func TestHubLabelSetting(t *testing.T) {
+	old := hubLabel
+	t.Cleanup(func() { hubLabel = old })
+	hubLabel = "🇷🇺 Подмосковье"
+	hub := Location{ID: "p_hub", Kind: "hub", Online: true}
+	if got := groupLabel(hub); got != "🇷🇺 Подмосковье" {
+		t.Errorf("groupLabel = %q", got)
+	}
+	if got := shortLabel(hub); got != "🇷🇺" {
+		t.Errorf("shortLabel = %q", got)
+	}
+	p := cardKeyPicker([]Location{hub}, "p_hub")
+	c, _ := ResultCard(p, cardLines(cardUp("p_hub", 7)), true, cardNow)
+	if !strings.Contains(c.Rich, "<td>🇷🇺 Подмосковье</td>") || !strings.Contains(c.Plain, "<b>🇷🇺 Подмосковье</b>") {
+		t.Errorf("result lacks the label:\n%s\n%s", c.Rich, c.Plain)
+	}
+	hubLabel = "<b>x"
+	c, _ = ResultCard(p, cardLines(cardUp("p_hub", 7)), true, cardNow)
+	if strings.Contains(c.Rich, "<b>x") || strings.Contains(c.Plain, "<b>x") {
+		t.Errorf("the label is not escaped:\n%s\n%s", c.Rich, c.Plain)
+	}
+}

@@ -32,6 +32,7 @@ type envConfig struct {
 	APIToken string
 	Admins   map[int64]bool
 	TZName   string
+	HubLabel string
 }
 
 // secretVar reads NAME, or the file named by NAME_FILE (trimmed). Errors name
@@ -99,6 +100,11 @@ func configFromEnv(getenv func(string) string, readFile func(string) ([]byte, er
 	if c.TZName == "" {
 		c.TZName = defaultZone
 	}
+	// The hub's point as the group sees it, e.g. "🇷🇺 Подмосковье".
+	c.HubLabel = truncate(strings.Join(strings.Fields(getenv("HUB_LABEL")), " "), maxHeading)
+	if c.HubLabel == "" {
+		c.HubLabel = defaultHubLabel
+	}
 	return c, nil
 }
 
@@ -152,6 +158,7 @@ func main() {
 	} else {
 		zone = z
 	}
+	hubLabel = ec.HubLabel
 
 	// Who am I: retried until it works.
 	var me User
