@@ -61,7 +61,8 @@ docker compose up -d --build
 
 Переменные: `TG_BOT_TOKEN`/`TG_BOT_TOKEN_FILE`, `TG_CHAT_ID`, `TG_THREAD_ID`,
 `UF_API_URL`, `UF_API_TOKEN`/`UF_API_TOKEN_FILE`, `TG_ADMIN_IDS` (необязательно),
-`TZ_NAME` (по умолчанию `Europe/Moscow`), `LOG_LEVEL`; для compose —
+`TZ_NAME` (по умолчанию `Europe/Moscow`), `HUB_LABEL` (имя точки хаба,
+по умолчанию `🏠 Хаб`), `LOG_LEVEL`; для compose —
 `CHECKBOT_SECRETS`.
 
 ## English

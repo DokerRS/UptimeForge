@@ -39,7 +39,8 @@ func TestConfigFromEnv(t *testing.T) {
 		t.Fatal(err)
 	}
 	if c.TGToken != "tok-secret" || c.APIToken != "api-secret" || c.Chat != -1003820944879 ||
-		c.Thread != 5 || c.TZName != "Europe/Moscow" || len(c.Admins) != 0 || c.APIURL != "http://hub:8080" {
+		c.Thread != 5 || c.TZName != "Europe/Moscow" || len(c.Admins) != 0 || c.APIURL != "http://hub:8080" ||
+		c.HubLabel != "🏠 Хаб" {
 		t.Fatalf("defaults: %+v", c)
 	}
 
@@ -47,11 +48,13 @@ func TestConfigFromEnv(t *testing.T) {
 	e["TG_THREAD_ID"] = " 8611 "
 	e["TG_ADMIN_IDS"] = "1, 22 ,,333"
 	e["TZ_NAME"] = "Asia/Tbilisi"
+	e["HUB_LABEL"] = "  🇷🇺   Подмосковье "
 	c, err = configFromEnv(envMap(e), fileMap(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Thread != 8611 || !c.Admins[1] || !c.Admins[22] || !c.Admins[333] || len(c.Admins) != 3 || c.TZName != "Asia/Tbilisi" {
+	if c.Thread != 8611 || !c.Admins[1] || !c.Admins[22] || !c.Admins[333] || len(c.Admins) != 3 || c.TZName != "Asia/Tbilisi" ||
+		c.HubLabel != "🇷🇺 Подмосковье" {
 		t.Fatalf("parsed: %+v", c)
 	}
 

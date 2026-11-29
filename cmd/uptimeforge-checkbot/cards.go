@@ -234,6 +234,12 @@ func ReasonText(r string) string {
 
 func isHub(l Location) bool { return l.Kind == "hub" }
 
+// defaultHubLabel names the hub's point unless HUB_LABEL says otherwise.
+const defaultHubLabel = "🏠 Хаб"
+
+// hubLabel is the hub's button and heading, set once at start (HUB_LABEL).
+var hubLabel = defaultHubLabel
+
 // maxHeading caps a group label: the owner's region label can be long.
 const maxHeading = 64
 
@@ -242,7 +248,7 @@ const maxHeading = 64
 func groupLabel(l Location) string {
 	switch {
 	case isHub(l):
-		return "🏠 Хаб"
+		return hubLabel
 	case strings.TrimSpace(l.Region) != "":
 		return truncate(flagOf(l.Country)+" "+strings.TrimSpace(l.Region), maxHeading)
 	}
@@ -252,7 +258,7 @@ func groupLabel(l Location) string {
 // shortLabel is groupLabel cut to the flag, for a result too long to send.
 func shortLabel(l Location) string {
 	if isHub(l) {
-		return "🏠"
+		return strings.Fields(hubLabel)[0]
 	}
 	return flagOf(l.Country)
 }
@@ -316,24 +322,16 @@ func btoi(b bool) int {
 	return 0
 }
 
-// pointMeta is the small line under the operator: ASN, and where a VPN'd
-// router shows its foreign traffic. HTML; none for the hub.
+// pointMeta is the small line under the operator: the ASN; none for the hub.
+// A checker whose router sends some foreign traffic through a VPN (Via) is
+// not labelled with that exit: its checks of VPN nodes were seen to leave
+// from the home network, while only the IP-lookup services went through the
+// tunnel, so "abroad through Spain" misled more than it told.
 func pointMeta(l Location) string {
-	if isHub(l) {
+	if isHub(l) || l.ASN == "" {
 		return ""
 	}
-	var parts []string
-	if l.ASN != "" {
-		parts = append(parts, esc(strings.ToUpper(l.ASN)))
-	}
-	if l.Via != nil {
-		to := flagOf(l.Via.Country)
-		if countryCode(l.Via.Country) == "" {
-			to = "VPN"
-		}
-		parts = append(parts, "за рубеж через "+to)
-	}
-	return strings.Join(parts, " · ")
+	return esc(strings.ToUpper(l.ASN))
 }
 
 // ---- labels of the target ----
@@ -669,7 +667,7 @@ func resultRich(rows []resultRow, layout int, title, target, stamp string) strin
 	for _, r := range rows {
 		label, out := esc(groupLabel(r.loc)), r.out
 		if layout >= layoutCompact {
-			label, out = shortLabel(r.loc), out.short()
+			label, out = esc(shortLabel(r.loc)), out.short()
 		}
 		op := esc(resultOperator(r.loc))
 		if m := pointMeta(r.loc); m != "" && layout == layoutFull {
