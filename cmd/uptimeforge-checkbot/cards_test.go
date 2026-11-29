@@ -293,7 +293,7 @@ func TestHostResultFits(t *testing.T) {
 		if strings.Count(c.Rich, "<tr>") != 31 {
 			t.Errorf("done=%v: %d rows", done, strings.Count(c.Rich, "<tr>")-1)
 		}
-		if strings.Count(c.Rich, "<th>") != 8 {
+		if strings.Count(c.Rich, "<th>") != 7 { // the point with its operator, five checks, TLS
 			t.Errorf("done=%v: %d columns", done, strings.Count(c.Rich, "<th>"))
 		}
 	}
@@ -960,12 +960,12 @@ func TestHostCellStates(t *testing.T) {
 	r.Started[2], r.Started[3] = true, true // 80 and 443 going
 	running, _ := HostResultCard(p, r, false, cardNow)
 	// Rows: МТС, then Ростелеком.
-	if want := "<td>МТС<br><i>AS8359</i></td><td>✅</td><td>⚠️</td><td>⏳</td><td>⏳</td><td>⏳</td>"; !strings.Contains(running.Rich, want) {
+	if want := "<br>МТС<br><i>AS8359</i></td><td>✅</td><td>⚠️</td><td>⏳</td><td>⏳</td><td>⏳</td>"; !strings.Contains(running.Rich, want) {
 		t.Errorf("running card lacks %q:\n%s", want, running.Rich)
 	}
 	// The run stops here: 80 and 443 were sent, TLS never was.
 	stopped, _ := HostResultCard(p, r, true, cardNow)
-	if want := "<td>МТС<br><i>AS8359</i></td><td>✅</td><td>⚠️</td><td>⚠️</td><td>⚠️</td><td>—</td>"; !strings.Contains(stopped.Rich, want) {
+	if want := "<br>МТС<br><i>AS8359</i></td><td>✅</td><td>⚠️</td><td>⚠️</td><td>⚠️</td><td>—</td>"; !strings.Contains(stopped.Rich, want) {
 		t.Errorf("stopped card lacks %q:\n%s", want, stopped.Rich)
 	}
 }

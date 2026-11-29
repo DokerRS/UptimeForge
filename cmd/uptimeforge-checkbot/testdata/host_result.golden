@@ -1,11 +1,11 @@
 == rich ==
 <h3>🖥 Хост 194.26.229.27</h3>
 <table bordered striped compact>
-<tr><th>Точка</th><th>Оператор</th><th>ICMP</th><th>22</th><th>80</th><th>443</th><th>TLS</th><th>8443</th></tr>
-<tr><td>🇷🇺 Россия</td><td>Дом.ру<br><i>AS9049</i></td><td>⚠️</td><td>⚠️</td><td>⚠️</td><td>⚠️</td><td>⚠️</td><td>⚠️</td></tr>
-<tr><td>🇷🇺 Россия</td><td>МТС<br><i>AS8359</i></td><td>⚠️</td><td>❌</td><td>❌</td><td>✅</td><td>❌</td><td>✅</td></tr>
-<tr><td>🇷🇺 Россия</td><td>Ростелеком<br><i>AS12389</i></td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>❌</td></tr>
-<tr><td>🏠 Хаб</td><td>—</td><td>✅</td><td>⚠️</td><td>✅</td><td>✅</td><td>✅</td><td>❌</td></tr>
+<tr><th>Точка</th><th>ICMP</th><th>22</th><th>80</th><th>443</th><th>TLS</th><th>8443</th></tr>
+<tr><td>🇷🇺 Россия<br>Дом.ру<br><i>AS9049</i></td><td>⚠️</td><td>⚠️</td><td>⚠️</td><td>⚠️</td><td>⚠️</td><td>⚠️</td></tr>
+<tr><td>🇷🇺 Россия<br>МТС<br><i>AS8359</i></td><td>⚠️</td><td>❌</td><td>❌</td><td>✅</td><td>❌</td><td>✅</td></tr>
+<tr><td>🇷🇺 Россия<br>Ростелеком<br><i>AS12389</i></td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>❌</td></tr>
+<tr><td>🏠 Хаб</td><td>✅</td><td>⚠️</td><td>✅</td><td>✅</td><td>✅</td><td>❌</td></tr>
 </table>
 <footer>29.11 12:41 МСК</footer>
 
