@@ -316,24 +316,16 @@ func btoi(b bool) int {
 	return 0
 }
 
-// pointMeta is the small line under the operator: ASN, and where a VPN'd
-// router shows its foreign traffic. HTML; none for the hub.
+// pointMeta is the small line under the operator: the ASN; none for the hub.
+// A checker whose router sends some foreign traffic through a VPN (Via) is
+// not labelled with that exit: its checks of VPN nodes were seen to leave
+// from the home network, while only the IP-lookup services went through the
+// tunnel, so "abroad through Spain" misled more than it told.
 func pointMeta(l Location) string {
-	if isHub(l) {
+	if isHub(l) || l.ASN == "" {
 		return ""
 	}
-	var parts []string
-	if l.ASN != "" {
-		parts = append(parts, esc(strings.ToUpper(l.ASN)))
-	}
-	if l.Via != nil {
-		to := flagOf(l.Via.Country)
-		if countryCode(l.Via.Country) == "" {
-			to = "VPN"
-		}
-		parts = append(parts, "за рубеж через "+to)
-	}
-	return strings.Join(parts, " · ")
+	return esc(strings.ToUpper(l.ASN))
 }
 
 // ---- labels of the target ----

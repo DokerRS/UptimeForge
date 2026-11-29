@@ -725,3 +725,13 @@ func TestAuthorName(t *testing.T) {
 		}
 	}
 }
+
+// A checker with a VPN'd foreign exit is labelled by its home network only:
+// no "abroad through" line, whatever Via says.
+func TestPointMetaIgnoresVia(t *testing.T) {
+	l := cardPoint("p1", "ru", "as12389", "Ростелеком")
+	l.Via = &Net{Country: "es", ASN: "as215730"}
+	if got := pointMeta(l); got != "AS12389" {
+		t.Errorf("pointMeta = %q, want AS12389", got)
+	}
+}
