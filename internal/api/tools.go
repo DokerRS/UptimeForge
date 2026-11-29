@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -52,6 +55,13 @@ func SpecFor(target string) (checks.Spec, error) {
 			return *mt, nil
 		}
 		spec.Type, spec.HTTP = "http", &checks.HTTPParams{URL: target}
+	case hasScheme && scheme == "tls":
+		addr, sni, ok := tlsTarget(target[len("tls://"):])
+		if !ok {
+			return spec, errors.New("tls:// takes host or host:port")
+		}
+		zero := 0
+		spec.Type, spec.TLS = "tls", &checks.TLSParams{Address: addr, ServerName: sni, MinDays: &zero}
 	case hasScheme && scheme == "tg":
 		if mt := mtprotoSpec(target); mt != nil {
 			return *mt, nil
@@ -63,12 +73,59 @@ func SpecFor(target string) (checks.Spec, error) {
 		}
 		spec.Type, spec.Xray = "xray", &checks.XrayParams{Link: target}
 	default:
+		if host, ok := hostOnly(target); ok {
+			spec.Type, spec.Params = "ping", map[string]string{"host": host}
+			return spec, nil
+		}
 		if _, _, err := net.SplitHostPort(target); err != nil {
-			return spec, errors.New("paste a share link (vless://, vmess://, trojan://, ss://, hy2://), an http(s) URL, a tg://proxy link or host:port")
+			return spec, errors.New("paste a share link (vless://, vmess://, trojan://, ss://, hy2://), an http(s) URL, a tg://proxy link, host:port or a host to ping")
 		}
 		spec.Type, spec.TCP = "tcp", &checks.TCPParams{Address: target}
 	}
 	return spec, nil
+}
+
+// hostLabelRe is one label of a domain name.
+var hostLabelRe = regexp.MustCompile(`^(?i)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+// hostOnly reads s as a bare host: an IP (IPv6 maybe in brackets) or a domain
+// of at least two labels. It returns the host without brackets.
+func hostOnly(s string) (string, bool) {
+	s = strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")
+	if a, err := netip.ParseAddr(s); err == nil && a.Zone() == "" {
+		return a.String(), true
+	}
+	labels := strings.Split(strings.TrimSuffix(s, "."), ".")
+	if len(labels) < 2 || len(s) > 253 {
+		return "", false
+	}
+	for _, l := range labels {
+		if !hostLabelRe.MatchString(l) {
+			return "", false
+		}
+	}
+	return strings.ToLower(strings.TrimSuffix(s, ".")), true
+}
+
+// tlsTarget reads the part after tls://: host or host:port (443 when left
+// out). The SNI is the host when it is a name, none for an address.
+func tlsTarget(s string) (addr, sni string, ok bool) {
+	host, port := s, "443"
+	if h, p, err := net.SplitHostPort(s); err == nil {
+		host, port = h, p
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return "", "", false
+	}
+	host, ok = hostOnly(host)
+	if !ok {
+		return "", "", false
+	}
+	if _, err := netip.ParseAddr(host); err != nil {
+		sni = host
+	}
+	return net.JoinHostPort(host, port), sni, true
 }
 
 // typedSpec readies a check typed in Tools for one run on the probes. A type
