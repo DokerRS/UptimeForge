@@ -39,7 +39,7 @@ UptimeForge runs real checks **from many networks at once** — your home ISP, d
 ### 🔍 Checks that see what users see
 - **Real Xray checks** — VLESS (Reality, XHTTP, gRPC, WS), VMess, Trojan, Shadowsocks, Hysteria2 through an embedded xray-core, with a real request through the tunnel. A 128 KB download catches the "freezes after ~16 KB" DPI that a ping never sees. The exit IP can be verified.
 - **Subscriptions as checks** — point it at a canary user's subscription (Remnawave, Marzban, 3x-ui…); every config becomes a check.
-- **MTProto proxies end to end** — a real `req_pq` → `resPQ` round trip to a Telegram DC through the proxy.
+- **MTProto proxies end to end** — connects through the proxy as a Telegram client does: `resPQ` from the DC, an auth key made with it (Diffie–Hellman with Telegram's RSA key), then a pong to an encrypted ping in an MTProto 2.0 session. The key is kept for 6 hours, as clients keep theirs.
 - **Every Uptime Kuma check type** — HTTP(S), TCP, ping, DNS, TLS, databases, brokers, push, Docker, systemd and more.
 - **Config checker** — paste a link and run it from any probes right now.
 

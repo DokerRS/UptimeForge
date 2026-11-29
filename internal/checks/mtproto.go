@@ -73,9 +73,10 @@ type mtProxy struct {
 	dc   int
 }
 
-// checkMTProto asks Telegram DCs for resPQ through the proxy, which proves the
-// proxy accepts the secret and can reach Telegram, not just that it listens.
-// One silent DC keeps the check up: it may be Telegram's own outage, and users
+// checkMTProto connects to Telegram DCs through the proxy as a client does:
+// resPQ proves the proxy took the secret and reached a DC, then an auth key
+// made with the DC and a pong to an encrypted ping prove a working session
+// (see mtsession.go). One silent DC keeps the check up: it may be Telegram's own outage, and users
 // on the other DCs still connect. Info.dc_down shows it. No answer at all is down.
 func checkMTProto(ctx context.Context, s *Spec, env *Env) Result {
 	px, err := s.MTProto.parse()
@@ -83,7 +84,7 @@ func checkMTProto(ctx context.Context, s *Spec, env *Env) Result {
 		return fail("config", err)
 	}
 	if px.dc != 0 {
-		return askDC(ctx, px, px.dc, env)
+		return askDC(ctx, px, px.dc, env, true)
 	}
 	rs := make([]Result, len(mtprotoDCs))
 	var wg sync.WaitGroup
@@ -91,7 +92,7 @@ func checkMTProto(ctx context.Context, s *Spec, env *Env) Result {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			rs[i] = askDC(ctx, px, dc, env)
+			rs[i] = askDC(ctx, px, dc, env, true)
 		}()
 	}
 	wg.Wait()
@@ -127,7 +128,9 @@ func mergeDCs(rs []Result) Result {
 	return r
 }
 
-func askDC(ctx context.Context, px *mtProxy, dc int, env *Env) Result {
+// askDC connects to one DC. A kept auth key the DC no longer knows is made
+// again once (again).
+func askDC(ctx context.Context, px *mtProxy, dc int, env *Env, again bool) Result {
 	r := Result{Phases: map[string]float64{}, Info: map[string]string{"secret_type": px.sec.Type, "dc": strconv.Itoa(dc)}}
 	down := func(reason string, err error) Result {
 		r.Status, r.Reason, r.Error = Down, reason, err.Error()
@@ -175,6 +178,40 @@ func askDC(ctx context.Context, px *mtProxy, dc int, env *Env) Result {
 		return down("handshake", err)
 	}
 	r.Phases["rtt"] = ms(time.Since(t))
+
+	key := mtSessionKey(px, dc)
+	kept := loadMTSession(key)
+	var sess mtSession
+	if kept != nil {
+		sess = *kept
+		r.Info["session"] = "kept"
+	} else {
+		info, err := parseResPQ(resp)
+		if err != nil {
+			return down("handshake", fmt.Errorf("DC %d: %w", dc, err))
+		}
+		t = time.Now()
+		made, err := createAuthKey(ctx, mc, &mtMsgIDs{}, info, dc)
+		if err != nil {
+			return down("handshake", fmt.Errorf("DC %d answered resPQ, but no auth key was made through the proxy: %w", dc, cmp.Or(ctx.Err(), err)))
+		}
+		r.Phases["auth"] = ms(time.Since(t))
+		sess = *made
+		r.Info["session"] = "new"
+	}
+	t = time.Now()
+	if err := pingSession(mc, &sess); err != nil {
+		if errors.Is(err, errAuthKeyUnknown) && kept != nil {
+			dropMTSession(key)
+			if again {
+				conn.Close()
+				return askDC(ctx, px, dc, env, false)
+			}
+		}
+		return down("handshake", fmt.Errorf("DC %d: no pong to an encrypted ping through the proxy: %w", dc, cmp.Or(ctx.Err(), err)))
+	}
+	storeMTSession(key, &sess)
+	r.Phases["ping"] = ms(time.Since(t))
 	r.LatencyMS = ms(time.Since(start))
 	return r
 }
@@ -494,8 +531,8 @@ func reqPQMulti(nonce []byte) []byte {
 }
 
 func checkResPQ(p, nonce []byte) error {
-	if len(p) == 4 {
-		return fmt.Errorf("DC answered with transport error %d", int32(binary.LittleEndian.Uint32(p)))
+	if code, ok := transportError(p); ok {
+		return fmt.Errorf("DC answered with transport error %d", code)
 	}
 	if len(p) < 40 || binary.LittleEndian.Uint64(p) != 0 {
 		return fmt.Errorf("not an unencrypted MTProto message (%d bytes)", len(p))

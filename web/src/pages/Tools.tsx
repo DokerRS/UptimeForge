@@ -40,7 +40,7 @@ const L = {
     excluded_unavail: 'Не учтены в вердикте — проба не может выполнить эту проверку: {0}', not_counted_unavail: 'не учтена: проба не может выполнить эту проверку',
     configs: '{0} {1}', works: 'работают', fails: 'не работают', blocked: 'блок', partial: 'частично',
     legend_up: 'работает', legend_down: 'не работает', legend_none: 'нет ответа', config: 'Конфиг',
-    phase_connect: 'TCP', phase_tls: 'TLS', phase_ttfb: 'Первый байт', phase_rtt: 'RTT', phase_download: 'Загрузка',
+    phase_connect: 'TCP', phase_tls: 'TLS', phase_ttfb: 'Первый байт', phase_rtt: 'RTT', phase_download: 'Загрузка', phase_auth: 'Ключ', phase_ping: 'Пинг сессии',
     empty: 'Вставьте конфиг и нажмите «Проверить»', empty_hint: 'Каждая проба проверит его из своей сети: так сразу видно, где он заблокирован',
   },
   en: {
@@ -61,13 +61,13 @@ const L = {
     excluded_unavail: 'Left out of the verdict — the probe cannot run this check: {0}', not_counted_unavail: 'not counted: the probe cannot run this check',
     configs: '{0} {1}', works: 'up', fails: 'down', blocked: 'blocked', partial: 'partial',
     legend_up: 'up', legend_down: 'down', legend_none: 'no answer', config: 'Config',
-    phase_connect: 'TCP', phase_tls: 'TLS', phase_ttfb: 'First byte', phase_rtt: 'RTT', phase_download: 'Download',
+    phase_connect: 'TCP', phase_tls: 'TLS', phase_ttfb: 'First byte', phase_rtt: 'RTT', phase_download: 'Download', phase_auth: 'Auth key', phase_ping: 'Session ping',
     empty: 'Paste a config and press Run', empty_hint: 'Every probe tests it from its own network, so you see at once where it is blocked',
   },
 };
 
 type Mode = 'auto' | 'subscription';
-const PHASES = ['connect', 'tls', 'ttfb', 'rtt', 'download'] as const;
+const PHASES = ['connect', 'tls', 'ttfb', 'rtt', 'auth', 'ping', 'download'] as const;
 
 /**
  * unavailable: the probe cannot run this check at all (an untrusted checker
