@@ -13,7 +13,7 @@ import (
 	"unicode/utf8"
 )
 
-var update = flag.Bool("update", false, "rewrite the golden files under testdata/")
+var cardUpdate = flag.Bool("update", false, "rewrite the golden files under testdata/")
 
 // cardNow is 12:41 in Moscow.
 var cardNow = time.Date(2026, 11, 29, 9, 41, 0, 0, time.UTC)
@@ -24,65 +24,63 @@ const (
 	cardPicker = "k7Qm2xV9"
 )
 
-func point(id, cc, asn, isp string) Location {
+func cardPoint(id, cc, asn, isp string) Location {
 	return Location{ID: id, Kind: "checker", Country: cc, ASN: asn, ISP: isp, Secrets: true, Online: true}
 }
 
 var (
-	ptRT  = point("p_rt", "ru", "as12389", "rostelecom")
-	ptMTS = point("p_mts", "ru", "as8359", "mts")
-	ptSev = point("p_sev", "ru", "as35000", "severen-telecom")
-	ptDom = func() Location {
-		l := point("p_dom", "ru", "as9049", "er-telecom")
+	cardRT  = cardPoint("p_rt", "ru", "as12389", "rostelecom")
+	cardMTS = cardPoint("p_mts", "ru", "as8359", "mts")
+	cardSev = cardPoint("p_sev", "ru", "as35000", "severen-telecom")
+	cardDom = func() Location {
+		l := cardPoint("p_dom", "ru", "as9049", "er-telecom")
 		l.Via = &Net{Country: "es", ASN: "as57169", Org: "H2NEXUS LTD", ISP: "h2nexus"}
 		return l
 	}()
-	ptSPB = func() Location {
-		l := point("p_spb", "ru", "as31213", "megafon")
+	cardSPB = func() Location {
+		l := cardPoint("p_spb", "ru", "as31213", "megafon")
 		l.Region = "Санкт-Петербург"
 		return l
 	}()
-	ptDE  = point("p_de", "de", "as24940", "hetzner-online")
-	ptHub = func() Location {
-		l := point("p_hub", "de", "as24940", "hetzner-online")
+	cardDE  = cardPoint("p_de", "de", "as24940", "hetzner-online")
+	cardHub = func() Location {
+		l := cardPoint("p_hub", "de", "as24940", "hetzner-online")
 		l.Kind = "hub"
 		return l
 	}()
 )
 
-func keyPicker(locs []Location, picked ...string) *Picker {
+// cardKeyPicker offers locs (all online) in the order the bot shows them.
+func cardKeyPicker(locs []Location, picked ...string) *Picker {
 	p := &Picker{
 		ID:     cardPicker,
 		Author: User{ID: 4242, Username: "alice"},
 		Target: Target{Raw: cardKey, Kind: KindShare},
-		Det:    Detected{Type: "xray", Display: "vless://…@1.2.3.4:443", Secret: true},
-		Locs:   locs,
-		Picked: make([]bool, len(locs)),
+		Det:    Detected{Type: "xray", Display: "vless://…@1.2.3.4:443", Secret: true, Locations: cardIDs(locs)},
 		At:     cardNow,
 	}
-	for _, l := range locs {
-		p.Det.Locations = append(p.Det.Locations, l.ID)
-	}
+	locs = pickerLocations(locs, p.Det)
+	p.Locs, p.Picked = locs, make([]bool, len(locs))
 	for i, l := range locs {
 		p.Picked[i] = slices.Contains(picked, l.ID)
 	}
 	return p
 }
 
-func sitePicker(locs []Location, picked ...string) *Picker {
-	p := keyPicker(locs, picked...)
+func cardSitePicker(locs []Location, picked ...string) *Picker {
+	p := cardKeyPicker(locs, picked...)
 	p.Author = User{ID: 777}
 	p.Target = Target{Raw: "https://example.com/status", Kind: KindURL}
 	p.Det = Detected{Type: "http", Display: "https://example.com/status", Locations: p.Det.Locations}
 	return p
 }
 
-func up(id string, ms int) Line { return Line{Location: id, Status: "up", MS: ms} }
-func down(id, reason string) Line {
+func cardUp(id string, ms int) Line { return Line{Location: id, Status: "up", MS: ms} }
+func cardDown(id, reason string) Line {
 	return Line{Location: id, Status: "down", Reason: reason, Detail: "secret detail must not show"}
 }
 
-func lines(ls ...Line) map[string]Line {
+func cardLines(ls ...Line) map[string]Line {
 	m := map[string]Line{}
 	for _, l := range ls {
 		m[l.Location] = l
@@ -108,46 +106,46 @@ func cardCases() []cardCase {
 		add(name, c, kb)
 	}
 
-	ru3 := []Location{ptRT, ptMTS, ptSev}
-	pick("picker_one_group", keyPicker(ru3))
-	two := keyPicker([]Location{ptDE, ptRT, ptMTS, ptSev, ptHub}, "p_rt", "p_de")
+	ru3 := []Location{cardRT, cardMTS, cardSev}
+	pick("picker_one_group", cardKeyPicker(ru3))
+	two := cardKeyPicker([]Location{cardDE, cardRT, cardMTS, cardSev, cardHub}, "p_rt", "p_de")
 	two.Note = noteFirst
 	pick("picker_two_groups", two)
-	pick("picker_region", sitePicker([]Location{ptMTS, ptRT, ptSPB}, "p_spb"))
-	del := keyPicker([]Location{ptRT, ptMTS, ptSev, ptDom}, "p_rt", "p_mts", "p_sev", "p_dom")
+	pick("picker_region", cardSitePicker([]Location{cardMTS, cardRT, cardSPB}, "p_spb"))
+	del := cardKeyPicker([]Location{cardRT, cardMTS, cardSev, cardDom}, "p_rt", "p_mts", "p_sev", "p_dom")
 	del.Deleted = true
 	pick("picker_deleted_all_picked", del)
 
-	res4 := keyPicker([]Location{ptRT, ptMTS, ptSev, ptDom}, "p_rt", "p_mts", "p_sev", "p_dom")
-	result("result_running", res4, lines(up("p_rt", 184), down("p_dom", "timeout")), false)
-	result("result_all_up", keyPicker(ru3, "p_rt", "p_mts", "p_sev"),
-		lines(up("p_rt", 184), up("p_mts", 92), up("p_sev", 1203)), true)
-	result("result_mixed", keyPicker([]Location{ptDE, ptRT, ptMTS, ptSev, ptDom, ptHub}, "p_de", "p_rt", "p_mts", "p_sev", "p_dom", "p_hub"),
-		lines(up("p_de", 31), up("p_rt", 184), down("p_mts", "refused"), down("p_sev", "busy"),
-			down("p_dom", "timeout"), down("p_hub", "weird_thing")), true)
-	result("result_all_down", keyPicker(ru3, "p_rt", "p_mts", "p_sev"),
-		lines(down("p_rt", "timeout"), down("p_mts", "reset"), down("p_sev", "tls")), true)
-	result("result_all_warn", keyPicker(ru3, "p_rt", "p_mts", "p_sev"),
-		lines(down("p_rt", "offline"), down("p_mts", "unavailable"), down("p_sev", "busy")), true)
-	result("result_stream_cut", keyPicker(ru3, "p_rt", "p_mts", "p_sev"), lines(up("p_rt", 184)), true)
-	result("result_site_one_point", sitePicker([]Location{ptSPB}, "p_spb"), lines(up("p_spb", 57)), true)
+	res4 := cardKeyPicker([]Location{cardRT, cardMTS, cardSev, cardDom}, "p_rt", "p_mts", "p_sev", "p_dom")
+	result("result_running", res4, cardLines(cardUp("p_rt", 184), cardDown("p_dom", "timeout")), false)
+	result("result_all_up", cardKeyPicker(ru3, "p_rt", "p_mts", "p_sev"),
+		cardLines(cardUp("p_rt", 184), cardUp("p_mts", 92), cardUp("p_sev", 1203)), true)
+	result("result_mixed", cardKeyPicker([]Location{cardDE, cardRT, cardMTS, cardSev, cardDom, cardHub}, "p_de", "p_rt", "p_mts", "p_sev", "p_dom", "p_hub"),
+		cardLines(cardUp("p_de", 31), cardUp("p_rt", 184), cardDown("p_mts", "refused"), cardDown("p_sev", "busy"),
+			cardDown("p_dom", "timeout"), cardDown("p_hub", "weird_thing")), true)
+	result("result_all_down", cardKeyPicker(ru3, "p_rt", "p_mts", "p_sev"),
+		cardLines(cardDown("p_rt", "timeout"), cardDown("p_mts", "reset"), cardDown("p_sev", "tls")), true)
+	result("result_all_warn", cardKeyPicker(ru3, "p_rt", "p_mts", "p_sev"),
+		cardLines(cardDown("p_rt", "offline"), cardDown("p_mts", "unavailable"), cardDown("p_sev", "busy")), true)
+	result("result_stream_cut", cardKeyPicker(ru3, "p_rt", "p_mts", "p_sev"), cardLines(cardUp("p_rt", 184)), true)
+	result("result_site_one_point", cardSitePicker([]Location{cardSPB}, "p_spb"), cardLines(cardUp("p_spb", 57)), true)
 
-	add("expired", ExpiredCard(keyPicker(ru3)), nil)
+	add("expired", ExpiredCard(cardKeyPicker(ru3)), nil)
 	add("help", HelpCard(), nil)
-	for _, k := range allErrKinds {
+	for _, k := range cardErrKinds {
 		n := 0
 		if k == ErrRateLimited {
 			n = 42
 		}
-		add("error_"+errKindName(k), ErrorCard(k, n), nil)
+		add("error_"+cardErrKindName(k), ErrorCard(k, n), nil)
 	}
 	return cs
 }
 
-var allErrKinds = []ErrKind{ErrNotUnderstood, ErrHysteria, ErrSocksLink, ErrRefusedAddr, ErrRateLimited,
+var cardErrKinds = []ErrKind{ErrNotUnderstood, ErrHysteria, ErrSocksLink, ErrRefusedAddr, ErrRateLimited,
 	ErrServiceDown, ErrNoPoints, ErrBusy, ErrNoDeleteRights}
 
-func errKindName(k ErrKind) string {
+func cardErrKindName(k ErrKind) string {
 	return map[ErrKind]string{
 		ErrNotUnderstood: "not_understood", ErrHysteria: "hysteria", ErrSocksLink: "socks_link",
 		ErrRefusedAddr: "refused_addr", ErrRateLimited: "rate_limited", ErrServiceDown: "service_down",
@@ -156,7 +154,7 @@ func errKindName(k ErrKind) string {
 }
 
 // prettyRich breaks the one-line rich HTML at block ends, for reading.
-func prettyRich(s string) string {
+func cardPrettyRich(s string) string {
 	for _, tag := range []string{"</h3>", "</tr>", "</table>", "</blockquote>", "</p>"} {
 		s = strings.ReplaceAll(s, tag, tag+"\n")
 	}
@@ -164,7 +162,7 @@ func prettyRich(s string) string {
 	return strings.TrimRight(s, "\n")
 }
 
-func renderKeyboard(kb *Keyboard) string {
+func cardKeyboardText(kb *Keyboard) string {
 	if kb == nil {
 		return "(none)"
 	}
@@ -179,17 +177,17 @@ func renderKeyboard(kb *Keyboard) string {
 	return strings.Join(rows, "\n")
 }
 
-func renderCase(c cardCase) string {
-	return "== rich ==\n" + prettyRich(c.card.Rich) + "\n\n== plain ==\n" + c.card.Plain +
-		"\n\n== keyboard ==\n" + renderKeyboard(c.kb) + "\n"
+func cardRender(c cardCase) string {
+	return "== rich ==\n" + cardPrettyRich(c.card.Rich) + "\n\n== plain ==\n" + c.card.Plain +
+		"\n\n== keyboard ==\n" + cardKeyboardText(c.kb) + "\n"
 }
 
 func TestCardsGolden(t *testing.T) {
 	for _, c := range cardCases() {
 		t.Run(c.name, func(t *testing.T) {
-			got := renderCase(c)
+			got := cardRender(c)
 			path := filepath.Join("testdata", c.name+".golden")
-			if *update {
+			if *cardUpdate {
 				if err := os.MkdirAll("testdata", 0o755); err != nil {
 					t.Fatal(err)
 				}
@@ -210,27 +208,27 @@ func TestCardsGolden(t *testing.T) {
 }
 
 var (
-	richTags  = map[string]bool{"h3": true, "b": true, "i": true, "code": true, "table": true, "tr": true, "th": true, "td": true, "blockquote": true, "footer": true, "p": true, "br": true}
-	plainTags = map[string]bool{"b": true, "i": true, "code": true, "blockquote": true}
-	tagRe     = regexp.MustCompile(`<(/?)([a-z0-9]+)((?: [a-z]+)*)>`)
-	entityRe  = regexp.MustCompile(`&(amp|lt|gt|quot|#\d+);`)
+	cardRichTags  = map[string]bool{"h3": true, "b": true, "i": true, "code": true, "table": true, "tr": true, "th": true, "td": true, "blockquote": true, "footer": true, "p": true, "br": true}
+	cardPlainTags = map[string]bool{"b": true, "i": true, "code": true, "blockquote": true}
+	cardTagRe     = regexp.MustCompile(`<(/?)([a-z0-9]+)((?: [a-z]+)*)>`)
+	cardEntityRe  = regexp.MustCompile(`&(amp|lt|gt|quot|#\d+);`)
 )
 
 // checkHTML: only the allowed tags, every opened tag closed in order, table
 // attributes from the rich set only, no stray "<", ">" or "&" in the text.
-func checkHTML(s string, allowed map[string]bool) error {
+func cardCheckHTML(s string, allowed map[string]bool) error {
 	var stack []string
 	last := 0
 	text := func(t string) error {
 		if strings.ContainsAny(t, "<>") {
 			return fmt.Errorf("stray < or > in %q", t)
 		}
-		if strings.Count(t, "&") != len(entityRe.FindAllString(t, -1)) {
+		if strings.Count(t, "&") != len(cardEntityRe.FindAllString(t, -1)) {
 			return fmt.Errorf("bare & in %q", t)
 		}
 		return nil
 	}
-	for _, m := range tagRe.FindAllStringSubmatchIndex(s, -1) {
+	for _, m := range cardTagRe.FindAllStringSubmatchIndex(s, -1) {
 		if err := text(s[last:m[0]]); err != nil {
 			return err
 		}
@@ -269,11 +267,11 @@ func checkHTML(s string, allowed map[string]bool) error {
 
 func TestCheckHTMLCatchesMistakes(t *testing.T) {
 	for _, bad := range []string{"<b>x", "<b><i>x</b></i>", "</b>", "<u>x</u>", "a < b", "a & b", `<table border="1"></table>`, "<td bold>x</td>"} {
-		if checkHTML(bad, richTags) == nil {
-			t.Errorf("checkHTML(%q) passed", bad)
+		if cardCheckHTML(bad, cardRichTags) == nil {
+			t.Errorf("cardCheckHTML(%q) passed", bad)
 		}
 	}
-	if err := checkHTML(`<h3>a &amp; b</h3><table bordered striped compact><tr><td>x<br>y</td></tr></table>`, richTags); err != nil {
+	if err := cardCheckHTML(`<h3>a &amp; b</h3><table bordered striped compact><tr><td>x<br>y</td></tr></table>`, cardRichTags); err != nil {
 		t.Error(err)
 	}
 }
@@ -286,10 +284,10 @@ func TestCardsWellFormed(t *testing.T) {
 		if strings.Contains(c.card.Rich, "\n") {
 			t.Errorf("%s: rich HTML has a line break", c.name)
 		}
-		if err := checkHTML(c.card.Rich, richTags); err != nil {
+		if err := cardCheckHTML(c.card.Rich, cardRichTags); err != nil {
 			t.Errorf("%s rich: %v", c.name, err)
 		}
-		if err := checkHTML(c.card.Plain, plainTags); err != nil {
+		if err := cardCheckHTML(c.card.Plain, cardPlainTags); err != nil {
 			t.Errorf("%s plain: %v", c.name, err)
 		}
 		for _, s := range []string{c.card.Rich, c.card.Plain} {
@@ -311,12 +309,12 @@ func TestCardsWellFormed(t *testing.T) {
 
 func TestCardsEscape(t *testing.T) {
 	evil := Location{ID: "p_x", Kind: "checker", Country: "ru", ASN: "as1<2>", ISP: "a<b>&c", Region: "<r>&", Online: true, Secrets: true}
-	p := keyPicker([]Location{evil}, "p_x")
+	p := cardKeyPicker([]Location{evil}, "p_x")
 	p.Author = User{ID: 1, Username: "<b>&x"}
 	p.Target = Target{Raw: "<script>:443", Kind: KindHostPort}
 	p.Det = Detected{Type: "tcp", Display: "<i>&:443", Locations: []string{"p_x"}}
 	pc, kb := PickerCard(p)
-	rc, _ := ResultCard(p, lines(down("p_x", "<bad>&")), true, cardNow)
+	rc, _ := ResultCard(p, cardLines(cardDown("p_x", "<bad>&")), true, cardNow)
 	ec := ExpiredCard(p)
 	for name, c := range map[string]Card{"picker": pc, "result": rc, "expired": ec} {
 		for kind, s := range map[string]string{"rich": c.Rich, "plain": c.Plain} {
@@ -325,11 +323,11 @@ func TestCardsEscape(t *testing.T) {
 					t.Errorf("%s %s: %q not escaped: %s", name, kind, raw, s)
 				}
 			}
-			allowed := richTags
+			allowed := cardRichTags
 			if kind == "plain" {
-				allowed = plainTags
+				allowed = cardPlainTags
 			}
-			if err := checkHTML(s, allowed); err != nil {
+			if err := cardCheckHTML(s, allowed); err != nil {
 				t.Errorf("%s %s: %v", name, kind, err)
 			}
 		}
@@ -355,13 +353,13 @@ func TestCardsEscape(t *testing.T) {
 func TestCallbackDataFits(t *testing.T) {
 	var locs []Location
 	for i := range 30 {
-		l := point(fmt.Sprintf("p_%016d", i), "ru", fmt.Sprintf("as%d", 100000+i), fmt.Sprintf("very-long-operator-name-number-%d", i))
+		l := cardPoint(fmt.Sprintf("p_%016d", i), "ru", fmt.Sprintf("as%d", 100000+i), fmt.Sprintf("very-long-operator-name-number-%d", i))
 		if i%3 == 0 {
 			l.Country = "de"
 		}
 		locs = append(locs, l)
 	}
-	p := keyPicker(pickerLocations(locs, Detected{Locations: ids(locs)}))
+	p := cardKeyPicker(pickerLocations(locs, Detected{Locations: cardIDs(locs)}))
 	p.ID = strings.Repeat("Z", 24) // longer than any picker id the bot makes
 	_, kb := PickerCard(p)
 	toggles := map[string]bool{}
@@ -397,7 +395,7 @@ func TestCallbackDataFits(t *testing.T) {
 	}
 }
 
-func ids(locs []Location) []string {
+func cardIDs(locs []Location) []string {
 	var out []string
 	for _, l := range locs {
 		out = append(out, l.ID)
@@ -406,20 +404,22 @@ func ids(locs []Location) []string {
 }
 
 func TestPickerLocations(t *testing.T) {
-	off := point("p_off", "ru", "as1", "beeline")
+	off := cardPoint("p_off", "ru", "as1", "beeline")
 	off.Online = false
-	notAllowed := point("p_na", "ru", "as2", "yota")
-	all := []Location{ptHub, ptSPB, notAllowed, ptMTS, off, ptDE, ptRT, ptSev, ptDom}
-	det := Detected{Locations: []string{"p_hub", "p_spb", "p_mts", "p_off", "p_de", "p_rt", "p_sev", "p_dom"}}
-	got := ids(pickerLocations(all, det))
-	// Германия < Россия; Россия without a region before its regions; then by
-	// operator: Дом.ру < МТС < Ростелеком < Северен-Телеком; the hub last.
-	want := []string{"p_de", "p_dom", "p_mts", "p_rt", "p_sev", "p_spb", "p_hub"}
+	notAllowed := cardPoint("p_na", "ru", "as2", "yota")
+	nl, am := cardPoint("p_nl", "nl", "as3", "ams-ix"), cardPoint("p_am", "am", "as4", "ucom")
+	all := []Location{cardHub, nl, cardSPB, notAllowed, cardMTS, off, cardDE, am, cardRT, cardSev, cardDom}
+	det := Detected{Locations: []string{"p_hub", "p_nl", "p_spb", "p_mts", "p_off", "p_de", "p_am", "p_rt", "p_sev", "p_dom"}}
+	got := cardIDs(pickerLocations(all, det))
+	// Россия first: without a region before its regions, then by operator
+	// (Дом.ру < МТС < Ростелеком < Северен-Телеком); then the other countries
+	// by Russian name (Армения < Германия < Нидерланды); the hub last.
+	want := []string{"p_dom", "p_mts", "p_rt", "p_sev", "p_spb", "p_am", "p_de", "p_nl", "p_hub"}
 	if !slices.Equal(got, want) {
 		t.Errorf("pickerLocations = %v, want %v", got, want)
 	}
 	if got := pickerLocations(all, Detected{}); len(got) != 0 {
-		t.Errorf("no detected locations: got %v", ids(got))
+		t.Errorf("no detected locations: got %v", cardIDs(got))
 	}
 }
 
@@ -462,6 +462,7 @@ func TestReasonText(t *testing.T) {
 		"tls": "ошибка TLS", "dns": "DNS не разрешился", "http": "ошибка HTTP",
 		"offline": "⚠️ точка офлайн", "unavailable": "⚠️ точка не поддерживает", "busy": "⚠️ точка занята",
 		reasonNoAnswer: "⚠️ нет ответа", "http_status": "<code>http_status</code>", "<x>": "<code>&lt;x&gt;</code>",
+		strings.Repeat("z", 40): "<code>" + strings.Repeat("z", 23) + "…</code>",
 	} {
 		if got := ReasonText(in); got != want {
 			t.Errorf("ReasonText(%q) = %q, want %q", in, got, want)
@@ -474,11 +475,11 @@ func TestResultHeaders(t *testing.T) {
 	var picked []string
 	for i := range 21 {
 		id := fmt.Sprintf("p_%02d", i)
-		locs = append(locs, point(id, "ru", "as1", fmt.Sprintf("op-%02d", i)))
+		locs = append(locs, cardPoint(id, "ru", "as1", fmt.Sprintf("op-%02d", i)))
 		picked = append(picked, id)
 	}
 	head := func(n int, ls map[string]Line, done bool) string {
-		c, _ := ResultCard(keyPicker(locs[:n], picked[:n]...), ls, done, cardNow)
+		c, _ := ResultCard(cardKeyPicker(locs[:n], picked[:n]...), ls, done, cardNow)
 		h, _, _ := strings.Cut(strings.TrimPrefix(c.Rich, "<h3>"), "</h3>")
 		p, _, _ := strings.Cut(strings.TrimPrefix(c.Plain, "<b>"), "</b>")
 		if h != p {
@@ -489,7 +490,7 @@ func TestResultHeaders(t *testing.T) {
 	allUp := func(n int) map[string]Line {
 		m := map[string]Line{}
 		for _, id := range picked[:n] {
-			m[id] = up(id, 10)
+			m[id] = cardUp(id, 10)
 		}
 		return m
 	}
@@ -504,10 +505,12 @@ func TestResultHeaders(t *testing.T) {
 		{head(1, allUp(1), true), "✅ Доступно с 1 точки"},
 		{head(21, allUp(21), true), "✅ Доступно со всех 21 точки"},
 		{head(3, allUp(3), true), "✅ Доступно со всех 3 точек"},
-		{head(1, lines(down("p_00", "timeout")), true), "❌ Недоступно ни с одной точки"},
-		{head(3, lines(up("p_00", 1), down("p_01", "timeout"), down("p_02", "offline")), true), "⚠️ Доступно с 1 из 2 точек"},
-		{head(3, lines(up("p_00", 1), up("p_01", 1), down("p_02", "busy")), true), "✅ Доступно со всех 2 точек"},
-		{head(3, lines(down("p_00", "dns"), down("p_01", "busy")), true), "❌ Недоступно ни с одной точки"},
+		{head(1, cardLines(cardDown("p_00", "timeout")), true), "❌ Недоступно ни с одной точки"},
+		{head(3, cardLines(cardUp("p_00", 1), cardDown("p_01", "timeout"), cardDown("p_02", "offline")), true), "⚠️ Доступно с 1 из 2 точек · без ответа: 1"},
+		{head(3, cardLines(cardUp("p_00", 1), cardUp("p_01", 1), cardDown("p_02", "busy")), true), "✅ Доступно со всех 2 точек · без ответа: 1"},
+		{head(3, cardLines(cardDown("p_00", "dns"), cardDown("p_01", "busy")), true), "❌ Недоступно ни с одной точки · без ответа: 2"},
+		{head(4, cardLines(cardUp("p_00", 1), cardUp("p_01", 1), cardDown("p_02", "tls")), true), "⚠️ Доступно с 2 из 3 точек · без ответа: 1"},
+		{head(3, cardLines(cardUp("p_00", 1), cardDown("p_01", "busy")), false), "⏳ Проверяю с 3 точек…"},
 		{head(2, nil, true), "⚠️ Точки не ответили"},
 	} {
 		if c.got != c.want {
@@ -517,12 +520,12 @@ func TestResultHeaders(t *testing.T) {
 }
 
 func TestResultKeyboard(t *testing.T) {
-	p := keyPicker([]Location{ptRT}, "p_rt")
+	p := cardKeyPicker([]Location{cardRT}, "p_rt")
 	if _, kb := ResultCard(p, nil, false, cardNow); kb != nil {
-		t.Errorf("running card has buttons: %v", renderKeyboard(kb))
+		t.Errorf("running card has buttons: %v", cardKeyboardText(kb))
 	}
-	_, kb := ResultCard(p, lines(up("p_rt", 5)), true, cardNow)
-	if got := renderKeyboard(kb); got != "[🔁 Ещё раз | p:k7Qm2xV9:again] [📍 Другие точки | p:k7Qm2xV9:more]" {
+	_, kb := ResultCard(p, cardLines(cardUp("p_rt", 5)), true, cardNow)
+	if got := cardKeyboardText(kb); got != "[🔁 Ещё раз | p:k7Qm2xV9:again] [📍 Другие точки | p:k7Qm2xV9:more]" {
 		t.Errorf("final keyboard %q", got)
 	}
 }
@@ -530,22 +533,22 @@ func TestResultKeyboard(t *testing.T) {
 func TestPickerGoButton(t *testing.T) {
 	last := func(p *Picker) string {
 		_, kb := PickerCard(p)
-		return renderKeyboard(&Keyboard{Rows: kb.Rows[len(kb.Rows)-2:]})
+		return cardKeyboardText(&Keyboard{Rows: kb.Rows[len(kb.Rows)-2:]})
 	}
-	if got, want := last(keyPicker([]Location{ptRT, ptMTS})),
+	if got, want := last(cardKeyPicker([]Location{cardRT, cardMTS})),
 		"[☑️ Все | p:k7Qm2xV9:all] [▶️ Выберите точки | p:k7Qm2xV9:go]\n[✖️ Отмена | p:k7Qm2xV9:x]"; got != want {
 		t.Errorf("0 picked:\n%s\nwant\n%s", got, want)
 	}
-	if got, want := last(keyPicker([]Location{ptRT, ptMTS}, "p_mts")),
+	if got, want := last(cardKeyPicker([]Location{cardRT, cardMTS}, "p_mts")),
 		"[☑️ Все | p:k7Qm2xV9:all] [▶️ Проверить · 1 | p:k7Qm2xV9:go]\n[✖️ Отмена | p:k7Qm2xV9:x]"; got != want {
 		t.Errorf("1 picked:\n%s\nwant\n%s", got, want)
 	}
 }
 
 func TestPickerSameOperatorTwice(t *testing.T) {
-	a, b, c := point("p_a", "ru", "as12389", "rostelecom"), point("p_b", "ru", "as42610", "rostelecom"), point("p_c", "ru", "as12389", "rostelecom")
-	_, kb := PickerCard(keyPicker([]Location{a, b, c}))
-	got := renderKeyboard(&Keyboard{Rows: kb.Rows[1:3]})
+	a, b, c := cardPoint("p_a", "ru", "as12389", "rostelecom"), cardPoint("p_b", "ru", "as42610", "rostelecom"), cardPoint("p_c", "ru", "as12389", "rostelecom")
+	_, kb := PickerCard(cardKeyPicker([]Location{a, b, c}))
+	got := cardKeyboardText(&Keyboard{Rows: kb.Rows[1:3]})
 	want := "[Ростелеком · AS12389 | p:k7Qm2xV9:t:0] [Ростелеком · AS42610 | p:k7Qm2xV9:t:1]\n[Ростелеком · AS12389 #2 | p:k7Qm2xV9:t:2]"
 	if got != want {
 		t.Errorf("labels:\n%s\nwant\n%s", got, want)
@@ -576,5 +579,88 @@ func TestRateLimitedWait(t *testing.T) {
 		if got := ErrorCard(ErrRateLimited, n).Plain; got != "<b>⏳ Слишком часто. Попробуйте через "+want+"</b>" {
 			t.Errorf("wait %d: %s", n, got)
 		}
+	}
+}
+
+// (c) a point without an operator: "—" and no empty ASN line; the hub is
+// "🏠 Хаб" whatever its country.
+func TestResultPointWithoutOperator(t *testing.T) {
+	hub := Location{ID: "p_hub", Kind: "hub", Online: true}
+	noISP := cardPoint("p_n", "ru", "as64500", "")
+	bare := cardPoint("p_b", "ru", "", "")
+	p := cardKeyPicker([]Location{noISP, bare, hub}, "p_n", "p_b", "p_hub")
+	c, _ := ResultCard(p, cardLines(cardUp("p_n", 5), cardUp("p_b", 6), cardUp("p_hub", 7)), true, cardNow)
+	for _, want := range []string{
+		"<td>🇷🇺 Россия</td><td>—<br><i>AS64500</i></td><td>✅ 5 мс</td>",
+		"<td>🇷🇺 Россия</td><td>—</td><td>✅ 6 мс</td>",
+		"<td>🏠 Хаб</td><td>—</td><td>✅ 7 мс</td>",
+	} {
+		if !strings.Contains(c.Rich, want) {
+			t.Errorf("rich lacks %q:\n%s", want, c.Rich)
+		}
+	}
+	for _, want := range []string{"\n✅ 5 мс · <i>AS64500</i>\n", "\n✅ 6 мс\n", "<b>🏠 Хаб</b>\n✅ 7 мс\n"} {
+		if !strings.Contains(c.Plain, want) {
+			t.Errorf("plain lacks %q:\n%s", want, c.Plain)
+		}
+	}
+	for _, bad := range []string{"<i></i>", "<br><i></i>", "— —", "🌐"} {
+		if strings.Contains(c.Rich, bad) || strings.Contains(c.Plain, bad) {
+			t.Errorf("%q in the card:\n%s\n%s", bad, c.Rich, c.Plain)
+		}
+	}
+}
+
+// (d) 30 points with the longest names fit Telegram's 4096 characters in
+// both renderings; a usual card keeps its ASN lines.
+func TestResultFitsTelegram(t *testing.T) {
+	var locs []Location
+	ls := map[string]Line{}
+	for i := range 30 {
+		l := cardPoint(fmt.Sprintf("p_%016d", i), "ru", "as4294967295", fmt.Sprintf("%02d-", i)+strings.Repeat("x", 60))
+		l.Region = strings.Repeat("Р", 100)
+		l.Via = &Net{Country: "es"}
+		locs = append(locs, l)
+		ls[l.ID] = cardDown(l.ID, strings.Repeat("&", 80))
+	}
+	p := cardKeyPicker(locs, cardIDs(locs)...)
+	p.Target = Target{Raw: "https://" + strings.Repeat("a", 60) + ".example.com/" + strings.Repeat("p", 60), Kind: KindURL}
+	p.Det = Detected{Type: "http", Locations: cardIDs(locs)}
+	for _, done := range []bool{false, true} {
+		c, _ := ResultCard(p, ls, done, cardNow)
+		for kind, s := range map[string]string{"rich": c.Rich, "plain": c.Plain} {
+			if n := utf8.RuneCountInString(s); n > 4096 {
+				t.Errorf("done=%v %s: %d characters", done, kind, n)
+			}
+		}
+		if err := cardCheckHTML(c.Rich, cardRichTags); err != nil {
+			t.Error(err)
+		}
+		if err := cardCheckHTML(c.Plain, cardPlainTags); err != nil {
+			t.Error(err)
+		}
+		if strings.Count(c.Rich, "<tr>") != 31 {
+			t.Errorf("done=%v: %d rows", done, strings.Count(c.Rich, "<tr>")-1)
+		}
+	}
+	// 30 ordinary points keep the full layout.
+	var plain []Location
+	for i := range 30 {
+		plain = append(plain, cardPoint(fmt.Sprintf("p_%02d", i), "ru", "as12389", "rostelecom"))
+	}
+	c, _ := ResultCard(cardKeyPicker(plain, cardIDs(plain)...), nil, false, cardNow)
+	if strings.Count(c.Rich, "<i>AS12389</i>") != 30 {
+		t.Errorf("ordinary 30-point card lost its ASN lines:\n%s", c.Rich)
+	}
+}
+
+// (e) a long region label is cut in the heading button.
+func TestHeadingButtonCut(t *testing.T) {
+	l := cardPoint("p_r", "ru", "as1", "mts")
+	l.Region = strings.Repeat("Я", 100)
+	_, kb := PickerCard(cardKeyPicker([]Location{l}))
+	h := kb.Rows[0][0]
+	if h.Data != cbData(cardPicker, cbHeading) || utf8.RuneCountInString(h.Text) > 64 || !strings.HasSuffix(h.Text, "…") {
+		t.Errorf("heading %q (%d characters)", h.Text, utf8.RuneCountInString(h.Text))
 	}
 }

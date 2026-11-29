@@ -193,8 +193,11 @@ var reasons = map[string]reason{
 	reasonNoAnswer: {"нет ответа", true},
 }
 
+// maxReasonCode caps an unknown reason shown as <code>.
+const maxReasonCode = 24
+
 // ReasonText is a reason as the result card says it (HTML): words, with ⚠️
-// for a point that gave no verdict; an unknown reason as <code>.
+// for a point that gave no verdict; an unknown reason as <code>, cut short.
 func ReasonText(r string) string {
 	if x, ok := reasons[r]; ok {
 		if x.warn {
@@ -202,12 +205,15 @@ func ReasonText(r string) string {
 		}
 		return x.text
 	}
-	return "<code>" + esc(r) + "</code>"
+	return "<code>" + esc(truncate(r, maxReasonCode)) + "</code>"
 }
 
 // ---- points ----
 
 func isHub(l Location) bool { return l.Kind == "hub" }
+
+// maxHeading caps a group label: the owner's region label can be long.
+const maxHeading = 64
 
 // groupLabel heads a group of points: the hub, the owner's region label
 // (with the country's flag) or the country. Plain text, not escaped.
@@ -216,9 +222,17 @@ func groupLabel(l Location) string {
 	case isHub(l):
 		return "🏠 Хаб"
 	case strings.TrimSpace(l.Region) != "":
-		return flagOf(l.Country) + " " + strings.TrimSpace(l.Region)
+		return truncate(flagOf(l.Country)+" "+strings.TrimSpace(l.Region), maxHeading)
 	}
 	return CountryLabel(l.Country)
+}
+
+// shortLabel is groupLabel cut to the flag, for a result too long to send.
+func shortLabel(l Location) string {
+	if isHub(l) {
+		return "🏠"
+	}
+	return flagOf(l.Country)
 }
 
 func groupKey(l Location) string {
@@ -228,7 +242,8 @@ func groupKey(l Location) string {
 	return countryCode(l.Country) + "\x00" + strings.TrimSpace(l.Region)
 }
 
-// operatorOf names a point's operator, by its ASN when the isp is unknown.
+// operatorOf names a point's operator, by its ASN when the isp is unknown
+// (a button and the sort need a name).
 func operatorOf(l Location) string {
 	if strings.TrimSpace(l.ISP) == "" && l.ASN != "" {
 		return strings.ToUpper(l.ASN)
@@ -236,9 +251,20 @@ func operatorOf(l Location) string {
 	return OperatorName(l.ISP)
 }
 
+// resultOperator is the operator cell of a result row: "—" for the hub (the
+// probe is the hub itself) and for a point without an isp, whose ASN is on
+// the line below.
+func resultOperator(l Location) string {
+	if isHub(l) || strings.TrimSpace(l.ISP) == "" {
+		return "—"
+	}
+	return OperatorName(l.ISP)
+}
+
 // pickerLocations is what the picker offers: online points the API said can
-// run this check (it already applied the secrets rule), sorted by country
-// name, region, then operator; the hub last.
+// run this check (it already applied the secrets rule). Россия first (the
+// group reads Russian), then the other countries by Russian name; in a
+// country no region before the regions, then by operator; the hub last.
 func pickerLocations(all []Location, det Detected) []Location {
 	var out []Location
 	for _, l := range all {
@@ -251,6 +277,7 @@ func pickerLocations(all []Location, det Detected) []Location {
 			return c
 		}
 		return cmp.Or(
+			cmp.Compare(btoi(countryCode(a.Country) != "ru"), btoi(countryCode(b.Country) != "ru")),
 			cmp.Compare(countryName(a.Country), countryName(b.Country)),
 			cmp.Compare(strings.TrimSpace(a.Region), strings.TrimSpace(b.Region)),
 			cmp.Compare(operatorOf(a), operatorOf(b)),
@@ -268,8 +295,11 @@ func btoi(b bool) int {
 }
 
 // pointMeta is the small line under the operator: ASN, and where a VPN'd
-// router shows its foreign traffic. HTML.
+// router shows its foreign traffic. HTML; none for the hub.
 func pointMeta(l Location) string {
+	if isHub(l) {
+		return ""
+	}
 	var parts []string
 	if l.ASN != "" {
 		parts = append(parts, esc(strings.ToUpper(l.ASN)))
@@ -453,7 +483,9 @@ func pickerKeyboard(p *Picker) *Keyboard {
 // outcome of one point as the result shows it. text is HTML.
 type outcome struct {
 	icon, text string
-	up, down   bool // down: a real "unreachable"; neither: no verdict or pending
+	up, down   bool // down: a real "unreachable"
+	silent     bool // the point gave no verdict (⚠️); a pending one is neither
+	unknown    bool // text is an unknown reason's <code>
 }
 
 func outcomeOf(l Line, ok, done bool) outcome {
@@ -475,11 +507,19 @@ func outcomeOf(l Line, ok, done bool) outcome {
 	}
 	if r, known := reasons[l.Reason]; known {
 		if r.warn {
-			return outcome{icon: "⚠️", text: r.text}
+			return outcome{icon: "⚠️", text: r.text, silent: true}
 		}
 		return outcome{icon: "❌", text: r.text, down: true}
 	}
-	return outcome{icon: "❌", text: ReasonText(l.Reason), down: true}
+	return outcome{icon: "❌", text: ReasonText(l.Reason), down: true, unknown: true}
+}
+
+// short drops an unknown reason's code, for a result too long to send.
+func (o outcome) short() outcome {
+	if o.unknown {
+		o.text = "ошибка"
+	}
+	return o
 }
 
 func (o outcome) cell() string {
@@ -498,78 +538,83 @@ func pointsGen(n int) string {
 	return strconv.Itoa(n) + " точек"
 }
 
-// resultTitle counts only verdicts: up against a real "unreachable"; points
-// that gave none (⚠️) stay out of the numbers.
-func resultTitle(total, up, down int, done bool) string {
+// resultTitle counts verdicts: up against a real "unreachable". Points that
+// gave none (⚠️) stay out of those numbers and are counted after them, so
+// the header never hides them.
+func resultTitle(total, up, down, silent int, done bool) string {
+	var t string
 	switch {
 	case !done:
 		return "⏳ Проверяю с " + pointsGen(total) + "…"
 	case up+down == 0:
 		return "⚠️ Точки не ответили"
 	case up == 0:
-		return "❌ Недоступно ни с одной точки"
+		t = "❌ Недоступно ни с одной точки"
 	case down > 0:
-		return fmt.Sprintf("⚠️ Доступно с %d из %s", up, pointsGen(up+down))
+		t = fmt.Sprintf("⚠️ Доступно с %d из %s", up, pointsGen(up+down))
 	case up == 1:
-		return "✅ Доступно с 1 точки"
+		t = "✅ Доступно с 1 точки"
+	default:
+		t = "✅ Доступно со всех " + pointsGen(up)
 	}
-	return "✅ Доступно со всех " + pointsGen(up)
+	if silent > 0 {
+		t += " · без ответа: " + strconv.Itoa(silent)
+	}
+	return t
 }
+
+// maxCardText is Telegram's limit for a message text. A result is counted
+// with its tags, so it stays under the limit however the server counts.
+const maxCardText = 4096
+
+// resultRow is one picked point and how it did.
+type resultRow struct {
+	loc Location
+	out outcome
+}
+
+// Result layouts, fullest first; a card too long for Telegram (many points
+// with long names) takes the next one.
+const (
+	layoutFull    = iota // ASN and VPN line under the operator
+	layoutNoMeta         // without that line
+	layoutCompact        // the point as a flag only, unknown reasons as "ошибка"
+	layoutCount
+)
 
 // ResultCard is the picker's message during and after a run: one row per
 // picked point, in the picker's order. done: the run is over, and a point
 // without a line got no answer. now is shown in the footer (cardZone).
 func ResultCard(p *Picker, lines map[string]Line, done bool, now time.Time) (Card, *Keyboard) {
-	type row struct {
-		loc Location
-		out outcome
-	}
-	var rows []row
-	var up, down int
+	var rows []resultRow
+	var up, down, silent int
 	for i, l := range p.Locs {
 		if !p.picked(i) {
 			continue
 		}
 		line, ok := lines[l.ID]
 		o := outcomeOf(line, ok, done)
-		rows = append(rows, row{l, o})
-		up, down = up+btoi(o.up), down+btoi(o.down)
+		rows = append(rows, resultRow{l, o})
+		up, down, silent = up+btoi(o.up), down+btoi(o.down), silent+btoi(o.silent)
 	}
-	title := resultTitle(len(rows), up, down, done)
+	title := resultTitle(len(rows), up, down, silent, done)
 	target := "🎯 " + esc(what(p)) + " · <code>" + esc(where(p)) + "</code>"
 	at := now.In(cardZone)
 	stamp := at.Format("02.01 15:04") + " " + zoneLabel(at)
 
-	var b strings.Builder
-	b.WriteString("<h3>" + title + "</h3>")
-	b.WriteString("<table bordered striped compact><tr><th>Точка</th><th>Оператор</th><th>Результат</th></tr>")
-	for _, r := range rows {
-		op := esc(operatorOf(r.loc))
-		if m := pointMeta(r.loc); m != "" {
-			op += "<br><i>" + m + "</i>"
+	var card Card
+	for layout := range layoutCount {
+		card.Rich = resultRich(rows, layout, title, target, stamp)
+		if utf8.RuneCountInString(card.Rich) <= maxCardText {
+			break
 		}
-		b.WriteString("<tr><td>" + esc(groupLabel(r.loc)) + "</td><td>" + op + "</td><td>" + r.out.cell() + "</td></tr>")
 	}
-	b.WriteString("</table>")
-	b.WriteString("<footer>" + target + " · " + stamp + "</footer>")
-
-	// Plain: the points under their headings, one line each, verdict first.
-	plain := []string{"<b>" + title + "</b>"}
-	for i, r := range rows {
-		if i == 0 || groupKey(r.loc) != groupKey(rows[i-1].loc) {
-			plain = append(plain, "", "<b>"+esc(groupLabel(r.loc))+"</b>")
+	for layout := range layoutCount {
+		card.Plain = resultPlain(rows, layout, title, target, stamp)
+		if utf8.RuneCountInString(card.Plain) <= maxCardText {
+			break
 		}
-		line := r.out.icon + " " + esc(operatorOf(r.loc))
-		if r.out.text != "" {
-			line += " — " + r.out.text
-		}
-		if m := pointMeta(r.loc); m != "" {
-			line += " · <i>" + m + "</i>"
-		}
-		plain = append(plain, line)
 	}
-	plain = append(plain, "", target, "<i>"+stamp+"</i>")
-	card := Card{Rich: b.String(), Plain: strings.Join(plain, "\n")}
 	if !done {
 		return card, nil
 	}
@@ -577,6 +622,60 @@ func ResultCard(p *Picker, lines map[string]Line, done bool, now time.Time) (Car
 		{Text: "🔁 Ещё раз", Data: cbData(p.ID, cbAgain)},
 		{Text: "📍 Другие точки", Data: cbData(p.ID, cbMore)},
 	}}}
+}
+
+func resultRich(rows []resultRow, layout int, title, target, stamp string) string {
+	var b strings.Builder
+	b.WriteString("<h3>" + title + "</h3>")
+	b.WriteString("<table bordered striped compact><tr><th>Точка</th><th>Оператор</th><th>Результат</th></tr>")
+	for _, r := range rows {
+		label, out := esc(groupLabel(r.loc)), r.out
+		if layout >= layoutCompact {
+			label, out = shortLabel(r.loc), out.short()
+		}
+		op := esc(resultOperator(r.loc))
+		if m := pointMeta(r.loc); m != "" && layout == layoutFull {
+			op += "<br><i>" + m + "</i>"
+		}
+		b.WriteString("<tr><td>" + label + "</td><td>" + op + "</td><td>" + out.cell() + "</td></tr>")
+	}
+	b.WriteString("</table>")
+	b.WriteString("<footer>" + target + " · " + stamp + "</footer>")
+	return b.String()
+}
+
+// resultPlain lists the points under their headings, one line each, verdict
+// first: "✅ Ростелеком — 184 мс · AS12389".
+func resultPlain(rows []resultRow, layout int, title, target, stamp string) string {
+	plain := []string{"<b>" + title + "</b>"}
+	for i, r := range rows {
+		if i == 0 || groupKey(r.loc) != groupKey(rows[i-1].loc) {
+			label := groupLabel(r.loc)
+			if layout >= layoutCompact {
+				label = truncate(label, maxOperator)
+			}
+			plain = append(plain, "", "<b>"+esc(label)+"</b>")
+		}
+		out := r.out
+		if layout >= layoutCompact {
+			out = out.short()
+		}
+		line := out.icon
+		if op := resultOperator(r.loc); op != "—" {
+			line += " " + esc(op)
+			if out.text != "" {
+				line += " — " + out.text
+			}
+		} else if out.text != "" {
+			line += " " + out.text
+		}
+		if m := pointMeta(r.loc); m != "" && layout == layoutFull {
+			line += " · <i>" + m + "</i>"
+		}
+		plain = append(plain, line)
+	}
+	plain = append(plain, "", target, "<i>"+stamp+"</i>")
+	return strings.Join(plain, "\n")
 }
 
 // ---- expired, help, errors ----
