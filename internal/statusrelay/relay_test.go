@@ -1,0 +1,697 @@
+package statusrelay
+
+import (
+	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"testing/fstest"
+	"time"
+)
+
+var testSecret = []byte("0123456789abcdef0123456789abcdef-test")
+
+// fakeClock is a clock the tests move by hand.
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func newClock() *fakeClock { return &fakeClock{t: time.Unix(1_800_000_000, 0).UTC()} }
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *fakeClock) Add(d time.Duration) {
+	c.mu.Lock()
+	c.t = c.t.Add(d)
+	c.mu.Unlock()
+}
+
+type env struct {
+	t     *testing.T
+	clock *fakeClock
+	relay *Relay
+	h     http.Handler
+	logs  *syncBuffer
+}
+
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+func newEnv(t *testing.T, cfg Config) *env {
+	t.Helper()
+	e := &env{t: t, clock: newClock(), logs: &syncBuffer{}}
+	if cfg.Secret == nil {
+		cfg.Secret = testSecret
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.New(slog.NewTextHandler(e.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	}
+	r, err := New(cfg, e.clock.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { r.Close() })
+	e.relay = r
+	e.h = r.Handler(nil)
+	return e
+}
+
+// push sends a signed request; tweak may change it after signing.
+func (e *env) push(method, slug string, body []byte, at time.Time, tweak func(*http.Request)) *httptest.ResponseRecorder {
+	e.t.Helper()
+	req := httptest.NewRequest(method, "/api/relay/status/"+slug, bytes.NewReader(body))
+	req.Header.Set("X-UF-Time", strconv.FormatInt(at.Unix(), 10))
+	req.Header.Set("X-UF-Signature", Sign(testSecret, at, method, slug, body))
+	if tweak != nil {
+		tweak(req)
+	}
+	w := httptest.NewRecorder()
+	e.h.ServeHTTP(w, req)
+	return w
+}
+
+func (e *env) get(path string) *httptest.ResponseRecorder {
+	e.t.Helper()
+	w := httptest.NewRecorder()
+	e.h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+	return w
+}
+
+func (e *env) page(slug string) map[string]any {
+	e.t.Helper()
+	w := e.get("/api/public/status/" + slug)
+	if w.Code != http.StatusOK {
+		e.t.Fatalf("GET %s: %d %s", slug, w.Code, w.Body.String())
+	}
+	var m map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &m); err != nil {
+		e.t.Fatal(err)
+	}
+	return m
+}
+
+const pageBody = `{"title":"Shadowq","kind":"groups","overall":"operational","groups":[{"name":"VPN","items":[{"name":"PL","status":"operational","uptime":99.95}]}]}`
+
+func TestSignMatchesCanonicalForm(t *testing.T) {
+	at := time.Unix(1_800_000_123, 0)
+	body := []byte(`{"a":1}`)
+	mac := hmac.New(sha256.New, testSecret)
+	mac.Write([]byte("1800000123\nPUT\nmain\n{\"a\":1}"))
+	if got, want := Sign(testSecret, at, "PUT", "main", body), hex.EncodeToString(mac.Sum(nil)); got != want {
+		t.Fatalf("Sign = %s, want %s", got, want)
+	}
+}
+
+func TestSignatureOK(t *testing.T) {
+	e := newEnv(t, Config{})
+	if w := e.push(http.MethodPut, "main", []byte(pageBody), e.clock.Now(), nil); w.Code != http.StatusNoContent {
+		t.Fatalf("PUT: %d %s", w.Code, w.Body.String())
+	}
+	m := e.page("main")
+	if m["title"] != "Shadowq" {
+		t.Fatalf("page = %v", m)
+	}
+}
+
+func TestSignatureWrong(t *testing.T) {
+	now := newClock().Now()
+	cases := map[string]func(*http.Request){
+		"wrong secret": func(r *http.Request) {
+			r.Header.Set("X-UF-Signature", Sign([]byte("another-secret-another-secret-0000"), now, "PUT", "main", []byte(pageBody)))
+		},
+		"not hex":      func(r *http.Request) { r.Header.Set("X-UF-Signature", "zz") },
+		"empty":        func(r *http.Request) { r.Header.Set("X-UF-Signature", "") },
+		"no signature": func(r *http.Request) { r.Header.Del("X-UF-Signature") },
+		"no time":      func(r *http.Request) { r.Header.Del("X-UF-Time") },
+		"time not int": func(r *http.Request) { r.Header.Set("X-UF-Time", strconv.FormatInt(now.Unix(), 10)+".0") },
+		"time changed": func(r *http.Request) { r.Header.Set("X-UF-Time", strconv.FormatInt(now.Unix()+1, 10)) },
+		"body changed": func(r *http.Request) {
+			r.Body = io.NopCloser(strings.NewReader(strings.Replace(pageBody, "operational", "outage", 1)))
+		},
+		"short sig":     func(r *http.Request) { r.Header.Set("X-UF-Signature", r.Header.Get("X-UF-Signature")[:62]) },
+		"upper-hex sig": nil, // accepted: hex is case-insensitive
+	}
+	for name, tweak := range cases {
+		e := newEnv(t, Config{})
+		if tweak == nil {
+			tweak = func(r *http.Request) { r.Header.Set("X-UF-Signature", strings.ToUpper(r.Header.Get("X-UF-Signature"))) }
+			if w := e.push(http.MethodPut, "main", []byte(pageBody), now, tweak); w.Code != http.StatusNoContent {
+				t.Errorf("%s: %d", name, w.Code)
+			}
+			continue
+		}
+		if w := e.push(http.MethodPut, "main", []byte(pageBody), now, tweak); w.Code != http.StatusUnauthorized {
+			t.Errorf("%s: %d, want 401", name, w.Code)
+		}
+		if w := e.get("/api/public/status/main"); w.Code != http.StatusNotFound {
+			t.Errorf("%s: page stored after a refused push", name)
+		}
+	}
+}
+
+func TestSignatureOldAndFuture(t *testing.T) {
+	e := newEnv(t, Config{})
+	now := e.clock.Now()
+	for _, d := range []time.Duration{-301 * time.Second, 301 * time.Second, -time.Hour, 24 * time.Hour} {
+		if w := e.push(http.MethodPut, "main", []byte(pageBody), now.Add(d), nil); w.Code != http.StatusUnauthorized {
+			t.Errorf("time %v: %d, want 401", d, w.Code)
+		}
+	}
+	for _, d := range []time.Duration{-300 * time.Second, 300 * time.Second} {
+		if w := e.push(http.MethodPut, "main", []byte(pageBody), now.Add(d), nil); w.Code != http.StatusNoContent {
+			t.Errorf("time %v: %d, want 204", d, w.Code)
+		}
+	}
+}
+
+func TestSignatureBindsMethodAndSlug(t *testing.T) {
+	e := newEnv(t, Config{})
+	now := e.clock.Now()
+	body := []byte(pageBody)
+	if w := e.push(http.MethodPut, "main", body, now, nil); w.Code != http.StatusNoContent {
+		t.Fatalf("PUT: %d", w.Code)
+	}
+	putSig := Sign(testSecret, now, http.MethodPut, "main", body)
+
+	// The PUT signature replayed as DELETE (same body bytes) is refused.
+	req := httptest.NewRequest(http.MethodDelete, "/api/relay/status/main", bytes.NewReader(body))
+	req.Header.Set("X-UF-Time", strconv.FormatInt(now.Unix(), 10))
+	req.Header.Set("X-UF-Signature", putSig)
+	w := httptest.NewRecorder()
+	e.h.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("PUT signature as DELETE: %d, want 401", w.Code)
+	}
+	e.page("main") // still there
+
+	// The same signature on another slug is refused.
+	req = httptest.NewRequest(http.MethodPut, "/api/relay/status/other", bytes.NewReader(body))
+	req.Header.Set("X-UF-Time", strconv.FormatInt(now.Unix(), 10))
+	req.Header.Set("X-UF-Signature", putSig)
+	w = httptest.NewRecorder()
+	e.h.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("signature for main on other: %d, want 401", w.Code)
+	}
+	if w := e.get("/api/public/status/other"); w.Code != http.StatusNotFound {
+		t.Fatalf("other stored: %d", w.Code)
+	}
+
+	// The canonical form is unambiguous only because no field before the
+	// body can hold "\n": the time is digits, the method is fixed and the
+	// slug rule has no "\n". A slug with one is refused before the MAC.
+	slug := "a%0Ab"
+	if w := e.push(http.MethodPut, slug, []byte(`{}`), now, nil); w.Code != http.StatusBadRequest {
+		t.Fatalf("slug with a newline: %d, want 400", w.Code)
+	}
+}
+
+func TestBodySizeLimit(t *testing.T) {
+	e := newEnv(t, Config{})
+	now := e.clock.Now()
+	mk := func(n int) []byte {
+		// {"x":"aaa…"} of exactly n bytes
+		pad := n - len(`{"x":""}`)
+		return []byte(`{"x":"` + strings.Repeat("a", pad) + `"}`)
+	}
+	if w := e.push(http.MethodPut, "big", mk(1<<20), now, nil); w.Code != http.StatusNoContent {
+		t.Fatalf("1 MiB: %d", w.Code)
+	}
+	if w := e.push(http.MethodPut, "big", mk(1<<20+1), now, nil); w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("1 MiB + 1: %d, want 413", w.Code)
+	}
+	// Without Content-Length (chunked) the limit still holds.
+	if w := e.push(http.MethodPut, "big2", mk(1<<20+1), now, func(r *http.Request) { r.ContentLength = -1 }); w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("chunked 1 MiB + 1: %d, want 413", w.Code)
+	}
+}
+
+func TestSlugRule(t *testing.T) {
+	e := newEnv(t, Config{})
+	now := e.clock.Now()
+	for _, s := range []string{"a", "0", "main", "a-b-c", "x" + strings.Repeat("y", 62)} {
+		if w := e.push(http.MethodPut, s, []byte(`{}`), now, nil); w.Code != http.StatusNoContent {
+			t.Errorf("slug %q: %d, want 204", s, w.Code)
+		}
+	}
+	for _, s := range []string{"A", "-a", "a_b", "a.b", "x" + strings.Repeat("y", 63), "%C3%A9"} {
+		if w := e.push(http.MethodPut, s, []byte(`{}`), now, nil); w.Code != http.StatusBadRequest {
+			t.Errorf("slug %q: %d, want 400", s, w.Code)
+		}
+		if w := e.get("/api/public/status/" + s); w.Code != http.StatusNotFound {
+			t.Errorf("GET slug %q: %d, want 404", s, w.Code)
+		}
+	}
+}
+
+func TestBodyMustBeJSONObject(t *testing.T) {
+	e := newEnv(t, Config{})
+	now := e.clock.Now()
+	for _, b := range []string{"", "null", "[]", "1", `"x"`, "{", `{"a":1} {}`, `{"a":1}x`} {
+		if w := e.push(http.MethodPut, "main", []byte(b), now, nil); w.Code != http.StatusBadRequest {
+			t.Errorf("body %q: %d, want 400", b, w.Code)
+		}
+	}
+	if w := e.get("/api/public/status/main"); w.Code != http.StatusNotFound {
+		t.Fatalf("stored: %d", w.Code)
+	}
+}
+
+func TestFailureLimitPerIP(t *testing.T) {
+	e := newEnv(t, Config{})
+	now := e.clock.Now()
+	from := func(ip string) func(*http.Request) {
+		return func(r *http.Request) { r.RemoteAddr = ip + ":40000" }
+	}
+	bad := func(ip string) func(*http.Request) {
+		return func(r *http.Request) { from(ip)(r); r.Header.Set("X-UF-Signature", strings.Repeat("0", 64)) }
+	}
+	for i := 0; i < 10; i++ {
+		if w := e.push(http.MethodPut, "main", []byte(pageBody), now, bad("198.51.100.7")); w.Code != http.StatusUnauthorized {
+			t.Fatalf("failure %d: %d", i, w.Code)
+		}
+	}
+	// The 11th request from the IP is refused even when signed right.
+	w := e.push(http.MethodPut, "main", []byte(pageBody), now, from("198.51.100.7"))
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("after 10 failures: %d, want 429", w.Code)
+	}
+	if w.Header().Get("Retry-After") == "" {
+		t.Fatal("no Retry-After")
+	}
+	// Another IP is not affected.
+	if w := e.push(http.MethodPut, "main", []byte(pageBody), now, from("198.51.100.8")); w.Code != http.StatusNoContent {
+		t.Fatalf("other IP: %d", w.Code)
+	}
+	// Reads are not limited.
+	e.page("main")
+	// A minute later the IP may try again.
+	e.clock.Add(61 * time.Second)
+	if w := e.push(http.MethodPut, "main", []byte(pageBody), e.clock.Now(), from("198.51.100.7")); w.Code != http.StatusNoContent {
+		t.Fatalf("a minute later: %d", w.Code)
+	}
+}
+
+func TestFailureLimitClientIP(t *testing.T) {
+	fail := func(e *env, remote, xff string) int {
+		return e.push(http.MethodPut, "main", []byte(pageBody), e.clock.Now(), func(r *http.Request) {
+			r.RemoteAddr = remote
+			if xff != "" {
+				r.Header.Set("X-Forwarded-For", xff)
+			}
+			r.Header.Set("X-UF-Signature", "00")
+		}).Code
+	}
+	// Without TrustProxy, X-Forwarded-For is ignored: rotating it does not help.
+	e := newEnv(t, Config{})
+	for i := 0; i < 10; i++ {
+		fail(e, "10.0.0.1:1", "203.0.113."+strconv.Itoa(i))
+	}
+	if c := fail(e, "10.0.0.1:1", "203.0.113.200"); c != http.StatusTooManyRequests {
+		t.Fatalf("XFF untrusted: %d, want 429", c)
+	}
+	// With TrustProxy the last hop counts (the proxy appends the real peer).
+	e = newEnv(t, Config{TrustProxy: true})
+	for i := 0; i < 10; i++ {
+		fail(e, "10.0.0.1:1", "1.1.1.1, 203.0.113.9")
+	}
+	if c := fail(e, "10.0.0.1:1", "203.0.113.9"); c != http.StatusTooManyRequests {
+		t.Fatalf("same last hop: %d, want 429", c)
+	}
+	if c := fail(e, "10.0.0.1:1", "203.0.113.9, 203.0.113.10"); c != http.StatusUnauthorized {
+		t.Fatalf("another last hop: %d, want 401", c)
+	}
+}
+
+func TestGetAddsRelayBlockAndStale(t *testing.T) {
+	e := newEnv(t, Config{})
+	pushed := e.clock.Now()
+	if w := e.push(http.MethodPut, "main", []byte(pageBody), pushed, nil); w.Code != http.StatusNoContent {
+		t.Fatalf("PUT: %d", w.Code)
+	}
+	w := e.get("/api/public/status/main")
+	if cc := w.Header().Get("Cache-Control"); cc != "no-cache" {
+		t.Fatalf("Cache-Control = %q", cc)
+	}
+	if ct := w.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Fatalf("Content-Type = %q", ct)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	var want map[string]any
+	json.Unmarshal([]byte(pageBody), &want)
+	relay, _ := got["relay"].(map[string]any)
+	delete(got, "relay")
+	gj, _ := json.Marshal(got)
+	wj, _ := json.Marshal(want)
+	if !bytes.Equal(gj, wj) {
+		t.Fatalf("body changed:\n got %s\nwant %s", gj, wj)
+	}
+	if relay["received"] != pushed.UTC().Format(time.RFC3339) || relay["stale"] != false {
+		t.Fatalf("relay = %v", relay)
+	}
+
+	e.clock.Add(3 * time.Minute)
+	if r := e.page("main")["relay"].(map[string]any); r["stale"] != false {
+		t.Fatalf("stale at exactly 3m: %v", r)
+	}
+	e.clock.Add(time.Second)
+	if r := e.page("main")["relay"].(map[string]any); r["stale"] != true || r["received"] != pushed.UTC().Format(time.RFC3339) {
+		t.Fatalf("after 3m1s: %v", r)
+	}
+	// A heartbeat makes it fresh again.
+	e.push(http.MethodPut, "main", []byte(pageBody), e.clock.Now(), nil)
+	if r := e.page("main")["relay"].(map[string]any); r["stale"] != false {
+		t.Fatalf("after heartbeat: %v", r)
+	}
+
+	if w := e.get("/api/public/status/nope"); w.Code != http.StatusNotFound {
+		t.Fatalf("unknown: %d", w.Code)
+	}
+}
+
+func TestStaleConfigurable(t *testing.T) {
+	e := newEnv(t, Config{Stale: 10 * time.Second})
+	e.push(http.MethodPut, "main", []byte(pageBody), e.clock.Now(), nil)
+	e.clock.Add(11 * time.Second)
+	if r := e.page("main")["relay"].(map[string]any); r["stale"] != true {
+		t.Fatalf("relay = %v", r)
+	}
+}
+
+func TestPushedRelayKeyIsReplaced(t *testing.T) {
+	e := newEnv(t, Config{})
+	e.push(http.MethodPut, "main", []byte(`{"title":"x","relay":{"stale":false,"received":"2000-01-01T00:00:00Z","x":1}}`), e.clock.Now(), nil)
+	e.clock.Add(time.Hour)
+	r := e.page("main")["relay"].(map[string]any)
+	if r["stale"] != true || r["x"] != nil {
+		t.Fatalf("relay = %v", r)
+	}
+}
+
+func TestDelete(t *testing.T) {
+	e := newEnv(t, Config{})
+	now := e.clock.Now()
+	e.push(http.MethodPut, "main", []byte(pageBody), now, nil)
+	e.push(http.MethodPut, "other", []byte(pageBody), now, nil)
+	if w := e.push(http.MethodDelete, "main", nil, now, nil); w.Code != http.StatusNoContent {
+		t.Fatalf("DELETE: %d", w.Code)
+	}
+	if w := e.get("/api/public/status/main"); w.Code != http.StatusNotFound {
+		t.Fatalf("after DELETE: %d", w.Code)
+	}
+	e.page("other")
+	// Deleting an unknown page is not an error (the hub retries removals).
+	if w := e.push(http.MethodDelete, "main", nil, now, nil); w.Code != http.StatusNoContent {
+		t.Fatalf("DELETE again: %d", w.Code)
+	}
+	// An unsigned DELETE is refused.
+	w := e.push(http.MethodDelete, "other", nil, now, func(r *http.Request) { r.Header.Del("X-UF-Signature") })
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("unsigned DELETE: %d", w.Code)
+	}
+	e.page("other")
+	// Other methods on the push route are not allowed.
+	req := httptest.NewRequest(http.MethodPost, "/api/relay/status/other", strings.NewReader(pageBody))
+	w = httptest.NewRecorder()
+	e.h.ServeHTTP(w, req)
+	if w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST: %d", w.Code)
+	}
+}
+
+func TestRestartKeepsPages(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "relay.json")
+	e := newEnv(t, Config{DataFile: file})
+	pushed := e.clock.Now()
+	e.push(http.MethodPut, "main", []byte(pageBody), pushed, nil)
+	e.push(http.MethodPut, "gone", []byte(pageBody), pushed, nil)
+	e.push(http.MethodDelete, "gone", nil, pushed, nil)
+	if err := e.relay.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// A new relay on the same file, at the same moment: the page is there but
+	// stale until the hub pushes again.
+	clock := &fakeClock{t: pushed.Add(time.Second)}
+	r2, err := New(Config{Secret: testSecret, DataFile: file}, clock.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r2.Close()
+	e2 := &env{t: t, clock: clock, relay: r2, h: r2.Handler(nil)}
+	m := e2.page("main")
+	if m["title"] != "Shadowq" {
+		t.Fatalf("page after restart = %v", m)
+	}
+	r := m["relay"].(map[string]any)
+	if r["stale"] != true || r["received"] != pushed.UTC().Format(time.RFC3339) {
+		t.Fatalf("relay after restart = %v", r)
+	}
+	if w := e2.get("/api/public/status/gone"); w.Code != http.StatusNotFound {
+		t.Fatalf("deleted page came back: %d", w.Code)
+	}
+	if w := e2.push(http.MethodPut, "main", []byte(pageBody), clock.Now(), nil); w.Code != http.StatusNoContent {
+		t.Fatalf("PUT after restart: %d", w.Code)
+	}
+	if r := e2.page("main")["relay"].(map[string]any); r["stale"] != false {
+		t.Fatalf("after a fresh push = %v", r)
+	}
+}
+
+func TestPersistDebouncedWithoutClose(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "relay.json")
+	e := newEnv(t, Config{DataFile: file})
+	for i := 0; i < 20; i++ {
+		e.push(http.MethodPut, "main", []byte(`{"n":`+strconv.Itoa(i)+`}`), e.clock.Now(), nil)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		b, err := os.ReadFile(file)
+		if err == nil && bytes.Contains(b, []byte(`"n":19`)) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("data file not written: %v %s", err, b)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if n := e.relay.writes(); n > 3 {
+		t.Fatalf("%d writes for a burst of 20 pushes", n)
+	}
+	// No temp files are left next to the data file.
+	ents, _ := os.ReadDir(filepath.Dir(file))
+	if len(ents) != 1 {
+		t.Fatalf("files in the data dir: %v", ents)
+	}
+}
+
+func TestNewRejectsBadConfig(t *testing.T) {
+	clock := newClock().Now
+	bad := []Config{
+		{Secret: []byte("short")},
+		{Secret: testSecret, Default: "Bad Slug"},
+		{Secret: testSecret, Stale: -time.Second},
+	}
+	for i, c := range bad {
+		if _, err := New(c, clock); err == nil {
+			t.Errorf("config %d accepted", i)
+		}
+	}
+	corrupt := filepath.Join(t.TempDir(), "relay.json")
+	os.WriteFile(corrupt, []byte("{not json"), 0o600)
+	if _, err := New(Config{Secret: testSecret, DataFile: corrupt}, clock); err == nil {
+		t.Error("corrupt data file accepted")
+	}
+	// A missing data file is a fresh start.
+	r, err := New(Config{Secret: testSecret, DataFile: filepath.Join(t.TempDir(), "none.json")}, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Close()
+	// The error never carries the secret.
+	_, err = New(Config{Secret: []byte("short-secret-value")}, clock)
+	if err == nil || strings.Contains(err.Error(), "short-secret-value") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestUIRoutes(t *testing.T) {
+	ui := fstest.MapFS{
+		"index.html":         {Data: []byte("<html>index</html>")},
+		"favicon.svg":        {Data: []byte("<svg/>")},
+		"assets/a.js":        {Data: []byte("console.log(1)")},
+		"fonts/x.woff2":      {Data: []byte("font")},
+		"assets/sub/b.css":   {Data: []byte("b{}")},
+		"nested/index.html":  {Data: []byte("nested")},
+		"assets/index.html":  {Data: []byte("assets-index")},
+		"assets/emptydir/.k": {Data: []byte("")},
+	}
+	r, err := New(Config{Secret: testSecret, Default: "main"}, newClock().Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	h := r.Handler(ui)
+	do := func(method, path string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(method, path, nil))
+		return w
+	}
+	for _, p := range []string{"/status/x", "/status/main", "/status/x/y"} {
+		w := do(http.MethodGet, p)
+		if w.Code != http.StatusOK || w.Body.String() != "<html>index</html>" {
+			t.Errorf("%s: %d %q", p, w.Code, w.Body.String())
+		}
+		if ct := w.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+			t.Errorf("%s: Content-Type %q", p, ct)
+		}
+		if cc := w.Header().Get("Cache-Control"); cc != "no-cache" {
+			t.Errorf("%s: Cache-Control %q", p, cc)
+		}
+	}
+	for p, body := range map[string]string{"/assets/a.js": "console.log(1)", "/favicon.svg": "<svg/>", "/fonts/x.woff2": "font", "/assets/sub/b.css": "b{}"} {
+		w := do(http.MethodGet, p)
+		if w.Code != http.StatusOK || w.Body.String() != body {
+			t.Errorf("%s: %d %q", p, w.Code, w.Body.String())
+		}
+	}
+	if cc := do(http.MethodGet, "/assets/a.js").Header().Get("Cache-Control"); !strings.Contains(cc, "immutable") {
+		t.Errorf("asset Cache-Control %q", cc)
+	}
+	if w := do(http.MethodHead, "/status/x"); w.Code != http.StatusOK {
+		t.Errorf("HEAD /status/x: %d", w.Code)
+	}
+	for _, p := range []string{"/admin", "/checks", "/settings/status-pages", "/index.html", "/nested/index.html", "/assets/index.html",
+		"/assets/missing.js", "/assets", "/assets/", "/assets/emptydir", "/status", "/status/", "/api/v1/auth/me", "/missing.svg"} {
+		if w := do(http.MethodGet, p); w.Code != http.StatusNotFound {
+			t.Errorf("%s: %d, want 404", p, w.Code)
+		}
+	}
+	w := do(http.MethodGet, "/")
+	if w.Code != http.StatusFound || w.Header().Get("Location") != "/status/main" {
+		t.Errorf("/: %d %q", w.Code, w.Header().Get("Location"))
+	}
+	if w := do(http.MethodPost, "/status/x"); w.Code != http.StatusMethodNotAllowed && w.Code != http.StatusNotFound {
+		t.Errorf("POST /status/x: %d", w.Code)
+	}
+	if w := do(http.MethodGet, "/healthz"); w.Code != http.StatusOK {
+		t.Errorf("/healthz: %d", w.Code)
+	}
+
+	// No default: / is 404. No UI: /status/x is 404 but the API still works.
+	r2, _ := New(Config{Secret: testSecret}, newClock().Now)
+	defer r2.Close()
+	h2 := r2.Handler(ui)
+	w = httptest.NewRecorder()
+	h2.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+	if w.Code != http.StatusNotFound {
+		t.Errorf("/ without default: %d", w.Code)
+	}
+	h3 := r2.Handler(nil)
+	w = httptest.NewRecorder()
+	h3.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/status/x", nil))
+	if w.Code != http.StatusNotFound {
+		t.Errorf("/status/x without UI: %d", w.Code)
+	}
+}
+
+func TestSecurityHeaders(t *testing.T) {
+	e := newEnv(t, Config{})
+	for _, p := range []string{"/status/x", "/api/public/status/x", "/nope"} {
+		w := e.get(p)
+		h := w.Header()
+		if h.Get("X-Content-Type-Options") != "nosniff" || h.Get("Referrer-Policy") != "no-referrer" ||
+			!strings.Contains(h.Get("Content-Security-Policy"), "default-src 'self'") ||
+			!strings.Contains(h.Get("Content-Security-Policy"), "frame-ancestors 'none'") {
+			t.Errorf("%s: headers %v", p, h)
+		}
+	}
+}
+
+func TestNoBodyOrSecretInLogs(t *testing.T) {
+	e := newEnv(t, Config{})
+	now := e.clock.Now()
+	marker := "BODY-MARKER-7f3a"
+	body := []byte(`{"title":"` + marker + `"}`)
+	sig := Sign(testSecret, now, http.MethodPut, "main", body)
+	e.push(http.MethodPut, "main", body, now, nil)                                                            // ok
+	e.push(http.MethodPut, "main", body, now, func(r *http.Request) { r.Header.Set("X-UF-Signature", "00") }) // bad sig
+	e.push(http.MethodPut, "main", body, now.Add(time.Hour), nil)                                             // old
+	e.push(http.MethodPut, "main", []byte(`["`+marker+`"]`), now, nil)                                        // not object
+	e.push(http.MethodPut, "Bad", body, now, nil)                                                             // bad slug
+	e.push(http.MethodPut, "big", []byte(`{"x":"`+marker+strings.Repeat("a", 1<<20)+`"}`), now, nil)          // too big
+	for i := 0; i < 12; i++ {                                                                                 // limited
+		e.push(http.MethodPut, "main", body, now, func(r *http.Request) { r.Header.Set("X-UF-Signature", sig[:10]) })
+	}
+	e.get("/api/public/status/main")
+	logs := e.logs.String()
+	if logs == "" {
+		t.Fatal("nothing logged: the test would not see a leak")
+	}
+	for _, s := range []string{marker, string(testSecret), sig} {
+		if strings.Contains(logs, s) {
+			t.Fatalf("logs contain %q:\n%s", s, logs)
+		}
+	}
+}
+
+func TestConcurrentPushAndGet(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "relay.json")
+	e := newEnv(t, Config{DataFile: file})
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				slug := "p" + strconv.Itoa(i%3)
+				e.push(http.MethodPut, slug, []byte(`{"j":`+strconv.Itoa(j)+`}`), e.clock.Now(), nil)
+				e.get("/api/public/status/" + slug)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if err := e.relay.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var f struct {
+		Pages map[string]json.RawMessage `json:"pages"`
+	}
+	b, _ := os.ReadFile(file)
+	if err := json.Unmarshal(b, &f); err != nil || len(f.Pages) != 3 {
+		t.Fatalf("data file: %v %s", err, b)
+	}
+}
