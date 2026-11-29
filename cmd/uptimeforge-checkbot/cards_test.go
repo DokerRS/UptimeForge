@@ -363,7 +363,7 @@ func TestCardsEscape(t *testing.T) {
 			texts = append(texts, b.Text)
 		}
 	}
-	if !slices.Contains(texts, "✅ A<b>&c") || !slices.Contains(texts, "🇷🇺 <r>&") {
+	if !slices.Contains(texts, "✅ 🇷🇺 <r>& · A<b>&c") {
 		t.Errorf("button texts: %q", texts)
 	}
 }
@@ -389,7 +389,8 @@ func TestCallbackDataFits(t *testing.T) {
 			if len(b.Data) > 64 {
 				t.Errorf("callback data %d bytes: %q", len(b.Data), b.Data)
 			}
-			if utf8.RuneCountInString(b.Text) > 30 {
+			// "✅ " + place + " · " + operator.
+			if utf8.RuneCountInString(b.Text) > 2+maxPlace+3+maxButton {
 				t.Errorf("button text too long: %q", b.Text)
 			}
 			if strings.Contains(b.Data, ":t:") {
@@ -566,8 +567,8 @@ func TestPickerGoButton(t *testing.T) {
 func TestPickerSameOperatorTwice(t *testing.T) {
 	a, b, c := cardPoint("p_a", "ru", "as12389", "rostelecom"), cardPoint("p_b", "ru", "as42610", "rostelecom"), cardPoint("p_c", "ru", "as12389", "rostelecom")
 	_, kb := PickerCard(cardKeyPicker([]Location{a, b, c}))
-	got := cardKeyboardText(&Keyboard{Rows: kb.Rows[1:3]})
-	want := "[Ростелеком · AS12389 | p:k7Qm2xV9:t:0] [Ростелеком · AS42610 | p:k7Qm2xV9:t:1]\n[Ростелеком · AS12389 #2 | p:k7Qm2xV9:t:2]"
+	got := cardKeyboardText(&Keyboard{Rows: kb.Rows[0:3]})
+	want := "[🇷🇺 Россия · Ростелеком · AS12389 | p:k7Qm2xV9:t:0]\n[🇷🇺 Россия · Ростелеком · AS42610 | p:k7Qm2xV9:t:1]\n[🇷🇺 Россия · Ростелеком · AS12389 #2 | p:k7Qm2xV9:t:2]"
 	if got != want {
 		t.Errorf("labels:\n%s\nwant\n%s", got, want)
 	}
@@ -672,14 +673,14 @@ func TestResultFitsTelegram(t *testing.T) {
 	}
 }
 
-// (e) a long region label is cut in the heading button.
+// (e) a long region label is cut in the point's button, the operator kept.
 func TestHeadingButtonCut(t *testing.T) {
 	l := cardPoint("p_r", "ru", "as1", "mts")
 	l.Region = strings.Repeat("Я", 100)
 	_, kb := PickerCard(cardKeyPicker([]Location{l}))
 	h := kb.Rows[0][0]
-	if h.Data != cbData(cardPicker, cbHeading) || utf8.RuneCountInString(h.Text) > 64 || !strings.HasSuffix(h.Text, "…") {
-		t.Errorf("heading %q (%d characters)", h.Text, utf8.RuneCountInString(h.Text))
+	if h.Data != cbToggleData(cardPicker, 0) || utf8.RuneCountInString(h.Text) > 2+maxPlace+3+maxButton || !strings.HasSuffix(h.Text, "… · МТС") {
+		t.Errorf("button %q (%d characters)", h.Text, utf8.RuneCountInString(h.Text))
 	}
 }
 
