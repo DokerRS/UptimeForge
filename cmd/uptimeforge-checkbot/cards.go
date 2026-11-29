@@ -181,12 +181,32 @@ type reason struct {
 }
 
 var reasons = map[string]reason{
-	"timeout":      {"таймаут", false},
-	"refused":      {"соединение отклонено", false},
-	"reset":        {"соединение сброшено", false},
-	"tls":          {"ошибка TLS", false},
-	"dns":          {"DNS не разрешился", false},
-	"http":         {"ошибка HTTP", false},
+	"timeout": {"таймаут", false},
+	"refused": {"соединение отклонено", false},
+	"reset":   {"соединение сброшено", false},
+	"tls":     {"ошибка TLS", false},
+	"dns":     {"DNS не разрешился", false},
+	"http":    {"ошибка HTTP", false},
+	// The other codes the hub's checks give (internal/checks reasonOf and
+	// browserReason, the xray probe, mtproto, net).
+	"unreachable":  {"сеть недоступна", false},
+	"eof":          {"соединение закрыто", false},
+	"closed":       {"соединение закрыто", false},
+	"handshake":    {"обрыв на рукопожатии", false},
+	"stalled":      {"обрыв после подключения", false},
+	"http_status":  {"ошибка HTTP", false},
+	"keyword":      {"нет ключевого слова", false},
+	"faketls":      {"неверный секрет MTProxy", false},
+	"auth":         {"неверные учётные данные", false},
+	"bad_response": {"неожиданный ответ", false},
+	"redirects":    {"слишком много редиректов", false},
+	"config":       {"ошибка настройки", false},
+	"error":        {"ошибка", false},
+	"subscription": {"подписка недоступна", false},
+	"dns_mismatch": {"подмена DNS", false},
+	// The point itself could not check: no verdict on the target.
+	"via":          {"сломан прокси точки", true},
+	"baseline":     {"у точки нет интернета", true},
 	"offline":      {"точка офлайн", true},
 	"unavailable":  {"точка не поддерживает", true},
 	"busy":         {"точка занята", true},

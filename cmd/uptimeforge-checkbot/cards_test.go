@@ -461,7 +461,7 @@ func TestReasonText(t *testing.T) {
 		"timeout": "таймаут", "refused": "соединение отклонено", "reset": "соединение сброшено",
 		"tls": "ошибка TLS", "dns": "DNS не разрешился", "http": "ошибка HTTP",
 		"offline": "⚠️ точка офлайн", "unavailable": "⚠️ точка не поддерживает", "busy": "⚠️ точка занята",
-		reasonNoAnswer: "⚠️ нет ответа", "http_status": "<code>http_status</code>", "<x>": "<code>&lt;x&gt;</code>",
+		reasonNoAnswer: "⚠️ нет ответа", "weird_code": "<code>weird_code</code>", "<x>": "<code>&lt;x&gt;</code>",
 		strings.Repeat("z", 40): "<code>" + strings.Repeat("z", 23) + "…</code>",
 	} {
 		if got := ReasonText(in); got != want {
@@ -662,5 +662,30 @@ func TestHeadingButtonCut(t *testing.T) {
 	h := kb.Rows[0][0]
 	if h.Data != cbData(cardPicker, cbHeading) || utf8.RuneCountInString(h.Text) > 64 || !strings.HasSuffix(h.Text, "…") {
 		t.Errorf("heading %q (%d characters)", h.Text, utf8.RuneCountInString(h.Text))
+	}
+}
+
+// TestReasonWords: the reason codes the hub's checks give (internal/checks
+// reasonOf, browserReason, the xray probe, mtproto, net) read as words; the
+// ones that say the point itself could not check carry ⚠️ and do not count
+// as "unreachable".
+func TestReasonWords(t *testing.T) {
+	for in, want := range map[string]string{
+		"unreachable": "сеть недоступна", "eof": "соединение закрыто", "closed": "соединение закрыто",
+		"handshake": "обрыв на рукопожатии", "stalled": "обрыв после подключения", "http_status": "ошибка HTTP",
+		"keyword": "нет ключевого слова", "faketls": "неверный секрет MTProxy", "auth": "неверные учётные данные",
+		"bad_response": "неожиданный ответ", "redirects": "слишком много редиректов", "config": "ошибка настройки",
+		"error": "ошибка", "subscription": "подписка недоступна", "dns_mismatch": "подмена DNS",
+		"via": "⚠️ сломан прокси точки", "baseline": "⚠️ у точки нет интернета",
+	} {
+		if got := ReasonText(in); got != want {
+			t.Errorf("ReasonText(%q) = %q, want %q", in, got, want)
+		}
+	}
+	p := cardKeyPicker([]Location{cardRT, cardMTS})
+	p.Picked = []bool{true, true}
+	card, _ := ResultCard(p, cardLines(cardDown("p_rt", "via"), cardDown("p_mts", "unreachable")), true, cardNow)
+	if !strings.Contains(card.Rich, "<h3>❌ Недоступно ни с одной точки · без ответа: 1</h3>") {
+		t.Errorf("a point with a broken proxy counts as a verdict:\n%s", card.Rich)
 	}
 }

@@ -7,17 +7,23 @@ import (
 	"errors"
 	"log/slog"
 	"math"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // The dialogue: which updates the bot listens to, what a mention starts, and
-// what each button of a picker does. Runs and the throttled card edits are in
-// run.go. State lives in memory only; a restart forgets every picker, and a
-// press on one then gets "Запрос устарел".
+// what each button of a picker does. Runs and the card edits are in run.go.
+// State lives in memory only; a restart forgets every picker, and a press on
+// one then gets "Запрос устарел".
+//
+// Handle never waits on the network beyond answering a press: Telegram wants
+// a press answered within seconds, and the poll loop must not queue presses
+// behind a slow hub. Everything else runs in goroutines that Wait covers.
 //
 // Logs carry update ids, chat and thread ids, picker ids and outcome codes,
 // never the message text, the target, its labels or who wrote it.
@@ -63,7 +69,7 @@ type Bot struct {
 	tg    *TG
 	clock func() time.Time
 
-	// Seams for tests: timers (auto-delete, throttled edits), picker ids, logs.
+	// Seams for tests: timers (auto-delete, paced edits), picker ids, logs.
 	after func(time.Duration, func())
 	newID func() string
 	log   *slog.Logger
@@ -72,8 +78,11 @@ type Bot struct {
 	sessions map[string]*session
 	running  map[int64]int // runs going, per author
 	noticed  bool          // the "give me delete rights" notice was shown
+	noticing bool          // ... is being sent
 
-	runs sync.WaitGroup
+	seq   atomic.Uint64  // orders the states of the cards (editor.push)
+	work  sync.WaitGroup // handlers and runs
+	tasks atomic.Int64   // handlers going (runs not counted)
 }
 
 // New makes the bot. clock nil means time.Now.
@@ -103,24 +112,48 @@ func randomID() string {
 	return base64.RawURLEncoding.EncodeToString(b[:])
 }
 
-// Wait returns once every run has finished; main calls it after the ctx given
-// to Handle is cancelled.
-func (b *Bot) Wait() { b.runs.Wait() }
+// Wait returns once every handler and run has finished; main calls it after
+// the ctx given to Handle is cancelled.
+func (b *Bot) Wait() { b.work.Wait() }
 
-// Handle answers one update. It is meant to be called from the poll loop, one
-// update at a time; runs started by a press go on in their own goroutines
-// under ctx, so ctx should live as long as the process.
+// spawn runs f as a handler: counted in tasks and covered by Wait.
+func (b *Bot) spawn(f func()) {
+	b.work.Add(1)
+	b.tasks.Add(1)
+	go func() {
+		defer b.work.Done()
+		defer b.tasks.Add(-1)
+		f()
+	}()
+}
+
+// nextSeq numbers a state of a card; a higher number is a newer state.
+func (b *Bot) nextSeq() uint64 { return b.seq.Add(1) }
+
+// Handle takes one update from the poll loop. A press is answered before it
+// returns; the rest goes on in goroutines under ctx, which should live as
+// long as the process.
 func (b *Bot) Handle(ctx context.Context, u Update) {
 	switch {
 	case u.Callback != nil:
 		b.onPress(ctx, u.ID, u.Callback)
-	case u.Message != nil:
-		b.onMessage(ctx, u.ID, u.Message)
+	case u.Message != nil && b.wanted(u.Message):
+		m := u.Message
+		b.spawn(func() { b.onMessage(ctx, u.ID, m) })
 	}
 }
 
 func (b *Bot) inTopic(m *Message) bool {
 	return m != nil && m.Chat.ID == b.cfg.Chat && m.Thread == b.cfg.Thread
+}
+
+// wanted: a person's message in the topic that mentions the bot.
+func (b *Bot) wanted(m *Message) bool {
+	if !b.inTopic(m) || m.From == nil || m.From.IsBot {
+		return false
+	}
+	text, ents := content(m)
+	return b.mentioned(text, ents)
 }
 
 // content is a message's text, or the caption of a photo or file.
@@ -166,19 +199,30 @@ func isHysteria(t Target) bool {
 	return scheme == "hy2" || scheme == "hysteria2"
 }
 
-// onMessage: a mention in the topic. The target comes from the message, else
-// from the one it replies to; then detect, the key's message deleted when it
-// carries a secret, the points, and the picker.
-func (b *Bot) onMessage(ctx context.Context, upd int, m *Message) {
-	if !b.inTopic(m) || m.From == nil || m.From.IsBot {
-		return
+// credentialed: the target itself carries a secret, whatever detect says or
+// whether it can be asked. Keys (Hysteria too) and MTProxy links always do;
+// a SOCKS link or a site with a login does.
+func credentialed(t Target) bool {
+	switch t.Kind {
+	case KindShare, KindTGProxy:
+		return true
+	case KindTGSocks:
+		_, q, _ := strings.Cut(t.Raw, "?")
+		v, _ := url.ParseQuery(q)
+		return v.Get("user") != "" || v.Get("pass") != ""
+	case KindURL:
+		u, err := url.Parse(t.Raw)
+		return err == nil && u.User != nil
 	}
-	text, ents := content(m)
-	if !b.mentioned(text, ents) {
-		return
-	}
-	lg := b.log.With("update", upd, "chat", m.Chat.ID, "thread", m.Thread)
+	return false
+}
 
+// onMessage: a mention in the topic. The target comes from the message, else
+// from the one it replies to; then detect, the target's message deleted when
+// it carries a secret, the points, and the picker.
+func (b *Bot) onMessage(ctx context.Context, upd int, m *Message) {
+	lg := b.log.With("update", upd, "chat", m.Chat.ID, "thread", m.Thread)
+	text, ents := content(m)
 	src := m // the message with the target
 	t, ok := Extract(text, ents)
 	if !ok && m.ReplyTo != nil && !b.isSelf(m.ReplyTo.From) {
@@ -187,28 +231,42 @@ func (b *Bot) onMessage(ctx context.Context, upd int, m *Message) {
 			src = m.ReplyTo
 		}
 	}
-	switch {
-	case !ok:
+	if !ok {
 		b.reply(ctx, lg, "help", HelpCard(), m.ID, false)
 		return
-	case t.Kind == KindTGSocks:
-		b.fail(ctx, lg, ErrSocksLink, 0, m.ID)
-		return
-	case isHysteria(t):
-		// The API cannot check it; no need to send it the password.
-		b.fail(ctx, lg, ErrHysteria, 0, m.ID)
+	}
+	// hide deletes the target's message; replies then answer the mention, or
+	// nothing when the mention itself was deleted.
+	replyTo := m.ID
+	deleted := false
+	hide := func() {
+		if deleted = b.deleteSecret(ctx, lg, src); deleted && src == m {
+			replyTo = 0
+		}
+	}
+	if t.Kind == KindTGSocks || isHysteria(t) {
+		// The API cannot check these; nothing is sent to it.
+		if credentialed(t) {
+			hide()
+		}
+		kind := ErrHysteria
+		if t.Kind == KindTGSocks {
+			kind = ErrSocksLink
+		}
+		b.fail(ctx, lg, kind, 0, replyTo)
 		return
 	}
 
 	det, err := b.api.Detect(ctx, t.APITarget())
 	if err != nil {
-		b.apiFailed(ctx, lg, "detect", err, m.ID)
+		if ctx.Err() == nil && credentialed(t) {
+			hide()
+		}
+		b.apiFailed(ctx, lg, "detect", err, replyTo)
 		return
 	}
-	deleted := det.Secret && b.deleteSecret(ctx, lg, src)
-	replyTo := m.ID
-	if deleted && src == m {
-		replyTo = 0
+	if det.Secret || credentialed(t) {
+		hide()
 	}
 	all, err := b.api.Locations(ctx)
 	if err != nil {
@@ -229,6 +287,10 @@ func (b *Bot) onMessage(ctx context.Context, upd int, m *Message) {
 	ref, err := b.tg.SendCard(ctx, b.cfg.Chat, b.cfg.Thread, card, kb, replyTo)
 	if err != nil {
 		lg.Warn("checkbot: picker not sent", "outcome", "send_failed", "err", err)
+		if deleted && ctx.Err() == nil {
+			// The key is gone and nothing came instead: say something.
+			b.fail(ctx, lg, ErrServiceDown, 0, replyTo)
+		}
 		return
 	}
 	s := &session{p: p, ref: ref, replyTo: replyTo, phase: phasePicking, touched: b.clock(), ed: newEditor(b, ref)}
@@ -242,21 +304,26 @@ func (b *Bot) onMessage(ctx context.Context, upd int, m *Message) {
 		"secret", det.Secret, "deleted", deleted)
 }
 
-// deleteSecret deletes the message with a key. Without the right to, the
-// topic is told once per process, and the check goes on.
+// deleteSecret deletes the message with a secret. Without the right to, the
+// topic is told once per process (the notice stays: it is for the admins),
+// and the check goes on.
 func (b *Bot) deleteSecret(ctx context.Context, lg *slog.Logger, m *Message) bool {
 	err := b.tg.Delete(ctx, b.cfg.Chat, m.ID)
 	switch {
 	case err == nil:
 		return true
 	case errors.Is(err, ErrNoRights):
-		b.mu.Lock()
-		first := !b.noticed
-		b.noticed = true
-		b.mu.Unlock()
 		lg.Warn("checkbot: may not delete the message with a key", "outcome", "no_delete_rights")
-		if first {
-			b.fail(ctx, lg, ErrNoDeleteRights, 0, m.ID)
+		b.mu.Lock()
+		show := !b.noticed && !b.noticing
+		b.noticing = b.noticing || show
+		b.mu.Unlock()
+		if show {
+			sent := b.reply(ctx, lg, kindNames[ErrNoDeleteRights], ErrorCard(ErrNoDeleteRights, 0), m.ID, false)
+			b.mu.Lock()
+			b.noticing = false
+			b.noticed = b.noticed || sent
+			b.mu.Unlock()
 		}
 	default:
 		lg.Warn("checkbot: message with a key not deleted", "outcome", "delete_failed", "err", err)
@@ -265,22 +332,22 @@ func (b *Bot) deleteSecret(ctx context.Context, lg *slog.Logger, m *Message) boo
 }
 
 // reply posts a short card answering replyTo (0: none). A temporary one is
-// deleted after errorTTL.
-func (b *Bot) reply(ctx context.Context, lg *slog.Logger, outcome string, card Card, replyTo int, temporary bool) {
+// deleted after errorTTL. It reports whether the card went out.
+func (b *Bot) reply(ctx context.Context, lg *slog.Logger, outcome string, card Card, replyTo int, temporary bool) bool {
 	ref, err := b.tg.SendCard(ctx, b.cfg.Chat, b.cfg.Thread, card, nil, replyTo)
 	if err != nil {
 		lg.Warn("checkbot: reply not sent", "outcome", outcome, "err", err)
-		return
+		return false
 	}
 	lg.Info("checkbot: replied", "outcome", outcome)
-	if !temporary {
-		return
+	if temporary {
+		b.after(errorTTL, func() {
+			if err := b.tg.Delete(context.Background(), ref.Chat, ref.ID); err != nil {
+				b.log.Warn("checkbot: error reply not deleted", "chat", ref.Chat, "msg", ref.ID, "err", err)
+			}
+		})
 	}
-	b.after(errorTTL, func() {
-		if err := b.tg.Delete(context.Background(), ref.Chat, ref.ID); err != nil {
-			b.log.Warn("checkbot: error reply not deleted", "chat", ref.Chat, "msg", ref.ID, "err", err)
-		}
-	})
+	return true
 }
 
 func (b *Bot) fail(ctx context.Context, lg *slog.Logger, kind ErrKind, n int, replyTo int) {
@@ -293,11 +360,18 @@ func (b *Bot) apiFailed(ctx context.Context, lg *slog.Logger, step string, err e
 		return
 	}
 	kind, n := errKind(err)
-	if kind == ErrServiceDown {
-		// 401 is among these: the token needs a look.
-		lg.Error("checkbot: checks API failed", "step", step, "err", safeErr(err))
-	}
+	logAPIError(lg, step, kind, err)
 	b.fail(ctx, lg, kind, n, replyTo)
+}
+
+// logAPIError: the hub down (401 among these: the token needs a look) is an
+// error; a refusal is the user's target and only a warning.
+func logAPIError(lg *slog.Logger, step string, kind ErrKind, err error) {
+	if kind == ErrServiceDown {
+		lg.Error("checkbot: checks API failed", "step", step, "outcome", kindNames[kind], "err", safeErr(err))
+		return
+	}
+	lg.Warn("checkbot: checks API refused", "step", step, "outcome", kindNames[kind], "err", safeErr(err))
 }
 
 // errKind maps an API error to the reply people see.
@@ -371,7 +445,8 @@ func parseData(data string) (id, action string, idx int, ok bool) {
 type press struct {
 	toast   string
 	outcome string
-	edit    bool // push card/kb to the card
+	edit    bool // show card/kb now
+	seq     uint64
 	card    Card
 	kb      *Keyboard
 	run     *Picker // start a run of this snapshot
@@ -379,6 +454,7 @@ type press struct {
 	cancel  bool    // «Отмена»: delete the card
 }
 
+// onPress answers a press at once and leaves the rest to a handler.
 func (b *Bot) onPress(ctx context.Context, upd int, cb *Callback) {
 	if !b.inTopic(cb.Message) {
 		return
@@ -399,7 +475,7 @@ func (b *Bot) onPress(ctx context.Context, upd int, cb *Callback) {
 	}
 	b.mu.Unlock()
 
-	if s != nil && pr.outcome != "stale" {
+	if pr.outcome != "stale" {
 		lg = lg.With("picker", id)
 	}
 	if err := b.tg.Answer(ctx, cb.ID, pr.toast); err != nil {
@@ -408,14 +484,14 @@ func (b *Bot) onPress(ctx context.Context, upd int, cb *Callback) {
 	lg.Info("checkbot: press", "outcome", pr.outcome)
 	switch {
 	case pr.edit:
-		s.ed.push(pr.card, pr.kb)
+		b.spawn(func() { s.ed.push(pr.seq, true, pr.card, pr.kb) })
 	case pr.run != nil:
-		b.runs.Add(1)
+		b.work.Add(1)
 		go b.run(ctx, lg, s, pr.run)
 	case pr.reopen:
-		b.reopen(ctx, lg, s)
+		b.spawn(func() { b.reopen(ctx, lg, s) })
 	case pr.cancel:
-		b.cancel(ctx, lg, s)
+		b.spawn(func() { b.cancel(ctx, lg, s) })
 	}
 }
 
@@ -423,6 +499,10 @@ func (b *Bot) onPress(ctx context.Context, upd int, cb *Callback) {
 func (b *Bot) decide(s *session, action string, idx int) press {
 	now := b.clock()
 	p := s.p
+	picker := func(outcome string) press {
+		card, kb := PickerCard(p)
+		return press{outcome: outcome, edit: true, seq: b.nextSeq(), card: card, kb: kb}
+	}
 	switch {
 	case action == cbHeading:
 		return press{outcome: "heading"}
@@ -433,8 +513,7 @@ func (b *Bot) decide(s *session, action string, idx int) press {
 		}
 		p.Picked[idx] = !p.Picked[idx]
 		s.touched = now
-		card, kb := PickerCard(p)
-		return press{outcome: "toggle", edit: true, card: card, kb: kb}
+		return picker("toggle")
 
 	case action == cbAll && s.phase == phasePicking:
 		// «Все» picks every point, or clears them when all are picked.
@@ -443,8 +522,7 @@ func (b *Bot) decide(s *session, action string, idx int) press {
 			p.Picked[i] = all
 		}
 		s.touched = now
-		card, kb := PickerCard(p)
-		return press{outcome: "all", edit: true, card: card, kb: kb}
+		return picker("all")
 
 	case action == cbGo && s.phase == phasePicking, action == cbAgain && s.phase == phaseDone:
 		if p.count() == 0 {
@@ -472,14 +550,25 @@ func (b *Bot) decide(s *session, action string, idx int) press {
 }
 
 // reopen shows the picker again after a result, with fresh points (some may
-// have gone offline) and the picks kept.
+// have gone offline) and the picks kept. With no point left, the result
+// stays and a short reply says so; when the points cannot be fetched, the
+// old ones are shown.
 func (b *Bot) reopen(ctx context.Context, lg *slog.Logger, s *session) {
 	all, err := b.api.Locations(ctx)
 	if err != nil {
 		lg.Warn("checkbot: points not refreshed, showing the old ones", "err", safeErr(err))
 	}
 	b.mu.Lock()
-	if locs := pickerLocations(all, s.p.Det); err == nil && len(locs) > 0 {
+	if err == nil {
+		locs := pickerLocations(all, s.p.Det)
+		if len(locs) == 0 {
+			s.phase = phaseDone
+			s.touched = b.clock()
+			replyTo := s.replyTo
+			b.mu.Unlock()
+			b.fail(ctx, lg, ErrNoPoints, 0, replyTo)
+			return
+		}
 		picked := map[string]bool{}
 		for i, l := range s.p.Locs {
 			picked[l.ID] = s.p.picked(i)
@@ -491,8 +580,9 @@ func (b *Bot) reopen(ctx context.Context, lg *slog.Logger, s *session) {
 	}
 	s.touched = b.clock()
 	card, kb := PickerCard(s.p)
+	seq := b.nextSeq()
 	b.mu.Unlock()
-	s.ed.push(card, kb)
+	s.ed.push(seq, true, card, kb)
 }
 
 // cancel deletes the picker; if that fails, its buttons go at least.
@@ -505,16 +595,19 @@ func (b *Bot) cancel(ctx context.Context, lg *slog.Logger, s *session) {
 	lg.Warn("checkbot: picker not deleted", "err", err)
 	b.mu.Lock()
 	card := ExpiredCard(s.p)
+	seq := b.nextSeq()
 	b.mu.Unlock()
-	s.ed.push(card, nil)
+	s.ed.push(seq, true, card, nil)
 }
 
 // Sweep closes what nobody uses: a picker untouched for pickerTTL turns into
 // "⌛ Запрос истёк", a result older than resultTTL loses its buttons. Both
 // are forgotten, so a later press gets "Запрос устарел". Runs are left alone.
+// now should come from the clock given to New.
 func (b *Bot) Sweep(now time.Time) {
 	type closing struct {
 		s       *session
+		seq     uint64
 		card    Card
 		outcome string
 	}
@@ -523,9 +616,9 @@ func (b *Bot) Sweep(now time.Time) {
 	for id, s := range b.sessions {
 		switch {
 		case s.phase == phasePicking && now.Sub(s.touched) >= pickerTTL:
-			out = append(out, closing{s, ExpiredCard(s.p), "expired"})
+			out = append(out, closing{s, b.nextSeq(), ExpiredCard(s.p), "expired"})
 		case s.phase == phaseDone && now.Sub(s.touched) >= resultTTL:
-			out = append(out, closing{s, s.result, "result_closed"})
+			out = append(out, closing{s, b.nextSeq(), s.result, "result_closed"})
 		default:
 			continue
 		}
@@ -534,7 +627,7 @@ func (b *Bot) Sweep(now time.Time) {
 	b.mu.Unlock()
 	sort.Slice(out, func(i, j int) bool { return out[i].s.ref.ID < out[j].s.ref.ID })
 	for _, c := range out {
-		c.s.ed.push(c.card, nil)
+		c.s.ed.push(c.seq, true, c.card, nil)
 		b.log.Info("checkbot: swept", "outcome", c.outcome, "picker", c.s.p.ID, "chat", c.s.ref.Chat)
 	}
 }

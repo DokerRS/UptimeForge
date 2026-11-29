@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -130,6 +131,8 @@ type botTG struct {
 	nextID int
 	// fail, when set, may answer a call instead of the default success.
 	fail func(method string, body map[string]any) (int, string)
+	// hold, when set, is called before a call is handled (a slow Telegram).
+	hold func(method string)
 }
 
 func newBotTG(t *testing.T, clk *botClock) *botTG {
@@ -150,6 +153,12 @@ func (f *botTG) handle(w http.ResponseWriter, r *http.Request) {
 	var body map[string]any
 	if err := json.Unmarshal(raw, &body); err != nil {
 		f.t.Errorf("%s: body is not a JSON object: %v", method, err)
+	}
+	f.mu.Lock()
+	hold := f.hold
+	f.mu.Unlock()
+	if hold != nil {
+		hold(method)
 	}
 	f.mu.Lock()
 	c := botCall{Method: method, Body: body, At: f.clk.Now()}
@@ -366,8 +375,8 @@ func newBotH(t *testing.T) *botH {
 	tg := &TG{Token: testBotToken, Base: h.tg.srv.URL, HTTP: h.tg.srv.Client()}
 	h.b = New(cfg, api, tg, clk.Now)
 	h.b.after = clk.AfterFunc
-	n := 0
-	h.b.newID = func() string { n++; return "pk" + strconv.Itoa(n) }
+	var ids atomic.Int64
+	h.b.newID = func() string { return "pk" + strconv.Itoa(int(ids.Add(1))) }
 	h.b.log = slog.New(slog.NewTextHandler(h.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	t.Cleanup(h.drain)
 	return h
@@ -391,10 +400,17 @@ func (h *botH) drain() {
 	}
 }
 
-// handle hands the bot one update. A second passes before each: people do
-// not press twice within a second, so the bot's edits go out at once.
+// handle hands the bot one update and waits for the work it started (not
+// for runs: settle does that). The clock stands still: edits that show up
+// here at once really go out at once.
 func (h *botH) handle(u Update) {
-	h.clk.Advance(time.Second)
+	h.t.Helper()
+	h.handleAsync(u)
+	h.waitFor("the bot's handlers", func() bool { return h.b.tasks.Load() == 0 })
+}
+
+// handleAsync is Handle as the poll loop calls it, without waiting.
+func (h *botH) handleAsync(u Update) {
 	h.upd++
 	u.ID = 900 + h.upd
 	h.b.Handle(h.ctx, u)
@@ -439,7 +455,7 @@ func (h *botH) settle() {
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		running, pending, ready := botBusy(h.b)
-		if !running && !pending {
+		if !running && !pending && h.b.tasks.Load() == 0 {
 			return
 		}
 		if ready {
@@ -1146,15 +1162,26 @@ func TestHysteriaReply(t *testing.T) {
 	h := newBotH(t)
 	m := h.say(botAlice, testBot+" проверь хистерию\n"+hy2Link, nil)
 	got := h.tg.all()
-	botWant(t, got, "sendRichMessage")
-	botWantSent(t, got[0], m.ID, "🚫 Hysteria через бота пока не проверяем")
+	// The link carries a password: it goes first, then the refusal (no reply
+	// to a deleted message).
+	botWant(t, got, "deleteMessage", "sendRichMessage")
+	if int(botInt(got[0].Body["message_id"])) != m.ID {
+		t.Errorf("deleted %v, want %d", got[0].Body["message_id"], m.ID)
+	}
+	botWantSent(t, got[1], 0, "🚫 Hysteria через бота пока не проверяем")
 	if len(h.hub.all()) != 0 {
 		t.Errorf("the hub was asked about a Hysteria link: %v", h.hub.paths())
 	}
 
-	// SOCKS through a Telegram link is refused the same way.
+	// SOCKS through a Telegram link with a login is refused the same way.
 	n := h.tg.count()
 	m = h.say(botAlice, testBot+" tg://socks?server=1.2.3.4&port=1080&user=u&pass=p", nil)
+	got = h.tg.since(n)
+	botWant(t, got, "deleteMessage", "sendRichMessage")
+	botWantSent(t, got[1], 0, "🚫 SOCKS-прокси Telegram не проверяю")
+	// Without one there is nothing to hide.
+	n = h.tg.count()
+	m = h.say(botAlice, testBot+" t.me/socks?server=1.2.3.4&port=1080", nil)
 	got = h.tg.since(n)
 	botWant(t, got, "sendRichMessage")
 	botWantSent(t, got[0], m.ID, "🚫 SOCKS-прокси Telegram не проверяю")
@@ -1162,10 +1189,46 @@ func TestHysteriaReply(t *testing.T) {
 		t.Errorf("the hub was asked about a SOCKS link: %v", h.hub.paths())
 	}
 
-	// Both go away after a minute.
+	// The refusals go away after a minute.
 	n = h.tg.count()
 	h.clk.Advance(errorTTL)
-	botWant(t, h.tg.since(n), "deleteMessage", "deleteMessage")
+	botWant(t, h.tg.since(n), "deleteMessage", "deleteMessage", "deleteMessage")
+}
+
+// TestCredentialsDeletedWhenDetectFails: a key or an MTProxy link always
+// carries a credential, so it is deleted even when detect cannot say so.
+func TestCredentialsDeletedWhenDetectFails(t *testing.T) {
+	cases := []struct {
+		name, text string
+		status     int
+		msg, want  string
+		deleted    bool
+	}{
+		{"key, hub down", testBot + " " + vlessR, 503, "unavailable", "⚠️ Сервис проверок недоступен", true},
+		{"key not understood", testBot + " " + vlessWS, 400, "target not understood", "🤔 Не понял", true},
+		{"mtproxy refused", testBot + " " + tgProxy, 400, "target is not a public address or could not be resolved", "🚫 Этот адрес", true},
+		{"site with a login", testBot + " https://user:Pa55@example.com/", 503, "unavailable", "⚠️ Сервис проверок недоступен", true},
+		{"plain site", testBot + " https://example.com/", 503, "unavailable", "⚠️ Сервис проверок недоступен", false},
+		{"host:port", testBot + " 1.2.3.4:443", 400, "target not understood", "🤔 Не понял", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := newBotH(t)
+			h.hub.set(func(h *botHub) { h.detect = func(string) (int, string) { return botFail(c.status, c.msg) } })
+			m := h.say(botAlice, c.text, nil)
+			got := h.tg.all()
+			if !c.deleted {
+				botWant(t, got, "sendRichMessage")
+				botWantSent(t, got[0], m.ID, c.want)
+				return
+			}
+			botWant(t, got, "deleteMessage", "sendRichMessage")
+			if int(botInt(got[0].Body["message_id"])) != m.ID {
+				t.Errorf("deleted %v, want %d", got[0].Body["message_id"], m.ID)
+			}
+			botWantSent(t, got[1], 0, c.want)
+		})
+	}
 }
 
 func TestRateLimitedReply(t *testing.T) {
@@ -1242,7 +1305,49 @@ func TestDeleteRightsNoticeOnce(t *testing.T) {
 			got = h.tg.since(n)
 			botWant(t, got, "deleteMessage", "sendRichMessage")
 			botWantSent(t, got[1], m.ID, pickerTitle)
+
+			// The notice is for the admins: it stays.
+			notice := h.tg.all()[1].ID
+			h.clk.Advance(2 * errorTTL)
+			for _, c := range h.tg.all() {
+				if c.Method == "deleteMessage" && int(botInt(c.Body["message_id"])) == notice {
+					t.Error("the delete-rights notice was deleted")
+				}
+			}
 		})
+	}
+}
+
+// TestDeleteRightsNoticeAfterFailedSend: a notice that could not be sent
+// does not count as shown.
+func TestDeleteRightsNoticeAfterFailedSend(t *testing.T) {
+	h := newBotH(t)
+	sends := 0
+	h.tg.setFail(func(method string, body map[string]any) (int, string) {
+		switch method {
+		case "deleteMessage":
+			return tgFail(400, "Bad Request: not enough rights to delete a message")
+		case "sendRichMessage":
+			rm, _ := body["rich_message"].(map[string]any)
+			if html, _ := rm["html"].(string); strings.Contains(html, "🔐") {
+				if sends++; sends == 1 {
+					return tgFail(500, "Internal Server Error")
+				}
+			}
+		}
+		return 0, ""
+	})
+	h.say(botAlice, testBot+" "+vlessR, nil)
+	h.say(botAlice, testBot+" "+vlessWS, nil)
+	h.say(botAlice, testBot+" "+trojanG, nil)
+	notices := 0
+	for _, c := range h.tg.all() {
+		if strings.Contains(botHTML(c), "🔐") {
+			notices++
+		}
+	}
+	if notices != 2 { // the failed one, then the shown one, then no more
+		t.Errorf("%d notice sends, want 2", notices)
 	}
 }
 
@@ -1316,7 +1421,6 @@ func TestEditsThrottled(t *testing.T) {
 	// pass and then shows the newest state, not the first one.
 	for i := range 5 {
 		step <- i
-		time.Sleep(20 * time.Millisecond)
 	}
 	h.waitFor("5 lines in the waiting edit", func() bool { return strings.Count(pending(), " мс") == 5 })
 	if got := h.tg.since(n); len(got) != 2 {
@@ -1325,7 +1429,6 @@ func TestEditsThrottled(t *testing.T) {
 	h.clk.Advance(time.Second)
 	for i := 5; i < 10; i++ {
 		step <- i
-		time.Sleep(20 * time.Millisecond)
 	}
 	close(step)
 	h.settle()
@@ -1524,9 +1627,10 @@ func TestRunNotSwept(t *testing.T) {
 func TestEditorNewestWins(t *testing.T) {
 	h := newBotH(t)
 	e := newEditor(h.b, Ref{Chat: botChat, ID: 600, Rich: true})
-	// The card was just sent: both states wait, and only the newer goes out.
-	first := e.push(Card{Rich: "<p>1</p>"}, nil)
-	second := e.push(Card{Rich: "<p>2</p>"}, nil)
+	// The card was just sent: throttled states wait, and only the newest
+	// goes out.
+	first := e.push(1, false, Card{Rich: "<p>1</p>"}, nil)
+	second := e.push(2, false, Card{Rich: "<p>2</p>"}, nil)
 	select {
 	case <-first:
 		t.Fatal("a state was sent within the first second")
@@ -1544,11 +1648,296 @@ func TestEditorNewestWins(t *testing.T) {
 	botWant(t, got, "editMessageText")
 	botWantEdit(t, got[0], 600, "", "<p>2</p>")
 
+	// An urgent state goes out at once, pace or not.
+	<-e.push(3, true, Card{Rich: "<p>3</p>"}, nil)
+	botWant(t, h.tg.all(), "editMessageText", "editMessageText")
+	// A state older than one already shown is dropped.
+	<-e.push(2, true, Card{Rich: "<p>old</p>"}, nil)
+	botWant(t, h.tg.all(), "editMessageText", "editMessageText")
+
 	// A closed editor (the card was deleted) sends nothing.
 	e.close()
 	h.clk.Advance(editEvery)
-	<-e.push(Card{Rich: "<p>3</p>"}, nil)
-	if n := h.tg.count(); n != 1 {
+	<-e.push(4, true, Card{Rich: "<p>4</p>"}, nil)
+	if n := h.tg.count(); n != 2 {
 		t.Errorf("a closed editor sent: %v", botMethods(h.tg.all()))
+	}
+}
+
+// ---- fix round 1 ----
+
+// TestHandleDoesNotBlock: a slow hub must not hold up the poll loop: a press
+// on another picker is answered while detect still hangs.
+func TestHandleDoesNotBlock(t *testing.T) {
+	h := newBotH(t)
+	card := h.pickerFor(botAlice, testBot+" "+vlessR)
+
+	release := make(chan struct{})
+	var once sync.Once
+	t.Cleanup(func() { once.Do(func() { close(release) }) })
+	h.hub.set(func(hub *botHub) {
+		hub.detect = func(string) (int, string) {
+			<-release
+			return 200, botDetectJSON("xray", "vless://…@de1.shadowq.cc:443", true, botEligible)
+		}
+	})
+	returned := make(chan struct{})
+	go func() {
+		h.handleAsync(Update{Message: h.topicMsg(botBob, testBot+" "+vlessWS, nil)})
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Handle waits for detect")
+	}
+	h.waitFor("detect", func() bool { return len(h.hub.all()) == 3 })
+
+	n := h.tg.count()
+	h.handleAsync(Update{Callback: &Callback{ID: "cbfast", Data: "p:pk1:t:0", From: botAlice,
+		Message: &Message{ID: card, Thread: botThread, Chat: Chat{ID: botChat}}}})
+	// Handle returned with the press answered; detect still hangs.
+	got := h.tg.since(n)
+	if len(got) == 0 || got[0].Method != "answerCallbackQuery" {
+		t.Fatalf("the press was not answered at once: %v", botMethods(got))
+	}
+	h.waitFor("the toggle's edit", func() bool { return len(h.tg.since(n)) == 2 })
+	botWantEdit(t, h.tg.since(n)[1], card, "🇷🇺 Россия=p:pk1:n\n✅ МТС=p:pk1:t:0 | Ростелеком=p:pk1:t:1\n🏠 Хаб=p:pk1:t:2\n"+
+		"☑️ Все=p:pk1:all | ▶️ Проверить · 1=p:pk1:go\n✖️ Отмена=p:pk1:x")
+	if len(h.hub.all()) != 3 {
+		t.Fatalf("hub calls %v before detect was released", h.hub.paths())
+	}
+
+	once.Do(func() { close(release) })
+	h.waitFor("Bob's picker", func() bool { return h.b.tasks.Load() == 0 })
+	calls := h.tg.all()
+	botWantSent(t, calls[len(calls)-1], 0, pickerTitle, "@bob")
+
+	// A slow edit does not hold up the next press either.
+	editGate := make(chan struct{})
+	var gateOnce sync.Once
+	t.Cleanup(func() { gateOnce.Do(func() { close(editGate) }) })
+	h.tg.mu.Lock()
+	h.tg.hold = func(method string) {
+		if method == "editMessageText" {
+			<-editGate
+		}
+	}
+	h.tg.mu.Unlock()
+	n = h.tg.count()
+	pressed := make(chan struct{})
+	go func() {
+		h.handleAsync(Update{Callback: &Callback{ID: "cbslow", Data: "p:pk1:t:1", From: botAlice,
+			Message: &Message{ID: card, Thread: botThread, Chat: Chat{ID: botChat}}}})
+		close(pressed)
+	}()
+	select {
+	case <-pressed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Handle waits for the picker's edit")
+	}
+	if got := h.tg.since(n); len(got) != 1 || got[0].Method != "answerCallbackQuery" {
+		t.Fatalf("calls %v, want the answer only while the edit hangs", botMethods(got))
+	}
+	gateOnce.Do(func() { close(editGate) })
+	h.waitFor("the edit", func() bool { return h.b.tasks.Load() == 0 })
+}
+
+// TestTogglesImmediate: presses edit the picker at once, however fast they
+// come; only the streaming result is paced.
+func TestTogglesImmediate(t *testing.T) {
+	h := newBotH(t)
+	card := h.pickerFor(botAlice, testBot+" "+vlessR)
+	sent := h.clk.Now()
+	n := h.tg.count()
+	h.press(botAlice, card, "p:pk1:t:0") // within a second of the card
+	h.press(botAlice, card, "p:pk1:t:1")
+	h.press(botAlice, card, "p:pk1:all")
+	got := h.tg.since(n)
+	botWant(t, got, "answerCallbackQuery", "editMessageText", "answerCallbackQuery", "editMessageText",
+		"answerCallbackQuery", "editMessageText")
+	for _, c := range got {
+		if !c.At.Equal(sent) {
+			t.Errorf("%s at %v, want at once (%v)", c.Method, c.At, sent)
+		}
+	}
+	if kb := botKB(got[5]); !strings.Contains(kb, "▶️ Проверить · 3") {
+		t.Errorf("last toggle shows\n%s", kb)
+	}
+	// «Проверить» shows the running card at once too.
+	n = h.tg.count()
+	h.press(botAlice, card, "p:pk1:go")
+	h.waitFor("the running card", func() bool { return len(h.tg.since(n)) >= 2 })
+	if c := h.tg.since(n)[1]; c.Method != "editMessageText" || !c.At.Equal(sent) {
+		t.Errorf("running card: %s at %v", c.Method, c.At)
+	}
+	h.settle()
+}
+
+// TestFinalEditRetried: the final card is retried when its edit fails.
+func TestFinalEditRetried(t *testing.T) {
+	cases := []struct {
+		name  string
+		fails int // failed answers to the final edit
+		fail  func() (int, string)
+		edits int // final edits sent
+		delay time.Duration
+	}{
+		{"server error", 1, func() (int, string) { return tgFail(500, "Internal Server Error") }, 2, editEvery},
+		// The client retries a 429 once itself; the editor then waits retry_after.
+		{"too many requests", 2, func() (int, string) {
+			return 429, `{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 5","parameters":{"retry_after":5}}`
+		}, 3, 5 * time.Second},
+		{"gives up after three", 99, func() (int, string) { return tgFail(502, "Bad Gateway") }, 3, editEvery},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			shortRetryUnit(t)
+			h := newBotH(t)
+			var mu sync.Mutex
+			failed := 0
+			h.tg.setFail(func(method string, body map[string]any) (int, string) {
+				mu.Lock()
+				defer mu.Unlock()
+				if method == "editMessageText" && strings.Contains(fmt.Sprint(body["reply_markup"]), "p:pk1:again") && failed < c.fails {
+					failed++
+					return c.fail()
+				}
+				return 0, ""
+			})
+			card := h.pickerFor(botAlice, testBot+" "+vlessR)
+			h.press(botAlice, card, "p:pk1:t:0")
+			n := h.tg.count()
+			h.press(botAlice, card, "p:pk1:go")
+			h.settle()
+			var finals []botCall
+			for _, call := range h.tg.since(n) {
+				if call.Method == "editMessageText" && botKB(call) == botResultKB {
+					finals = append(finals, call)
+				}
+			}
+			if len(finals) != c.edits {
+				t.Fatalf("%d final edits, want %d", len(finals), c.edits)
+			}
+			last := finals[len(finals)-1]
+			if gap := last.At.Sub(finals[len(finals)-2].At); gap < c.delay {
+				t.Errorf("retried after %v, want ≥ %v", gap, c.delay)
+			}
+			// The run is over either way: «Ещё раз» works.
+			n = h.tg.count()
+			h.press(botAlice, card, "p:pk1:again")
+			h.settle()
+			if got := h.tg.since(n); len(got) < 2 || got[1].Method != "editMessageText" {
+				t.Errorf("again after the retries: %v", botMethods(got))
+			}
+		})
+	}
+}
+
+// TestPressesDuringRun: buttons pressed while a check runs (twice «Проверить»,
+// old «Ещё раз» / «Другие точки» / «Отмена») do nothing but answer.
+func TestPressesDuringRun(t *testing.T) {
+	h := newBotH(t)
+	release := make(chan struct{})
+	var once sync.Once
+	t.Cleanup(func() { once.Do(func() { close(release) }) })
+	h.hub.set(func(hub *botHub) {
+		hub.checks = func(w http.ResponseWriter, r *http.Request, ids []string) {
+			botWrite(w, botHeader(ids))
+			select {
+			case <-release:
+				botWrite(w, botUp(ids[0], 9), botDone)
+			case <-r.Context().Done():
+			}
+		}
+	})
+	// The owner may run many checks at once, but not one picker twice.
+	card := h.pickerFor(botOwner, testBot+" "+vlessR)
+	h.press(botOwner, card, "p:pk1:t:0")
+	n := h.tg.count()
+	h.press(botOwner, card, "p:pk1:go")
+	h.waitFor("the running card", func() bool { return len(h.tg.since(n)) == 2 })
+	h.waitFor("the run's /checks", func() bool { return len(h.hub.all()) == 3 })
+	hubN := len(h.hub.all())
+	for _, data := range []string{"p:pk1:go", "p:pk1:again", "p:pk1:more", "p:pk1:x", "p:pk1:t:1", "p:pk1:all"} {
+		m := h.tg.count()
+		h.press(botOwner, card, data)
+		botWantToast(t, h.tg.since(m), "")
+	}
+	if len(h.hub.all()) != hubN {
+		t.Errorf("presses during the run reached the hub: %v", h.hub.paths()[hubN:])
+	}
+	once.Do(func() { close(release) })
+	h.settle()
+	got := h.tg.all()
+	botWantEdit(t, got[len(got)-1], card, botResultKB, "✅ 9 мс")
+}
+
+// TestMoreWithoutPoints: «Другие точки» when no point can run the check any
+// more: a short reply, and the result stays with its buttons.
+func TestMoreWithoutPoints(t *testing.T) {
+	h := newBotH(t)
+	card := h.runToEnd(botAlice, 0)
+	h.hub.set(func(hub *botHub) {
+		hub.locations = func() (int, string) {
+			locs := botLocs()
+			for i := range locs {
+				locs[i].Online = false
+			}
+			b, _ := json.Marshal(map[string]any{"locations": locs})
+			return 200, string(b)
+		}
+	})
+	n := h.tg.count()
+	h.press(botAlice, card, "p:pk1:more")
+	got := h.tg.since(n)
+	botWant(t, got, "answerCallbackQuery", "sendRichMessage")
+	botWantSent(t, got[1], card, "😴 Сейчас нет доступных точек проверки")
+	// Still a result: «Ещё раз» runs.
+	n = h.tg.count()
+	h.press(botAlice, card, "p:pk1:again")
+	h.settle()
+	botWant(t, h.tg.since(n), "answerCallbackQuery", "editMessageText", "editMessageText")
+}
+
+// TestPickerSendFails: the key was deleted but the picker did not go out: the
+// author still hears something.
+func TestPickerSendFails(t *testing.T) {
+	h := newBotH(t)
+	sends := 0
+	h.tg.setFail(func(method string, _ map[string]any) (int, string) {
+		if method == "sendRichMessage" {
+			if sends++; sends == 1 {
+				return tgFail(500, "Internal Server Error")
+			}
+		}
+		return 0, ""
+	})
+	h.say(botAlice, testBot+" "+vlessR, nil)
+	got := h.tg.all()
+	botWant(t, got, "deleteMessage", "sendRichMessage", "sendRichMessage")
+	botWantSent(t, got[2], 0, "⚠️ Сервис проверок недоступен")
+}
+
+// TestUnauthorizedRunLogged: a 401 on /checks is logged as an error (the
+// token needs a look) and answered as the service being down.
+func TestUnauthorizedRunLogged(t *testing.T) {
+	h := newBotH(t)
+	h.hub.set(func(hub *botHub) {
+		hub.checks = func(w http.ResponseWriter, _ *http.Request, _ []string) {
+			w.WriteHeader(401)
+			io.WriteString(w, `{"error":"unauthorized"}`)
+		}
+	})
+	card := h.pickerFor(botAlice, testBot+" "+vlessR)
+	h.press(botAlice, card, "p:pk1:t:0")
+	n := h.tg.count()
+	h.press(botAlice, card, "p:pk1:go")
+	h.settle()
+	got := h.tg.since(n)
+	botWant(t, got, "answerCallbackQuery", "editMessageText", "sendRichMessage", "editMessageText")
+	botWantSent(t, got[2], card, "⚠️ Сервис проверок недоступен")
+	if logs := h.logs.String(); !strings.Contains(logs, "level=ERROR") {
+		t.Errorf("a 401 on /checks is not logged as an error:\n%s", logs)
 	}
 }

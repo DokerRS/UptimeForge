@@ -2,20 +2,25 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"net/http"
 	"slices"
 	"sync"
 	"time"
 )
 
-// A run streams /checks into the picker's message, and the editor keeps the
-// edits of one card within Telegram's pace.
+// A run streams /checks into the picker's message; the editor sends a card's
+// edits one at a time, in order, and paces the streaming ones.
 
 const (
-	// editEvery: at most one edit of a card per this long.
+	// editEvery: at most one streaming edit of a card per this long.
 	editEvery = time.Second
 	// maxRun bounds a run whose stream never ends.
 	maxRun = 5 * time.Minute
+	// editTries: a failed edit that is the card's newest state is sent this
+	// many times in all, so the final result is not lost to a hiccup.
+	editTries = 3
 )
 
 func (p *Picker) clone() *Picker {
@@ -41,32 +46,33 @@ func (p *Picker) pickedIDs() []string {
 // or ctx ends; if the hub refused the run before any answer (429, refused
 // address, hub down), the picker comes back with a short reply.
 func (b *Bot) run(ctx context.Context, lg *slog.Logger, s *session, p *Picker) {
-	defer b.runs.Done()
+	defer b.work.Done()
 	ctx, cancel := context.WithTimeout(ctx, maxRun)
 	defer cancel()
 
 	ids := p.pickedIDs()
 	lines := make(map[string]Line, len(ids))
 	card, kb := ResultCard(p, lines, false, b.clock())
-	s.ed.push(card, kb)
+	s.ed.push(b.nextSeq(), true, card, kb) // the answer to «Проверить»: at once
 	got := 0
 	done, err := b.api.Check(ctx, p.Target.APITarget(), ids, func(l Line) {
 		lines[l.Location] = l
 		got++
 		card, kb := ResultCard(p, lines, false, b.clock())
-		s.ed.push(card, kb)
+		s.ed.push(b.nextSeq(), false, card, kb)
 	})
 
 	if err != nil && got == 0 && ctx.Err() == nil {
 		kind, n := errKind(err)
-		lg.Warn("checkbot: run refused", "outcome", kindNames[kind], "err", safeErr(err))
-		// The reply first, then the picker, then the phase: whoever sees the
-		// run over sees all of it done.
+		logAPIError(lg, "checks", kind, err)
+		// The reply, then the picker back on the card, then the phase:
+		// whoever sees the run over sees all of it done.
 		b.fail(ctx, lg, kind, n, s.replyTo)
 		b.mu.Lock()
 		card, kb := PickerCard(s.p)
+		seq := b.nextSeq()
 		b.mu.Unlock()
-		s.ed.push(card, kb)
+		<-s.ed.push(seq, true, card, kb)
 		b.mu.Lock()
 		s.phase = phasePicking
 		s.touched = b.clock()
@@ -84,7 +90,7 @@ func (b *Bot) run(ctx context.Context, lg *slog.Logger, s *session, p *Picker) {
 	}
 	card, kb = ResultCard(p, lines, true, b.clock())
 	// Wait for the final card, so the run counts as going until it shows.
-	<-s.ed.push(card, kb)
+	<-s.ed.push(b.nextSeq(), false, card, kb)
 	b.mu.Lock()
 	s.phase = phaseDone
 	s.touched = b.clock()
@@ -105,44 +111,55 @@ func (b *Bot) release(uid int64) {
 	}
 }
 
-// editor sends the edits of one card one at a time, at most one per
-// editEvery. A state pushed while an edit waits replaces the waiting one, so
-// what goes out is always the newest, and the last state pushed always goes
-// out.
+// editor sends the edits of one card one at a time. Each state carries a
+// number from Bot.nextSeq: a state older than one already queued or sent is
+// dropped, so states pushed from different goroutines cannot show out of
+// order. An urgent state (the answer to a press) goes out as soon as the
+// edit before it is done; a streaming one waits for editEvery since the last
+// edit, and a newer state replaces the one waiting, so the newest is what
+// goes out and the last one pushed always does.
 type editor struct {
 	b   *Bot
 	ref Ref
 
-	mu      sync.Mutex
-	next    *edit     // the state waiting to be sent
-	last    time.Time // when the last edit (or the card itself) went out
-	busy    bool      // a flush is sending
-	waiting bool      // a timer will flush
-	closed  bool      // the card is gone
+	mu        sync.Mutex
+	next      *edit     // the state waiting to be sent
+	seq       uint64    // the newest state queued or sent
+	last      time.Time // when the last edit (or the card itself) went out
+	notBefore time.Time // Telegram asked to wait until then
+	busy      bool      // a flush is sending
+	waiting   bool      // a timer will look at next
+	closed    bool      // the card is gone
 }
 
 type edit struct {
 	card    Card
 	kb      *Keyboard
-	waiters []chan struct{} // closed once this state (or a newer one) was sent
+	urgent  bool
+	tries   int
+	waiters []chan struct{} // closed once this state (or a newer one) was sent, or given up
 }
 
-// newEditor: the card was just sent, which counts as its first edit.
+// newEditor: the card was just sent, which counts as its last edit.
 func newEditor(b *Bot, ref Ref) *editor { return &editor{b: b, ref: ref, last: b.clock()} }
 
-// push queues a state of the card. The channel closes once it, or a state
-// pushed after it, has been sent (or failed to be).
-func (e *editor) push(card Card, kb *Keyboard) <-chan struct{} {
+// push queues state seq of the card. The channel closes once it, or a state
+// pushed after it, has been sent or given up on.
+func (e *editor) push(seq uint64, urgent bool, card Card, kb *Keyboard) <-chan struct{} {
 	ch := make(chan struct{})
 	e.mu.Lock()
-	if e.closed {
+	if e.closed || seq <= e.seq {
 		e.mu.Unlock()
 		close(ch)
 		return ch
 	}
-	ed := &edit{card: card, kb: kb, waiters: []chan struct{}{ch}}
+	e.seq = seq
+	ed := &edit{card: card, kb: kb, urgent: urgent, waiters: []chan struct{}{ch}}
 	if e.next != nil {
+		// What waited is not sent: its waiters wait for this one instead,
+		// and an urgent wait stays urgent.
 		ed.waiters = append(e.next.waiters, ch)
+		ed.urgent = ed.urgent || e.next.urgent
 	}
 	e.next = ed
 	start := e.schedule()
@@ -157,12 +174,19 @@ func (e *editor) push(card Card, kb *Keyboard) <-chan struct{} {
 // caller flushes now; else a timer is set, or a flush or timer already
 // covers it.
 func (e *editor) schedule() bool {
-	if e.busy || e.waiting || e.next == nil {
+	if e.busy || e.next == nil {
 		return false
 	}
-	if wait := e.last.Add(editEvery).Sub(e.b.clock()); wait > 0 {
-		e.waiting = true
-		e.b.after(wait, e.fire)
+	now := e.b.clock()
+	wait := e.notBefore.Sub(now)
+	if !e.next.urgent {
+		wait = max(wait, e.last.Add(editEvery).Sub(now))
+	}
+	if wait > 0 {
+		if !e.waiting {
+			e.waiting = true
+			e.b.after(wait, e.fire)
+		}
 		return false
 	}
 	e.busy = true
@@ -179,8 +203,8 @@ func (e *editor) fire() {
 	}
 }
 
-// flush sends e.next until nothing is waiting or the pace says wait. Edits
-// use their own ctx: the final state must show even when the process stops.
+// flush sends e.next until nothing is due. Edits use their own ctx: the
+// final state must show even when the process stops.
 func (e *editor) flush() {
 	for {
 		e.mu.Lock()
@@ -197,19 +221,47 @@ func (e *editor) flush() {
 		e.last = e.b.clock()
 		e.mu.Unlock()
 
-		if err := e.b.tg.EditCard(context.Background(), e.ref, ed.card, ed.kb); err != nil {
-			e.b.log.Warn("checkbot: card not edited", "chat", e.ref.Chat, "msg", e.ref.ID, "err", err)
-		}
-		ed.done()
+		err := e.b.tg.EditCard(context.Background(), e.ref, ed.card, ed.kb)
 
 		e.mu.Lock()
 		e.busy = false
+		retry := err != nil && e.next == nil && !e.closed && ed.tries+1 < editTries && retryable(err)
+		if retry {
+			// Still the newest state: send it again once Telegram allows.
+			ed.tries++
+			ed.urgent = false
+			e.notBefore = e.b.clock().Add(retryDelay(err))
+			e.next = ed
+		}
 		start := e.schedule()
 		e.mu.Unlock()
+		if err != nil {
+			e.b.log.Warn("checkbot: card not edited", "chat", e.ref.Chat, "msg", e.ref.ID, "retry", retry, "err", err)
+		}
+		if !retry {
+			ed.done()
+		}
 		if !start {
 			return
 		}
 	}
+}
+
+// retryable: Telegram was busy or failed, or the network did; a refusal of
+// the edit itself (400, 403) would fail again.
+func retryable(err error) bool {
+	if te := asTG(err); te != nil {
+		return te.Code == http.StatusTooManyRequests || te.Code >= 500
+	}
+	return !errors.Is(err, context.Canceled)
+}
+
+// retryDelay is Telegram's retry_after, else editEvery.
+func retryDelay(err error) time.Duration {
+	if te := asTG(err); te != nil && te.RetryAfter > 0 {
+		return time.Duration(te.RetryAfter) * time.Second
+	}
+	return editEvery
 }
 
 // close drops what waits: the card was deleted.
