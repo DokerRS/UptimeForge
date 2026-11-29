@@ -260,6 +260,11 @@ func (a *App) Settings() Settings {
 		w.Secret = mask(w.Secret)
 		cfg.Webhook = &w
 	}
+	if cfg.StatusRelay != nil {
+		r := *cfg.StatusRelay
+		r.Secret = mask(r.Secret)
+		cfg.StatusRelay = &r
+	}
 	cfg.Heartbeat.URL = maskURLPath(cfg.Heartbeat.URL)
 	return Settings{Config: cfg, Managed: a.managed.sections}
 }
@@ -414,6 +419,16 @@ func keepSettingsSecrets(in *hub.Config, old hub.Config) error {
 			return err
 		}
 	}
+	if r := in.StatusRelay; r != nil {
+		var o hub.StatusRelay
+		if old.StatusRelay != nil {
+			o = *old.StatusRelay
+		}
+		var err error
+		if r.Secret, err = keepSecret("status relay secret", r.Secret, o.Secret, sameURL(r.URL, o.URL)); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -447,6 +462,9 @@ func (a *App) SaveSettings(ctx context.Context, in hub.Config) error {
 	}
 	if a.managed.sections[SectionRemnawave] {
 		in.Remnawave = old.Remnawave
+	}
+	if a.managed.sections[SectionStatusRelay] {
+		in.StatusRelay = old.StatusRelay
 	}
 	// Masked secrets are restored against what is running now (for pinned
 	// sections that is the config file's copy).
