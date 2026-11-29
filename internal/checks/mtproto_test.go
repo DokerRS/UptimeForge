@@ -178,15 +178,21 @@ mtproto:
 	}
 }
 
-// fakeDC is a Telegram DC that only knows req_pq_multi.
+// fakeDC is a Telegram DC: req_pq_multi, the auth key exchange and an
+// encrypted ping (see mtsession_test.go).
 type fakeDC struct {
 	addr string
-	mode string       // "", "badnonce" or "error"
+	// "", "badnonce" or "error" (resPQ); "dhfail", "unknownfp", "noping",
+	// "badsalt", "badclock" (the session).
+	mode string
 	dead map[int]bool // DCs that answer with a transport error
 
 	mu     sync.Mutex
 	hellos []dcHello
 	errs   []error
+	keys   map[string]*dcKey // auth keys made, by key id
+	dhs    int               // auth keys made
+	pings  int               // pongs sent
 }
 
 type dcHello struct {
@@ -248,6 +254,17 @@ func (d *fakeDC) serve(c net.Conn) {
 	d.mu.Unlock()
 
 	r, w := cipher.StreamReader{S: dec, R: c}, cipher.StreamWriter{S: enc, W: c}
+	st := &dcConn{dc: h.dc}
+	pad := 0
+	if h.tag == tagPadded {
+		pad = 7
+	}
+	write := func(resp []byte) error {
+		out := binary.LittleEndian.AppendUint32(nil, uint32(len(resp)+pad))
+		out = append(append(out, resp...), make([]byte, pad)...)
+		_, err := w.Write(out)
+		return err
+	}
 	for {
 		var hdr [4]byte
 		if _, err := io.ReadFull(r, hdr[:]); err != nil {
@@ -261,6 +278,20 @@ func (d *fakeDC) serve(c net.Conn) {
 		pkt := make([]byte, n)
 		if _, err := io.ReadFull(r, pkt); err != nil {
 			return
+		}
+		if len(pkt) >= 24 && (binary.LittleEndian.Uint64(pkt) != 0 || binary.LittleEndian.Uint32(pkt[20:]) != ctorReqPQMulti) {
+			resp, err := d.session(st, pkt)
+			if err != nil {
+				d.fail(err)
+				return
+			}
+			if resp == nil {
+				continue
+			}
+			if write(resp) != nil || len(resp) == 4 {
+				return
+			}
+			continue
 		}
 		nonce, err := parseReqPQMulti(pkt, h.tag == tagPadded)
 		if err != nil {
@@ -279,15 +310,14 @@ func (d *fakeDC) serve(c net.Conn) {
 			nonce[0] ^= 1
 			fallthrough
 		default:
-			resp = resPQ(nonce)
+			fp := testRSA().fp
+			if d.mode == "unknownfp" {
+				fp ^= 1
+			}
+			resp = resPQ(nonce, fp)
+			st.nonce, st.serverNonce = nonce, resp[20+4+16:20+4+32]
 		}
-		pad := 0
-		if h.tag == tagPadded {
-			pad = 7
-		}
-		out := binary.LittleEndian.AppendUint32(nil, uint32(len(resp)+pad))
-		out = append(append(out, resp...), make([]byte, pad)...)
-		if _, err := w.Write(out); err != nil {
+		if write(resp) != nil {
 			return
 		}
 	}
@@ -315,7 +345,7 @@ func parseReqPQMulti(p []byte, padded bool) ([]byte, error) {
 
 // resPQ answers like a DC: nonce, server_nonce, pq as a TL string and one
 // key fingerprint.
-func resPQ(nonce []byte) []byte {
+func resPQ(nonce []byte, fp uint64) []byte {
 	body := binary.LittleEndian.AppendUint32(nil, 0x05162463)
 	body = append(body, nonce...)
 	body = append(body, make([]byte, 16)...)
@@ -323,7 +353,7 @@ func resPQ(nonce []byte) []byte {
 	body = append(body, 8, 0x17, 0xed, 0x48, 0x94, 0x1a, 0x08, 0xf9, 0x81, 0, 0, 0)
 	body = binary.LittleEndian.AppendUint32(body, 0x1cb5c415)
 	body = binary.LittleEndian.AppendUint32(body, 1)
-	body = binary.LittleEndian.AppendUint64(body, 0xc3b42b026ce86b21)
+	body = binary.LittleEndian.AppendUint64(body, fp)
 	msg := make([]byte, 8, 20+len(body))
 	msg = binary.LittleEndian.AppendUint64(msg, uint64(time.Now().Unix())<<32|1)
 	msg = binary.LittleEndian.AppendUint32(msg, uint32(len(body)))
@@ -496,7 +526,10 @@ func expectUp(t *testing.T, r Result, typ string, dc int) {
 	// Presence only: on loopback with a coarse clock (Windows) both can read 0.
 	_, hasConnect := r.Phases["connect"]
 	_, hasRTT := r.Phases["rtt"]
-	if r.Info["secret_type"] != typ || r.Info["dc"] != fmt.Sprint(dc) || !hasConnect || !hasRTT || hasTLS != (typ == secretFakeTLS) {
+	_, hasPing := r.Phases["ping"]
+	_, hasAuth := r.Phases["auth"]
+	session := r.Info["session"] == "kept" && !hasAuth || r.Info["session"] == "new" && hasAuth
+	if r.Info["secret_type"] != typ || r.Info["dc"] != fmt.Sprint(dc) || !hasConnect || !hasRTT || !hasPing || !session || hasTLS != (typ == secretFakeTLS) {
 		t.Fatalf("unexpected result %+v", r)
 	}
 }
