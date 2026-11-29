@@ -105,6 +105,13 @@ type membership struct {
 	at time.Time
 }
 
+// lookup is a getChatMember going; ok and err are set before done closes.
+type lookup struct {
+	done chan struct{}
+	ok   bool
+	err  error
+}
+
 type Bot struct {
 	cfg   Config
 	api   *API
@@ -127,7 +134,8 @@ type Bot struct {
 	rightsAt time.Time     // when the bot's delete right was last asked (zero: never)
 	rightsOK bool          // ... and the answer
 	members  map[int64]membership
-	locked   map[int64]time.Time // non-members last told "🔒"
+	locked   map[int64]time.Time  // non-members last told "🔒"
+	lookups  map[int64]*lookup    // membership lookups going, per person
 	refs     map[string]inlineRef // inline mode: what a posted reference stands for
 	refOrder []string             // ... oldest first
 
@@ -157,6 +165,7 @@ func New(cfg Config, api *API, tg *TG, clock func() time.Time) *Bot {
 		running:  make(map[int64]int),
 		members:  make(map[int64]membership),
 		locked:   make(map[int64]time.Time),
+		lookups:  make(map[int64]*lookup),
 		hostPair: cfg.HostParallel,
 	}
 	if b.hostPair != 1 {
@@ -285,8 +294,28 @@ func (b *Bot) member(ctx context.Context, uid int64) (bool, error) {
 		b.mu.Unlock()
 		return a.ok, nil
 	}
+	// One lookup per person at a time: inline queries come per keystroke.
+	if c := b.lookups[uid]; c != nil {
+		b.mu.Unlock()
+		select {
+		case <-c.done:
+			return c.ok, c.err
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+	}
+	c := &lookup{done: make(chan struct{}), err: errors.New("checkbot: membership lookup failed")}
+	b.lookups[uid] = c
 	b.mu.Unlock()
+	// Whatever happens (a panic too), the waiting ones are let go.
+	defer close(c.done)
+	defer func() {
+		b.mu.Lock()
+		delete(b.lookups, uid)
+		b.mu.Unlock()
+	}()
 	ok, err := b.tg.Member(ctx, b.cfg.Chat, uid)
+	c.ok, c.err = ok, err
 	if err != nil {
 		return false, err
 	}
@@ -433,20 +462,30 @@ func (b *Bot) onMessage(ctx context.Context, upd int, m *Message) {
 	src := m // the message with the target
 	var t Target
 	ok, inline := false, false
-	if ref, has := b.refIn(m, text); has {
+	inRef, hasRef := b.refIn(m, text)
+	if hasRef {
 		// Posted from inline mode: the target was kept when the query was
 		// answered, and the key never appeared in the chat.
-		if t, ok = b.takeRef(ref, author.ID); !ok {
-			lg.Info("checkbot: inline reference unknown", "outcome", "ref_unknown")
-			b.fail(ctx, lg, ErrNotUnderstood, 0, to)
-			return
-		}
-		inline = true
-	} else if viaSelf(b, m) {
-		// The inline hint or refusal, posted: the bot's own text.
-		lg.Debug("inline message without a reference, ignored")
+		t, inline = b.takeRef(inRef, author.ID)
+		ok = inline
+	}
+	switch {
+	case inline:
+	case hasRef && viaSelf(b, m):
+		// Someone else's, unknown or expired. Typed text that only looks
+		// like an inline message is read as any other below.
+		lg.Info("checkbot: inline reference unknown", "outcome", "ref_unknown")
+		b.fail(ctx, lg, ErrNotUnderstood, 0, to)
 		return
-	} else {
+	case viaSelf(b, m):
+		// The inline hint or refusal, posted: the bot's own text. In the
+		// group it goes after a minute like any reply.
+		lg.Debug("inline message without a reference, ignored")
+		if !pl.dm {
+			b.after(groupTTL, func() { b.deleteLater("inline_echo", pl.chat, m.ID) })
+		}
+		return
+	default:
 		t, ok = Extract(text, ents)
 		if !ok && m.ReplyTo != nil && !b.isSelf(m.ReplyTo.From) {
 			rt, re := content(m.ReplyTo)
@@ -956,6 +995,7 @@ func (b *Bot) Sweep(now time.Time) {
 	func() {
 		b.mu.Lock()
 		defer b.mu.Unlock()
+		b.pruneRefs(now, maxRefs)
 		for id, s := range b.sessions {
 			switch {
 			case s.phase == phasePicking && now.Sub(s.touched) >= pickerTTL:

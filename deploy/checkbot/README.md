@@ -37,7 +37,8 @@ Telegram-бот проверяет прокси, ключ, сайт или хо�
 сайта — хост и путь без логина и токенов). Выбор карточки отправляет короткое
 сообщение `🔎 @бот проверка VLESS · host:443 · #Ab12Cd34`; бот принимает его
 только в своей теме группы или в личке, берёт ключ из памяти (ссылка живёт
-10 минут и только для того, кто её получил) и показывает выбор точек. Ключ в
+10 минут и только для того, кто её получил; у каждого не больше 5 живых
+ссылок) и показывает выбор точек. Ключ в
 чат не попадает, удалять нечего. Не-участникам — пустой ответ с кнопкой
 «🔒 Только для участников чата». Telegram обрезает inline-запрос до 256
 символов: ключ, который упирается в этот предел (без `#имени` после него),
@@ -138,7 +139,8 @@ saying what will be checked (never the key: the protocol and host:port, for a
 site its host and path without logins or tokens). Choosing it posts a short
 message `🔎 @bot проверка VLESS · host:443 · #Ab12Cd34`; the bot acts on it
 only in its topic or in the person's private chat, takes the key from memory
-(a reference lives 10 minutes and only for whoever got it) and shows the
+(a reference lives 10 minutes and only for whoever got it; at most 5 live
+references per person) and shows the
 point picker. The key never reaches the chat, so there is nothing to delete.
 Non-members get no results and a "🔒 Только для участников чата" button.
 Telegram cuts inline queries at 256 characters: a key that runs into that

@@ -49,10 +49,16 @@ func randomRef() string {
 	return string(b[:])
 }
 
-var refRe = regexp.MustCompile(`#([A-Za-z0-9]{8})(?:$|[^A-Za-z0-9_])`)
+// refRe: the reference is the tail of the posted text ("… · #k7Qm2xV9"), so
+// a hashtag in the label before it is never taken for it.
+var refRe = regexp.MustCompile(`· #([A-Za-z0-9]{8})\s*$`)
+
+// maxUserRefs: references kept per person, so one member typing (every
+// keystroke is a query) cannot crowd the others' out.
+const maxUserRefs = 5
 
 // refIn finds the reference of a message posted from the bot's inline mode
-// (sent via the bot, or in its form: "🔎 @bot …").
+// (sent via the bot, or in its form: "🔎 @bot … · #ref").
 func (b *Bot) refIn(m *Message, text string) (string, bool) {
 	if !viaSelf(b, m) && !strings.HasPrefix(text, inlinePrefix+"@") {
 		return "", false
@@ -64,34 +70,71 @@ func (b *Bot) refIn(m *Message, text string) (string, bool) {
 	return mm[1], true
 }
 
-// storeRef keeps t for uid under a new reference.
+// storeRef keeps t for uid under a new reference: expired ones and the
+// oldest beyond maxRefs go first, and uid's own oldest beyond maxUserRefs.
 func (b *Bot) storeRef(uid int64, t Target) string {
-	ref := b.newRef()
 	now := b.clock()
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	for len(b.refOrder) > 0 {
-		old := b.refOrder[0]
-		if r, ok := b.refs[old]; ok && len(b.refOrder) < maxRefs && now.Sub(r.at) < inlineTTL {
+	b.pruneRefs(now, maxRefs-1)
+	var mine []string
+	for _, r := range b.refOrder {
+		if b.refs[r].user == uid {
+			mine = append(mine, r)
+		}
+	}
+	for len(mine) >= maxUserRefs {
+		b.dropRef(mine[0])
+		mine = mine[1:]
+	}
+	ref := b.newRef()
+	for tries := 0; tries < 8; tries++ { // a live reference is never replaced
+		if _, taken := b.refs[ref]; !taken {
 			break
 		}
-		delete(b.refs, old)
-		b.refOrder = b.refOrder[1:]
+		ref = b.newRef()
 	}
-	if _, taken := b.refs[ref]; !taken {
-		b.refOrder = append(b.refOrder, ref)
+	if _, taken := b.refs[ref]; taken {
+		b.dropRef(ref) // eight collisions in a row: the generator is broken
 	}
+	b.refOrder = append(b.refOrder, ref)
 	b.refs[ref] = inlineRef{user: uid, target: t, at: now}
 	return ref
 }
 
-// takeRef is the target ref stands for, if it is uid's and not expired.
+// pruneRefs drops expired references and the oldest beyond keep. Called
+// with b.mu held. The order is by time, so expired ones are at its front.
+func (b *Bot) pruneRefs(now time.Time, keep int) {
+	for len(b.refOrder) > 0 {
+		r, ok := b.refs[b.refOrder[0]]
+		if ok && len(b.refOrder) <= keep && now.Sub(r.at) < inlineTTL {
+			return
+		}
+		delete(b.refs, b.refOrder[0])
+		b.refOrder = b.refOrder[1:]
+	}
+}
+
+// dropRef forgets ref. Called with b.mu held.
+func (b *Bot) dropRef(ref string) {
+	delete(b.refs, ref)
+	if i := slices.Index(b.refOrder, ref); i >= 0 {
+		b.refOrder = slices.Delete(b.refOrder, i, i+1)
+	}
+}
+
+// takeRef is the target ref stands for, if it is uid's and not expired; an
+// expired one is forgotten.
 func (b *Bot) takeRef(ref string, uid int64) (Target, bool) {
 	now := b.clock()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	r, ok := b.refs[ref]
-	if !ok || r.user != uid || now.Sub(r.at) >= inlineTTL {
+	if ok && now.Sub(r.at) >= inlineTTL {
+		b.dropRef(ref)
+		return Target{}, false
+	}
+	if !ok || r.user != uid {
 		return Target{}, false
 	}
 	return r.target, true
@@ -116,7 +159,7 @@ func (b *Bot) onInline(ctx context.Context, upd int, q *InlineQuery) {
 			lg.Warn("checkbot: inline query not answered", "outcome", outcome, "err", err)
 			return
 		}
-		lg.Info("checkbot: inline answered", "outcome", outcome)
+		lg.Debug("checkbot: inline answered", "outcome", outcome) // one per keystroke
 	}
 	ok, err := b.member(ctx, q.From.ID)
 	switch {
@@ -158,7 +201,9 @@ func (b *Bot) onInline(ctx context.Context, upd int, q *InlineQuery) {
 	}
 	title, desc, label := inlineLabels(t)
 	ref := b.storeRef(q.From.ID, t)
-	text := inlinePrefix + "@" + esc(b.cfg.Username) + " проверка " + esc(label) + " · #" + ref
+	// No "#" in the label (a decoded %23 in a path): the reference is the
+	// only hashtag of the text.
+	text := inlinePrefix + "@" + esc(b.cfg.Username) + " проверка " + esc(strings.ReplaceAll(label, "#", "")) + " · #" + ref
 	answer("inline_target", []InlineArticle{{ID: ref, Title: title, Description: desc, Text: text}}, nil)
 }
 
