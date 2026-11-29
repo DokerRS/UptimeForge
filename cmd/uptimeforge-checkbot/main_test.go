@@ -40,7 +40,7 @@ func TestConfigFromEnv(t *testing.T) {
 	}
 	if c.TGToken != "tok-secret" || c.APIToken != "api-secret" || c.Chat != -1003820944879 ||
 		c.Thread != 5 || c.TZName != "Europe/Moscow" || len(c.Admins) != 0 || c.APIURL != "http://hub:8080" ||
-		c.HubLabel != "🏠 Хаб" {
+		c.HubLabel != "🏠 Хаб" || c.HostParallel != 2 {
 		t.Fatalf("defaults: %+v", c)
 	}
 
@@ -49,12 +49,13 @@ func TestConfigFromEnv(t *testing.T) {
 	e["TG_ADMIN_IDS"] = "1, 22 ,,333"
 	e["TZ_NAME"] = "Asia/Tbilisi"
 	e["HUB_LABEL"] = "  🇷🇺   Подмосковье "
+	e["HOST_PARALLEL"] = " 1 "
 	c, err = configFromEnv(envMap(e), fileMap(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if c.Thread != 8611 || !c.Admins[1] || !c.Admins[22] || !c.Admins[333] || len(c.Admins) != 3 || c.TZName != "Asia/Tbilisi" ||
-		c.HubLabel != "🇷🇺 Подмосковье" {
+		c.HubLabel != "🇷🇺 Подмосковье" || c.HostParallel != 1 {
 		t.Fatalf("parsed: %+v", c)
 	}
 
@@ -91,6 +92,9 @@ func TestConfigFromEnvErrors(t *testing.T) {
 		{"bad admins", "", map[string]string{"TG_ADMIN_IDS": "1,x-secret"}, nil, "TG_ADMIN_IDS"},
 		{"missing file", "TG_BOT_TOKEN", map[string]string{"TG_BOT_TOKEN_FILE": "/nope"}, nil, "TG_BOT_TOKEN_FILE"},
 		{"empty file", "UF_API_TOKEN", map[string]string{"UF_API_TOKEN_FILE": "/e"}, map[string]string{"/e": " \n"}, "UF_API_TOKEN_FILE"},
+		{"host parallel 3", "", map[string]string{"HOST_PARALLEL": "3"}, nil, "HOST_PARALLEL"},
+		{"host parallel 0", "", map[string]string{"HOST_PARALLEL": "0"}, nil, "HOST_PARALLEL"},
+		{"host parallel word", "", map[string]string{"HOST_PARALLEL": "two-secret"}, nil, "HOST_PARALLEL"},
 	}
 	for _, tc := range cases {
 		e := goodEnv()

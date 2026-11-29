@@ -751,19 +751,25 @@ func resultPlain(rows []resultRow, layout int, title, target, stamp string) stri
 
 // HostResult is a host's run so far: one column per check (hostChecks),
 // each with the answers by point id. Skipped: the hub refused that check, so
-// it was not run; Note (HTML) says why.
+// it was not run; Note (HTML) says why. Started: the check was sent;
+// Finished: its stream is over, so a point without an answer will not get
+// one.
 type HostResult struct {
-	Checks  []HostCheck
-	Lines   []map[string]Line
-	Skipped []bool
-	Note    string
+	Checks   []HostCheck
+	Lines    []map[string]Line
+	Skipped  []bool
+	Started  []bool
+	Finished []bool
+	Note     string
 }
 
+func isSet(fs []bool, i int) bool { return i < len(fs) && fs[i] }
+
 // hostCell is one check of one point: ✅ up, ❌ down, ⏳ not answered yet,
-// ⚠️ when the point could not check (or never answered), "—" when the
-// check was not run.
+// ⚠️ when the point could not check or its check ended without its answer,
+// "—" when the check was not run (refused, or the run stopped before it).
 func hostCell(r HostResult, i int, id string, done bool) string {
-	if i < len(r.Skipped) && r.Skipped[i] {
+	if isSet(r.Skipped, i) {
 		return "—"
 	}
 	var l Line
@@ -772,8 +778,12 @@ func hostCell(r HostResult, i int, id string, done bool) string {
 		l, ok = r.Lines[i][id]
 	}
 	switch {
+	case !ok && isSet(r.Finished, i):
+		return "⚠️"
 	case !ok && !done:
 		return "⏳"
+	case !ok && !isSet(r.Started, i):
+		return "—"
 	case !ok:
 		return "⚠️"
 	case l.Status == "up":
@@ -904,7 +914,7 @@ func hostPlain(r HostResult, locs []Location, layout int, done bool, title, stam
 func hostSkippedNote(r HostResult, kind ErrKind, n int) string {
 	var names []string
 	for i, c := range r.Checks {
-		if i < len(r.Skipped) && r.Skipped[i] {
+		if isSet(r.Skipped, i) {
 			names = append(names, esc(c.Name))
 		}
 	}

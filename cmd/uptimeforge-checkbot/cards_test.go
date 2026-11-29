@@ -142,6 +142,7 @@ func cardCases() []cardCase {
 	run := cardHostResult(host4)
 	run.Lines[0] = cardLines(cardUp("p_rt", 12), cardDown("p_mts", "unavailable"))
 	run.Lines[1] = cardLines(cardUp("p_rt", 30))
+	run.Started[0], run.Started[1] = true, true
 	hostRes("host_running", host4, run, false)
 	mixed := cardHostResult(host4)
 	mixed.Lines[0] = cardLines(cardUp("p_rt", 12), cardDown("p_mts", "unavailable"), cardUp("p_hub", 3))
@@ -150,12 +151,17 @@ func cardCases() []cardCase {
 	mixed.Lines[3] = cardLines(cardUp("p_rt", 31), cardUp("p_mts", 40), cardUp("p_hub", 2))
 	mixed.Lines[4] = cardLines(cardUp("p_rt", 60), cardDown("p_mts", "reset"), cardUp("p_hub", 5))
 	mixed.Lines[5] = cardLines(cardDown("p_rt", "refused"), cardUp("p_mts", 41), cardDown("p_hub", "weird_thing"))
+	for i := range mixed.Started {
+		mixed.Started[i], mixed.Finished[i] = true, true
+	}
 	hostRes("host_result", host4, mixed, true) // p_dom never answered
 	part := cardHostResult(cardHostPicker([]Location{cardRT}, "example.com", KindBareHost, "p_rt"))
 	part.Lines[0] = cardLines(cardUp("p_rt", 12))
 	part.Lines[1] = cardLines(cardUp("p_rt", 30))
 	part.Lines[3] = cardLines(cardUp("p_rt", 31))
 	part.Skipped[2], part.Skipped[4] = true, true
+	part.Started = []bool{true, true, true, true, false}
+	part.Finished = []bool{true, true, false, true, false}
 	part.Note = hostSkippedNote(part, ErrRateLimited, 7)
 	hostRes("host_partial", cardHostPicker([]Location{cardRT}, "example.com", KindBareHost, "p_rt"), part, true)
 
@@ -208,7 +214,8 @@ func cardHostPicker(locs []Location, raw string, kind TargetKind, picked ...stri
 // cardHostResult: no answer yet for any of the host's checks.
 func cardHostResult(p *Picker) HostResult {
 	cs := hostChecks(p.Target)
-	r := HostResult{Checks: cs, Lines: make([]map[string]Line, len(cs)), Skipped: make([]bool, len(cs))}
+	r := HostResult{Checks: cs, Lines: make([]map[string]Line, len(cs)), Skipped: make([]bool, len(cs)),
+		Started: make([]bool, len(cs)), Finished: make([]bool, len(cs))}
 	for i := range r.Lines {
 		r.Lines[i] = map[string]Line{}
 	}
@@ -223,6 +230,7 @@ func TestHostCells(t *testing.T) {
 	r.Lines[0] = cardLines(cardUp("p_rt", 12))
 	r.Lines[1] = cardLines(cardDown("p_rt", "refused"))
 	r.Lines[2] = cardLines(cardDown("p_rt", "unavailable"))
+	r.Started[0], r.Started[1], r.Started[2], r.Started[3] = true, true, true, true
 	r.Skipped[4] = true
 	for _, c := range []struct {
 		done bool
@@ -938,5 +946,26 @@ func TestHubLabelSetting(t *testing.T) {
 	c, _ = ResultCard(p, cardLines(cardUp("p_hub", 7)), true, cardNow)
 	if strings.Contains(c.Rich, "<b>x") || strings.Contains(c.Plain, "<b>x") {
 		t.Errorf("the label is not escaped:\n%s\n%s", c.Rich, c.Plain)
+	}
+}
+
+// TestHostCellStates: a check that is over shows its final cells while
+// later ones run; a check never sent is "—" once the run ends.
+func TestHostCellStates(t *testing.T) {
+	p := cardHostPicker([]Location{cardRT, cardMTS}, "1.2.3.4", KindBareHost, "p_rt", "p_mts")
+	r := cardHostResult(p)
+	r.Lines[0] = cardLines(cardUp("p_rt", 1), cardUp("p_mts", 1))
+	r.Lines[1] = cardLines(cardUp("p_rt", 1)) // p_mts never answered 22
+	r.Started[0], r.Started[1], r.Finished[0], r.Finished[1] = true, true, true, true
+	r.Started[2], r.Started[3] = true, true // 80 and 443 going
+	running, _ := HostResultCard(p, r, false, cardNow)
+	// Rows: МТС, then Ростелеком.
+	if want := "<td>МТС<br><i>AS8359</i></td><td>✅</td><td>⚠️</td><td>⏳</td><td>⏳</td><td>⏳</td>"; !strings.Contains(running.Rich, want) {
+		t.Errorf("running card lacks %q:\n%s", want, running.Rich)
+	}
+	// The run stops here: 80 and 443 were sent, TLS never was.
+	stopped, _ := HostResultCard(p, r, true, cardNow)
+	if want := "<td>МТС<br><i>AS8359</i></td><td>✅</td><td>⚠️</td><td>⚠️</td><td>⚠️</td><td>—</td>"; !strings.Contains(stopped.Rich, want) {
+		t.Errorf("stopped card lacks %q:\n%s", want, stopped.Rich)
 	}
 }

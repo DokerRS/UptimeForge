@@ -38,6 +38,8 @@ type Config struct {
 	Username string         // the bot's own, from getMe; a leading "@" is dropped
 	BotID    int64          // the bot's user id, from getMe: text_mention and own cards
 	Zone     *time.Location // time zone of the result footer; nil keeps cardZone
+	// HostParallel: a host's checks run this many at a time (1 or 2; 0 is 2).
+	HostParallel int
 }
 
 const (
@@ -125,6 +127,7 @@ type Bot struct {
 	rightsAt time.Time     // when the bot's delete right was last asked (zero: never)
 	rightsOK bool          // ... and the answer
 	members  map[int64]membership
+	locked   map[int64]time.Time // non-members last told "🔒"
 	refs     map[string]inlineRef // inline mode: what a posted reference stands for
 	refOrder []string             // ... oldest first
 
@@ -132,6 +135,7 @@ type Bot struct {
 	work     sync.WaitGroup // handlers and runs
 	tasks    atomic.Int64   // handlers going (runs not counted)
 	retrying atomic.Int32   // host runs waiting out a Retry-After (tests move the clock)
+	hostPair int            // host checks at once (Config.HostParallel)
 }
 
 // New makes the bot. clock nil means time.Now.
@@ -152,6 +156,11 @@ func New(cfg Config, api *API, tg *TG, clock func() time.Time) *Bot {
 		sessions: make(map[string]*session),
 		running:  make(map[int64]int),
 		members:  make(map[int64]membership),
+		locked:   make(map[int64]time.Time),
+		hostPair: cfg.HostParallel,
+	}
+	if b.hostPair != 1 {
+		b.hostPair = defaultHostPair
 	}
 	b.after = func(d time.Duration, f func()) {
 		time.AfterFunc(d, func() {
@@ -364,6 +373,29 @@ func credentialed(t Target) bool {
 	return false
 }
 
+// tellLocked reports whether uid, not in the group, should hear "🔒" now:
+// once per memberTTL, so writing on does not make the bot write back.
+func (b *Bot) tellLocked(uid int64) bool {
+	now := b.clock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if at, ok := b.locked[uid]; ok && now.Sub(at) < memberTTL {
+		return false
+	}
+	if len(b.locked) >= maxMembers {
+		for id, at := range b.locked {
+			if now.Sub(at) >= memberTTL {
+				delete(b.locked, id)
+			}
+		}
+		if len(b.locked) >= maxMembers {
+			clear(b.locked)
+		}
+	}
+	b.locked[uid] = now
+	return true
+}
+
 // onMessage: a mention in the topic, a reply to the bot's message, or any
 // message in a private chat (from a member of the group only). The target
 // comes from the message, else from the one it replies to (not the bot's
@@ -389,7 +421,11 @@ func (b *Bot) onMessage(ctx context.Context, upd int, m *Message) {
 			return
 		}
 		if !ok {
-			b.fail(ctx, lg, ErrNotMember, 0, to)
+			if b.tellLocked(author.ID) {
+				b.fail(ctx, lg, ErrNotMember, 0, to)
+			} else {
+				lg.Debug("checkbot: not a member, told already", "outcome", kindNames[ErrNotMember])
+			}
 			return
 		}
 	}
@@ -601,8 +637,10 @@ func (b *Bot) reply(ctx context.Context, lg *slog.Logger, pl place, outcome stri
 }
 
 // deleteLater deletes the bot's message and then the one it answered (0:
-// none), for the group's clean-up. A failure is a warning, without text.
-func (b *Bot) deleteLater(what string, chat int64, ids ...int) {
+// none), for the group's clean-up. A failure is a warning, without text; it
+// reports whether all of them went.
+func (b *Bot) deleteLater(what string, chat int64, ids ...int) bool {
+	all := true
 	for _, id := range ids {
 		if id == 0 {
 			continue
@@ -611,9 +649,11 @@ func (b *Bot) deleteLater(what string, chat int64, ids ...int) {
 		err := b.tg.Delete(ctx, chat, id)
 		cancel()
 		if err != nil {
+			all = false
 			b.log.Warn("checkbot: message not deleted", "what", what, "chat", logChat(chat), "msg", id, "err", err)
 		}
 	}
+	return all
 }
 
 func (b *Bot) fail(ctx context.Context, lg *slog.Logger, kind ErrKind, n int, to addressee) {

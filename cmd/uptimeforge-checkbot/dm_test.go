@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -101,11 +102,12 @@ func TestDMMemberChecks(t *testing.T) {
 	if got := botMethodsOf(h.tg.since(n), "deleteMessage"); len(got) != 0 {
 		t.Errorf("deleted in a private chat: %v", got)
 	}
-	// «Ещё раз» still works there.
+	// «Ещё раз» still works there, after asking again (five minutes passed)
+	// whether Alice is still in the group.
 	n = h.tg.count()
 	h.dmPress(botAlice, card, "p:pk1:again")
 	h.settle()
-	botWant(t, h.tg.since(n), "answerCallbackQuery", "editMessageText", "editMessageText")
+	botWant(t, h.tg.since(n), "answerCallbackQuery", "getChatMember", "editMessageText", "editMessageText")
 }
 
 // botWantEdit2 is botWantEdit for a card in another chat.
@@ -427,5 +429,143 @@ func TestGroupDeleteFailureLogged(t *testing.T) {
 	}
 	if strings.Contains(logs, "example.com") || strings.Contains(logs, "alice") {
 		t.Errorf("the logs carry the text:\n%s", logs)
+	}
+}
+
+// TestGroupCardDeleteFails: a result that cannot be deleted at least loses
+// its buttons (they would answer "Запрос устарел" from now on).
+func TestGroupCardDeleteFails(t *testing.T) {
+	h := newBotH(t)
+	m, card := h.runSite(botAlice)
+	final := h.lastEdit(card)
+	h.tg.setFail(func(method string, body map[string]any) (int, string) {
+		if method == "deleteMessage" && int(botInt(body["message_id"])) == card {
+			return tgFail(400, "Bad Request: message can't be deleted")
+		}
+		return 0, ""
+	})
+	n := h.tg.count()
+	h.clk.Advance(groupTTL)
+	got := h.tg.since(n)
+	botWant(t, got, "deleteMessage", "editMessageText", "deleteMessage")
+	botWantEdit(t, got[1], card, "")
+	if botHTML(got[1]) != botHTML(final) {
+		t.Errorf("the card is not the final result:\n%s", botHTML(got[1]))
+	}
+	if d := botDeleted(got); d[1] != m.ID {
+		t.Errorf("deleted %v, want the request %d after the card", d, m.ID)
+	}
+}
+
+// TestDMLockOnce: a non-member hears "🔒" once per memberTTL, however
+// much they write.
+func TestDMLockOnce(t *testing.T) {
+	h := newBotH(t)
+	h.tg.setMembers(map[int64]string{botBob.ID: "left"})
+	locks := func() int {
+		n := 0
+		for _, c := range botMethodsOf(h.tg.all(), "sendRichMessage") {
+			if strings.Contains(botHTML(c), "🔒") {
+				n++
+			}
+		}
+		return n
+	}
+	for range 3 {
+		h.dm(botBob, vlessR)
+	}
+	if locks() != 1 {
+		t.Fatalf("%d lock replies, want 1", locks())
+	}
+	h.clk.Advance(memberTTL)
+	h.dm(botBob, "/start")
+	h.dm(botBob, "/start")
+	if locks() != 2 {
+		t.Fatalf("%d lock replies after memberTTL, want 2", locks())
+	}
+	if len(h.hub.all()) != 0 {
+		t.Errorf("the hub was asked: %v", h.hub.paths())
+	}
+}
+
+// TestDMRunRechecksMembership: a run from a private chat asks again (the
+// cache allowing) whether its author is still in the group; someone who
+// left gets the card closed, the session dropped and the slot freed.
+func TestDMRunRechecksMembership(t *testing.T) {
+	for _, host := range []bool{false, true} {
+		t.Run(fmt.Sprint("host=", host), func(t *testing.T) {
+			h := newBotH(t)
+			h.tg.setMembers(map[int64]string{botAlice.ID: "member"})
+			text := vlessR
+			if host {
+				(&hostHub{}).install(h)
+				text = "8.8.8.8"
+			}
+			h.dm(botAlice, text)
+			card := h.tg.all()[1].ID
+			h.dmPress(botAlice, card, "p:pk1:t:0")
+			h.dmPress(botAlice, card, "p:pk1:go")
+			h.settle()
+			checks := func() int {
+				n := 0
+				for _, p := range h.hub.paths() {
+					if strings.HasSuffix(p, "/checks") {
+						n++
+					}
+				}
+				return n
+			}
+			before := checks()
+			if before == 0 {
+				t.Fatal("the first run did not reach the hub")
+			}
+			// Alice leaves the group; once the cached "yes" is old, «Ещё раз»
+			// asks again.
+			h.tg.setMembers(map[int64]string{botAlice.ID: "kicked"})
+			h.clk.Advance(memberTTL)
+			n := h.tg.count()
+			h.dmPress(botAlice, card, "p:pk1:again")
+			// The session is gone at once, so settle does not see its edit.
+			h.waitFor("the card closed", func() bool { return len(h.tg.since(n)) >= 3 })
+			h.settle()
+			got := h.tg.since(n)
+			botWant(t, got, "answerCallbackQuery", "getChatMember", "editMessageText")
+			botWantEdit2(t, got[2], botAlice.ID, card, "", expiredTitle)
+			if checks() != before {
+				t.Errorf("a run went to the hub for someone not in the group")
+			}
+			h.b.mu.Lock()
+			left, s := len(h.b.running), h.b.sessions["pk1"]
+			h.b.mu.Unlock()
+			if left != 0 || s != nil {
+				t.Errorf("running=%d session=%v, want the slot free and the session gone", left, s != nil)
+			}
+			n = h.tg.count()
+			h.dmPress(botAlice, card, "p:pk1:more")
+			botWantToast(t, h.tg.since(n), toastStale)
+		})
+	}
+}
+
+// TestDMRunMembershipError: the lookup fails at «Проверить»: "try later",
+// the picker back, nothing run.
+func TestDMRunMembershipError(t *testing.T) {
+	h := newBotH(t)
+	h.tg.setMembers(map[int64]string{botAlice.ID: "member"})
+	h.dm(botAlice, vlessR)
+	card := h.tg.all()[1].ID
+	h.dmPress(botAlice, card, "p:pk1:t:0")
+	h.tg.setMembers(map[int64]string{botAlice.ID: "error"})
+	h.clk.Advance(memberTTL)
+	n := h.tg.count()
+	h.dmPress(botAlice, card, "p:pk1:go")
+	h.settle()
+	got := h.tg.since(n)
+	botWant(t, got, "answerCallbackQuery", "getChatMember", "sendRichMessage", "editMessageText")
+	botWantDM(t, got[2], botAlice.ID, h.msg, "⚠️ Не удалось проверить, что вы в чате")
+	botWantEdit2(t, got[3], botAlice.ID, card, "✅ 🇷🇺 Россия · МТС=p:pk1:t:0\n🇷🇺 Россия · Ростелеком=p:pk1:t:1\n🏠 Хаб=p:pk1:t:2\n"+
+		"☑️ Все=p:pk1:all | ▶️ Проверить · 1=p:pk1:go\n✖️ Отмена=p:pk1:x", pickerTitle)
+	if len(h.hub.all()) != 2 {
+		t.Errorf("hub calls %v", h.hub.paths())
 	}
 }

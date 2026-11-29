@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -599,6 +600,11 @@ func (t *TG) CanDelete(ctx context.Context, chat, user int64) (bool, error) {
 	return m.Status == "creator" || (m.Status == "administrator" && m.CanDelete), nil
 }
 
+// memberGate is the flood gate of membership lookups: not a chat id (0 is
+// getMe's and getUpdates'), so a 429 on many lookups at once holds neither
+// the group's cards nor the poll.
+const memberGate = math.MinInt64
+
 // Member reports whether user is in chat now: its creator, an admin, a
 // member, or restricted but still a member. A user Telegram does not know
 // in the chat at all is not a member; any other failure is an error.
@@ -607,7 +613,7 @@ func (t *TG) Member(ctx context.Context, chat, user int64) (bool, error) {
 		Status   string `json:"status"`
 		IsMember bool   `json:"is_member"`
 	}
-	err := t.call(ctx, "getChatMember", chat, map[string]any{"chat_id": chat, "user_id": user}, callTimeout, &m)
+	err := t.call(ctx, "getChatMember", memberGate, map[string]any{"chat_id": chat, "user_id": user}, callTimeout, &m)
 	if te := asTG(err); te != nil && te.Code == http.StatusBadRequest &&
 		(te.has("user not found") || te.has("member not found") || te.has("participant_id_invalid")) {
 		return false, nil

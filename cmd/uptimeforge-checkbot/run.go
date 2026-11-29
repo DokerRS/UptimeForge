@@ -49,6 +49,9 @@ func (b *Bot) run(ctx context.Context, lg *slog.Logger, s *session, p *Picker) {
 	defer b.work.Done()
 	ctx, cancel := context.WithTimeout(ctx, maxRun)
 	defer cancel()
+	if s.pl.dm && !b.stillMember(ctx, lg, s, p) {
+		return
+	}
 	if checks := hostChecks(p.Target); len(checks) > 0 {
 		b.runHost(ctx, lg, s, p, checks)
 		return
@@ -119,12 +122,45 @@ func (b *Bot) panicked(s *session, p *Picker, final func() (Card, *Keyboard)) {
 	s.ed.push(seq, true, card, kb)
 }
 
+// stillMember: a run from a private chat goes only while its author is in
+// the group (b.member, cached), as a card there lives on with each press.
+// Someone who left gets the card closed as expired, the session dropped and
+// the slot freed; a lookup that fails gives "try later" and the picker back.
+func (b *Bot) stillMember(ctx context.Context, lg *slog.Logger, s *session, p *Picker) bool {
+	ok, err := b.member(ctx, p.Author.ID)
+	switch {
+	case err != nil:
+		lg.Warn("checkbot: membership not checked", "outcome", kindNames[ErrMemberUnknown], "err", err)
+		b.backToPicker(ctx, lg, s, p, ErrMemberUnknown, 0)
+		return false
+	case ok:
+		return true
+	}
+	card, seq := func() (Card, uint64) {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		delete(b.sessions, s.p.ID)
+		b.release(p.Author.ID)
+		return ExpiredCard(s.p), b.nextSeq()
+	}()
+	<-s.ed.push(seq, true, card, nil)
+	s.ed.close()
+	lg.Info("checkbot: run refused", "outcome", kindNames[ErrNotMember], "picker", s.p.ID)
+	return false
+}
+
 // refused answers a run the hub refused before any answer (429, refused
 // address, hub down): the reply, then the picker back on the card, then the
 // phase, so whoever sees the run over sees all of it done.
 func (b *Bot) refused(ctx context.Context, lg *slog.Logger, s *session, p *Picker, err error) {
 	kind, n := errKind(err)
 	logAPIError(lg, "checks", kind, err)
+	b.backToPicker(ctx, lg, s, p, kind, n)
+}
+
+// backToPicker ends a run that did not start: the reply, then the picker
+// back on the card, then the phase.
+func (b *Bot) backToPicker(ctx context.Context, lg *slog.Logger, s *session, p *Picker, kind ErrKind, n int) {
 	b.fail(ctx, lg, kind, n, addressee{pl: s.pl, msg: s.replyTo, who: &p.Author})
 	card, kb, seq := func() (Card, *Keyboard, uint64) {
 		b.mu.Lock()
@@ -170,8 +206,19 @@ func (b *Bot) dropLater(s *session, runs int) {
 			return
 		}
 		s.ed.close()
-		b.deleteLater("result", s.ref.Chat, s.ref.ID, s.request)
-		b.log.Info("checkbot: result deleted", "outcome", "result_deleted", "picker", s.p.ID, "chat", logChat(s.ref.Chat))
+		outcome := "result_deleted"
+		if !b.deleteLater("result", s.ref.Chat, s.ref.ID) {
+			// It stays: at least without buttons that only answer "Запрос
+			// устарел" now.
+			outcome = "result_kept"
+			ctx, cancel := context.WithTimeout(context.Background(), deleteTimeout)
+			if err := b.tg.EditCard(ctx, s.ref, s.result, nil); err != nil {
+				b.log.Warn("checkbot: card not edited", "chat", logChat(s.ref.Chat), "msg", s.ref.ID, "err", err)
+			}
+			cancel()
+		}
+		b.deleteLater("request", s.ref.Chat, s.request)
+		b.log.Info("checkbot: result closed", "outcome", outcome, "picker", s.p.ID, "chat", logChat(s.ref.Chat))
 	})
 }
 
@@ -180,9 +227,10 @@ func (b *Bot) dropLater(s *session, runs int) {
 // the wait; a longer wait (the hourly limit) is reported instead.
 const hostRetryMax = 5 * time.Second
 
-// hostPair: a point takes at most two public runs at once, so a host's
-// checks go two at a time.
-const hostPair = 2
+// defaultHostPair: a point takes at most two public runs at once
+// (public_api.point_runs), so a host's checks go two at a time; HOST_PARALLEL=1
+// when the hub lowers that to one.
+const defaultHostPair = 2
 
 // runHost checks a host from the picked points: its checks two at a time
 // (ICMP with 22, 80 with 443, TLS with the message's port), each pair once
@@ -191,7 +239,8 @@ const hostPair = 2
 // leaves the checks not run marked, with a note why, and stops there.
 func (b *Bot) runHost(ctx context.Context, lg *slog.Logger, s *session, p *Picker, checks []HostCheck) {
 	ids := p.pickedIDs()
-	res := HostResult{Checks: checks, Lines: make([]map[string]Line, len(checks)), Skipped: make([]bool, len(checks))}
+	res := HostResult{Checks: checks, Lines: make([]map[string]Line, len(checks)), Skipped: make([]bool, len(checks)),
+		Started: make([]bool, len(checks)), Finished: make([]bool, len(checks))}
 	for i := range res.Lines {
 		res.Lines[i] = map[string]Line{}
 	}
@@ -213,32 +262,68 @@ func (b *Bot) runHost(ctx context.Context, lg *slog.Logger, s *session, p *Picke
 
 	var firstErr error
 	cut := false
-	for start := 0; start < len(checks) && ctx.Err() == nil; start += hostPair {
-		end := min(start+hostPair, len(checks))
+	// update changes res and pushes the card it makes; the lock is let go
+	// even when drawing panics.
+	update := func(change func()) {
+		card, kb, seq := func() (Card, *Keyboard, uint64) {
+			mu.Lock()
+			defer mu.Unlock()
+			change()
+			card, kb := HostResultCard(p, res, false, b.clock())
+			return card, kb, b.nextSeq()
+		}()
+		s.ed.push(seq, false, card, kb)
+	}
+	pair := max(b.hostPair, 1)
+	for start := 0; start < len(checks) && ctx.Err() == nil; start += pair {
+		end := min(start+pair, len(checks))
 		errs := make([]error, end-start)
 		answered := make([]int, end-start)
+		mu.Lock()
+		for i := start; i < end; i++ {
+			res.Started[i] = true
+		}
+		mu.Unlock()
+		// crash is the first panic of a check: raised again in the run once
+		// the pair is over, so the run ends as any panicked run does.
+		var crash any
+		var crashMu sync.Mutex
 		var wg sync.WaitGroup
 		for i := start; i < end; i++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				defer b.guard("host check")
+				defer func() {
+					if r := recover(); r != nil {
+						reportPanic(b.log, "host check", r)
+						crashMu.Lock()
+						if crash == nil {
+							crash = r
+						}
+						crashMu.Unlock()
+					}
+				}()
 				var done bool
 				answered[i-start], done, errs[i-start] = b.checkHost(ctx, checks[i].Target, ids, func(l Line) {
-					mu.Lock()
-					res.Lines[i][l.Location] = l
-					got++
-					card, kb := HostResultCard(p, res, false, b.clock())
-					seq := b.nextSeq()
-					mu.Unlock()
-					s.ed.push(seq, false, card, kb)
+					update(func() {
+						res.Lines[i][l.Location] = l
+						got++
+					})
 				})
-				if !done && errs[i-start] == nil {
+				err := errs[i-start]
+				if !done && err == nil {
 					errs[i-start] = errCut
+				}
+				if err == nil || answered[i-start] > 0 {
+					// Over: its points that did not answer show ⚠️ now, not ⏳.
+					update(func() { res.Finished[i] = true })
 				}
 			}()
 		}
 		wg.Wait()
+		if crash != nil {
+			panic(crash)
+		}
 		if ctx.Err() != nil {
 			break
 		}

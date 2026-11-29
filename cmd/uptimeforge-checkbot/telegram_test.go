@@ -1029,3 +1029,37 @@ func TestAnswerInline(t *testing.T) {
 			`{"type":"article","id":"r2","title":"U","input_message_content":{"message_text":"y","parse_mode":"HTML","link_preview_options":{"is_disabled":true}}}]}`),
 		call(t, "answerInlineQuery", `{"inline_query_id":"iq2","cache_time":0,"is_personal":true,"results":[],"button":{"text":"B","start_parameter":"members"}}`))
 }
+
+// TestMemberOwnFloodGate: a 429 on getChatMember (many private chats asking
+// at once) holds membership lookups only, not the group's cards.
+func TestMemberOwnFloodGate(t *testing.T) {
+	f := newFakeBotAPI(t, func(method string, n int) (int, string) {
+		if method == "getChatMember" {
+			return 429, tg429After2
+		}
+		return 200, `{"ok":true,"result":true}`
+	})
+	tg := f.client()
+	ft := useFakeTime(tg)
+	if _, err := tg.Member(context.Background(), -100500, 7); asTG(err) == nil {
+		t.Fatalf("err = %v, want the 429", err)
+	}
+	before := len(ft.sleeps())
+	if err := tg.Delete(context.Background(), -100500, 9); err != nil {
+		t.Fatal(err)
+	}
+	if got := ft.sleeps(); len(got) != before {
+		t.Fatalf("the group waited for a membership lookup's 429: %v", got)
+	}
+	if err := tg.Delete(context.Background(), 0, 9); err != nil { // getMe/getUpdates' gate
+		t.Fatal(err)
+	}
+	if got := ft.sleeps(); len(got) != before {
+		t.Fatalf("polling waited for a membership lookup's 429: %v", got)
+	}
+	// The next lookup waits it out.
+	tg.Member(context.Background(), -100500, 8)
+	if got := ft.sleeps(); len(got) == before {
+		t.Fatal("the next lookup did not wait for its gate")
+	}
+}

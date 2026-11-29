@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -350,4 +352,119 @@ func TestHostStreamCut(t *testing.T) {
 	botWantEdit(t, h.lastEdit(card), card, botResultKB,
 		"<td>МТС<br><i>AS8359</i></td><td>✅</td><td>⚠️</td><td>✅</td>",
 		"<td>Ростелеком<br><i>AS12389</i></td><td>✅</td><td>✅</td><td>✅</td>")
+}
+
+// TestHostParallelOne: HOST_PARALLEL=1 (a hub whose points take one public
+// run at a time) runs the checks one by one, in column order.
+func TestHostParallelOne(t *testing.T) {
+	h := newBotH(t)
+	h.b.hostPair = 1
+	hh := &hostHub{}
+	hh.install(h)
+	card := h.pickerFor(botAlice, testBot+" 8.8.8.8:8443")
+	h.press(botAlice, card, "p:pk1:t:0")
+	h.press(botAlice, card, "p:pk1:go")
+	h.settle()
+	targets, events, maxGo := hh.got()
+	if maxGo != 1 {
+		t.Errorf("%d runs at once, want 1", maxGo)
+	}
+	want := []string{"8.8.8.8", "8.8.8.8:22", "8.8.8.8:80", "8.8.8.8:443", "tls://8.8.8.8:443", "8.8.8.8:8443"}
+	if !slices.Equal(targets, want) {
+		t.Errorf("checks %v, want %v", targets, want)
+	}
+	for i := 1; i < len(events); i += 2 {
+		if !strings.HasPrefix(events[i], "end ") {
+			t.Errorf("events %v: not one at a time", events)
+			break
+		}
+	}
+}
+
+// TestHostPanicInStream: a panic while an answer is drawn ends the run the
+// way any run's panic does: the slot is freed and a final card shows (the
+// lock of the result is not left held).
+func TestHostPanicInStream(t *testing.T) {
+	h := newBotH(t)
+	h.b.hostPair = 1
+	var panics atomic.Int32
+	h.b.onPanic = func(string, any) { panics.Add(1) }
+	var boom atomic.Bool
+	h.b.clock = func() time.Time {
+		if boom.CompareAndSwap(true, false) {
+			panic("boom")
+		}
+		return h.clk.Now()
+	}
+	hh := &hostHub{answer: func(w http.ResponseWriter, target string, ids []string) bool {
+		if target == "8.8.8.8:22" {
+			boom.Store(true) // the next time asked is for drawing this answer
+		}
+		return false
+	}}
+	hh.install(h)
+	card := h.pickerFor(botAlice, testBot+" 8.8.8.8")
+	h.press(botAlice, card, "p:pk1:t:0")
+	h.press(botAlice, card, "p:pk1:go")
+	h.settle()
+	h.waitFor("the panic", func() bool { return panics.Load() >= 1 })
+	if panics.Load() != 1 {
+		t.Fatalf("%d panics, want 1", panics.Load())
+	}
+	h.b.mu.Lock()
+	left, phase := len(h.b.running), h.b.sessions["pk1"].phase
+	h.b.mu.Unlock()
+	if left != 0 || phase != phaseDone {
+		t.Fatalf("running=%d phase=%v, want 0 and done", left, phase)
+	}
+	final := h.lastEdit(card)
+	if botKB(final) != botResultKB || strings.Contains(botHTML(final), "проверяю") {
+		t.Errorf("the card's last edit is not a final result:\n%s", botHTML(final))
+	}
+	if targets, _, _ := hh.got(); len(targets) != 2 {
+		t.Errorf("checks after the panic: %v", targets)
+	}
+	// The user can run again.
+	n := h.tg.count()
+	h.press(botAlice, card, "p:pk1:again")
+	h.settle()
+	if botToast(h.tg.since(n)[0]) == toastBusy {
+		t.Fatal("the user is still locked out")
+	}
+}
+
+// TestHostCellsWhileRunning: once a pair is over its cells are final (⚠️
+// for a point it never answered) while the next pair runs; when the run
+// stops, the checks never sent are "—".
+func TestHostCellsWhileRunning(t *testing.T) {
+	h := newBotH(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	h.ctx = ctx
+	hh := &hostHub{answer: func(w http.ResponseWriter, target string, ids []string) bool {
+		switch target {
+		case "8.8.8.8:22":
+			botWrite(w, botHeader(ids), botUp("p_rt", 5), botDone) // p_mts never answers
+			return true
+		case "8.8.8.8:80", "8.8.8.8:443":
+			botWrite(w, botHeader(ids))
+			<-ctx.Done() // hangs until the process stops
+			return true
+		}
+		return false
+	}}
+	hh.install(h)
+	card := h.pickerFor(botAlice, testBot+" 8.8.8.8")
+	h.press(botAlice, card, "p:pk1:t:0")
+	h.press(botAlice, card, "p:pk1:t:1")
+	h.press(botAlice, card, "p:pk1:go")
+	mts := "<td>МТС<br><i>AS8359</i></td>"
+	shown := func(want string) bool {
+		return strings.Contains(h.pending("pk1"), want) || strings.Contains(botHTML(h.lastEdit(card)), want)
+	}
+	h.waitFor("the second pair", func() bool { targets, _, _ := hh.got(); return len(targets) == 4 })
+	h.waitFor("final cells of the first pair", func() bool { return shown(mts + "<td>✅</td><td>⚠️</td><td>⏳</td><td>⏳</td><td>⏳</td>") })
+	cancel()
+	h.settle()
+	botWantEdit(t, h.lastEdit(card), card, botResultKB, mts+"<td>✅</td><td>⚠️</td><td>⚠️</td><td>⚠️</td><td>—</td>")
 }
