@@ -30,9 +30,18 @@ const (
 
 	// defaultRetryAfter is used when a 429 carries no usable Retry-After.
 	defaultRetryAfter = 30 * time.Second
-	// requestTimeout bounds the short calls (/locations, /detect). The
-	// streaming /checks call has no overall timeout: ctx bounds it.
-	requestTimeout = 20 * time.Second
+)
+
+// requestTimeout bounds the short calls (/locations, /detect). The streaming
+// /checks call has no overall timeout: ctx bounds it. A var so tests can
+// shorten it.
+var requestTimeout = 20 * time.Second
+
+const (
+	// maxRetryAfter caps a hub-supplied Retry-After.
+	maxRetryAfter = time.Hour
+	// maxMessage caps APIError.Message.
+	maxMessage = 512
 )
 
 type Net struct {
@@ -178,6 +187,9 @@ func (a *API) do(ctx context.Context, method, path string, body any) (*http.Resp
 		if n, err := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); err == nil && n > 0 {
 			after = time.Duration(n) * time.Second
 		}
+		if after > maxRetryAfter {
+			after = maxRetryAfter
+		}
 		return nil, &RateLimited{After: after}
 	}
 	var e struct {
@@ -187,22 +199,38 @@ func (a *API) do(ctx context.Context, method, path string, body any) (*http.Resp
 	if json.Unmarshal(raw, &e) == nil && e.Error != "" {
 		msg = e.Error
 	}
+	if len(msg) > maxMessage {
+		msg = strings.ToValidUTF8(msg[:maxMessage], "")
+	}
 	return nil, &APIError{Status: resp.StatusCode, Message: msg}
 }
 
-// getJSON runs a short call and decodes its answer into out.
+// getJSON runs a short call and decodes its answer into out. The call's own
+// timeout is a hub problem (ErrUnavailable); only the caller's ctx ending is
+// returned as ctx.Err().
 func (a *API) getJSON(ctx context.Context, method, path string, body, out any) error {
-	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	tctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
+	err := a.getJSONCtx(tctx, method, path, body, out)
+	if err == nil {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return ErrUnavailable
+	}
+	return err
+}
+
+func (a *API) getJSONCtx(ctx context.Context, method, path string, body, out any) error {
 	resp, err := a.do(ctx, method, path, body)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxJSONBody)).Decode(out); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
 		return ErrUnavailable
 	}
 	return nil
@@ -225,8 +253,10 @@ func (a *API) Detect(ctx context.Context, target string) (Detected, error) {
 }
 
 // Check runs the check and calls each for every answer line, in arrival
-// order. done reports whether the stream ended with {"done":true}; false
-// with a nil error means the run was cut short. ids nil or empty means all.
+// order. done reports whether the stream ended with {"done":true}. A cut
+// stream returns (false, nil) on a clean EOF and (false, ErrUnavailable) on a
+// read error; a cancelled caller ctx returns (false, ctx.Err()). ids nil or
+// empty means all.
 func (a *API) Check(ctx context.Context, target string, ids []string, each func(Line)) (done bool, err error) {
 	var locs any = "all"
 	if len(ids) > 0 {

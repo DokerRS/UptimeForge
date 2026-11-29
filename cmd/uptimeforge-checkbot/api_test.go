@@ -289,3 +289,111 @@ func TestNonJSONErrorBody(t *testing.T) {
 		t.Errorf("err = %#v", err)
 	}
 }
+
+func TestShortCallTimeoutIsUnavailable(t *testing.T) {
+	old := requestTimeout
+	requestTimeout = 100 * time.Millisecond
+	defer func() { requestTimeout = old }()
+	release := make(chan struct{})
+	api := newTestAPI(t, "GET", "/api/v1/public/locations", "", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	})
+	defer close(release)
+	_, err := api.Locations(context.Background())
+	if !errors.Is(err, ErrUnavailable) || errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("err = %v, want ErrUnavailable", err)
+	}
+	// The caller's own cancellation still surfaces as ctx.Err().
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := api.Locations(ctx); !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled caller: err = %v", err)
+	}
+}
+
+func TestCheckCancelWhileScanBlocked(t *testing.T) {
+	release := make(chan struct{})
+	api := newTestAPI(t, "POST", "/api/v1/public/checks", `{"target":"a.b:1","locations":"all"}`,
+		func(w http.ResponseWriter, r *http.Request) {
+			io.WriteString(w, `{"check":{"type":"tcp","display":"a.b:1"},"locations":["p_1"]}`+"\n")
+			w.(http.Flusher).Flush()
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		})
+	defer close(release)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	time.AfterFunc(150*time.Millisecond, cancel)
+	start := time.Now()
+	done, err := api.Check(ctx, "a.b:1", nil, func(Line) { t.Error("unexpected line") })
+	if done || !errors.Is(err, context.Canceled) {
+		t.Errorf("done=%v err=%v", done, err)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("returned after %v, want < 1s", d)
+	}
+}
+
+func TestCheckReadErrorMidStream(t *testing.T) {
+	api := newTestAPI(t, "POST", "/api/v1/public/checks", `{"target":"a.b:1","locations":"all"}`,
+		func(w http.ResponseWriter, r *http.Request) {
+			// Promise more bytes than are sent: the client sees an unexpected EOF.
+			w.Header().Set("Content-Length", "100000")
+			io.WriteString(w, `{"location":"p_1","status":"up","reason":""}`+"\n")
+		})
+	n := 0
+	done, err := api.Check(context.Background(), "a.b:1", nil, func(Line) { n++ })
+	if done || !errors.Is(err, ErrUnavailable) || n != 1 {
+		t.Errorf("done=%v err=%v lines=%d", done, err, n)
+	}
+}
+
+func TestCheckStatusErrors(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		msg    string
+	}{{400, "no location can run this check now"}, {503, "try later"}} {
+		api := newTestAPI(t, "POST", "/api/v1/public/checks", `{"target":"a.b:1","locations":"all"}`,
+			func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				io.WriteString(w, `{"error":"`+tc.msg+`"}`)
+			})
+		_, err := api.Check(context.Background(), "a.b:1", nil, func(Line) {})
+		if tc.status == 503 {
+			if !errors.Is(err, ErrUnavailable) {
+				t.Errorf("503: err = %v", err)
+			}
+			continue
+		}
+		var ae *APIError
+		if !errors.As(err, &ae) || !ae.IsNoLocation() {
+			t.Errorf("400: err = %#v", err)
+		}
+	}
+}
+
+func TestRetryAfterCappedAndMessageTruncated(t *testing.T) {
+	api := newTestAPI(t, "GET", "/api/v1/public/locations", "", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "999999")
+		w.WriteHeader(429)
+	})
+	_, err := api.Locations(context.Background())
+	var rl *RateLimited
+	if !errors.As(err, &rl) || rl.After != time.Hour {
+		t.Errorf("err = %v, want RateLimited{1h}", err)
+	}
+	api = newTestAPI(t, "GET", "/api/v1/public/locations", "", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(400)
+		io.WriteString(w, `{"error":"`+strings.Repeat("a", 5000)+`"}`)
+	})
+	_, err = api.Locations(context.Background())
+	var ae *APIError
+	if !errors.As(err, &ae) || len(ae.Message) != 512 {
+		t.Errorf("err = %#v", err)
+	}
+}
