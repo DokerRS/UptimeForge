@@ -366,10 +366,13 @@ func runJoin(t *testing.T, dockerBody string, env []string, args ...string) (out
 		stub(n, "exit 1")
 	}
 	stub("systemctl", "exit 0")
+	stub("sysctl", "exit 0")
 	stub("sleep", "exit 0")
 	cmd := exec.Command(sh, append([]string{script}, args...)...)
 	cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"),
-		"UF_DIR="+filepath.ToSlash(filepath.Join(dir, "agent")))
+		"UF_DIR="+filepath.ToSlash(filepath.Join(dir, "agent")),
+		// The host's ping range is not the test's business unless it says so.
+		"UF_PING_RANGE="+filepath.ToSlash(filepath.Join(dir, "no-range")), "UF_SYSCTL_D="+filepath.ToSlash(dir))
 	cmd.Env = append(cmd.Env, env...)
 	b, err := cmd.CombinedOutput()
 	if ee, ok := err.(*exec.ExitError); ok {
@@ -447,5 +450,53 @@ func TestInstallScriptPassesInsecureOnlyWhenSet(t *testing.T) {
 	if !strings.Contains(installScript, `[ "${UF_INSECURE:-}" != 1 ] || insecure="UF_INSECURE=1"`) ||
 		!strings.Contains(installScript, "$insecure nohup") {
 		t.Errorf("the init.d start line must carry UF_INSECURE=1 only when it is set")
+	}
+}
+
+// Ping sockets switched off on the host ("1 0") are switched on, at boot too;
+// a range someone set is left alone. The paths are swapped for the test.
+func TestJoinScriptAllowsPing(t *testing.T) {
+	for _, c := range []struct {
+		range_ string
+		want   bool
+	}{{"1\t0\n", true}, {"0\t2147483647\n", false}, {"100\t200\n", false}} {
+		dir := t.TempDir()
+		rangeFile := filepath.Join(dir, "range")
+		if err := os.WriteFile(rangeFile, []byte(c.range_), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		docker := `case "$1 $2" in
+  "inspect -f") echo "true false" ;;
+esac
+exit 0`
+		out, code, calls := runJoin(t, docker, append([]string{"UF_PING_RANGE=" + filepath.ToSlash(rangeFile), "UF_SYSCTL_D=" + filepath.ToSlash(dir)}, httpsHub...), "abc123")
+		conf, err := os.ReadFile(filepath.Join(dir, "99-uptimeforge-ping.conf"))
+		if c.want {
+			if err != nil || string(conf) != "net.ipv4.ping_group_range = 0 2147483647\n" || !strings.Contains(calls, `sysctl -q -w net.ipv4.ping_group_range=0 2147483647`) {
+				t.Errorf("range %q: conf %q (%v), calls:\n%s\n%s", c.range_, conf, err, calls, out)
+			}
+		} else if err == nil || strings.Contains(calls, "sysctl") {
+			t.Errorf("range %q was changed: conf %q, calls:\n%s", c.range_, conf, calls)
+		}
+		if code != 0 {
+			t.Errorf("range %q: exit %d\n%s", c.range_, code, out)
+		}
+	}
+}
+
+// The Docker one-liners allow ping before they start the agent.
+func TestDockerOneLinersAllowPing(t *testing.T) {
+	s := &Server{}
+	in := s.installCommands("https://hub.example.com", "tok")
+	for name, cmd := range map[string]string{"docker": in.Docker, "compose_cmd": in.ComposeCmd} {
+		if !strings.HasPrefix(cmd, pingPrefix) || !strings.Contains(cmd, "99-uptimeforge-ping.conf") {
+			t.Errorf("%s does not allow ping first:\n%s", name, cmd)
+		}
+		// Parsed by a real shell, not run: it would change the host.
+		if sh, err := exec.LookPath("sh"); err == nil {
+			if out, err := exec.Command(sh, "-n", "-c", cmd).CombinedOutput(); err != nil {
+				t.Errorf("%s is not valid sh: %v %s", name, err, out)
+			}
+		}
 	}
 }

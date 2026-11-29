@@ -191,6 +191,13 @@ func (s *Server) install(r *http.Request, token string) *Install {
 	return s.installFor(s.hubURL(r), token)
 }
 
+// pingPrefix starts the Docker one-liners: an agent on the host network
+// pings with the host's ping sockets, which many hosts keep off. It switches
+// them on now and at boot; without root it says what to run instead.
+const pingPrefix = "{ printf 'net.ipv4.ping_group_range = 0 2147483647\\n' > /etc/sysctl.d/99-uptimeforge-ping.conf && " +
+	"sysctl -q -w net.ipv4.ping_group_range='0 2147483647'; } 2>/dev/null || " +
+	"echo 'ping checks need, as root: sysctl -w net.ipv4.ping_group_range=\"0 2147483647\"' >&2\n"
+
 // plainHTTPWarning goes with every install command for a hub on http://.
 const plainHTTPWarning = "WARNING: the hub URL is plain http: the agent token, the agent's reports and the agent download " +
 	"cross the network unencrypted and can be read or swapped on the way. Put the hub behind https and set UF_PUBLIC_URL."
@@ -210,10 +217,10 @@ func (s *Server) installCommands(hubURL, token string) *Install {
 	return &Install{
 		Token:      token,
 		Compose:    compose,
-		ComposeCmd: "mkdir -p /opt/uptimeforge-agent && cd /opt/uptimeforge-agent && cat > compose.yml <<'EOF'\n" + compose + "EOF\ndocker compose up -d",
+		ComposeCmd: pingPrefix + "mkdir -p /opt/uptimeforge-agent && cd /opt/uptimeforge-agent && cat > compose.yml <<'EOF'\n" + compose + "EOF\ndocker compose up -d",
 		Script: fmt.Sprintf("curl -fsSL %s | sudo UF_HUB=%s UF_TOKEN=%s sh",
 			shellWord(hubURL+"/install.sh"), shellWord(hubURL), shellWord(token)),
-		Docker: fmt.Sprintf("docker run -d --name uptimeforge-agent --restart unless-stopped --network host -v uptimeforge-agent-state:/state -e UF_HUB=%s -e UF_TOKEN=%s %s",
+		Docker: pingPrefix + fmt.Sprintf("docker run -d --name uptimeforge-agent --restart unless-stopped --network host -v uptimeforge-agent-state:/state -e UF_HUB=%s -e UF_TOKEN=%s %s",
 			shellWord(hubURL), shellWord(token), agentImageFor(version.Version)),
 		Binary: fmt.Sprintf("uptimeforge-agent --hub %s --token %s", shellWord(hubURL), shellWord(token)),
 	}
