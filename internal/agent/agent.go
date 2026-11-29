@@ -14,6 +14,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -660,7 +661,8 @@ func DownloadURL(hub, name string) string {
 const maxRuns = 4
 
 // startRun runs a check on demand from the UI and sends its result. Over
-// maxRuns at once the run is refused at once instead of queued.
+// maxRuns at once the run is refused at once instead of queued. A public run
+// is held to publicDeny as well.
 func (a *Agent) startRun(ctx context.Context, run proto.Run) {
 	select {
 	case a.runs <- struct{}{}:
@@ -671,8 +673,32 @@ func (a *Agent) startRun(ctx context.Context, run proto.Run) {
 	}
 	go func() {
 		defer func() { <-a.runs }()
-		a.reply(ctx, run.ID, a.runner.RunOnce(ctx, run.Spec, run.Public))
+		if run.Public {
+			a.reply(ctx, run.ID, a.runner.RunPublic(ctx, run.Spec, a.publicDeny(run.Deny)))
+			return
+		}
+		a.reply(ctx, run.ID, a.runner.RunOnce(ctx, run.Spec, false))
 	}()
+}
+
+// publicDeny is what a public run must not reach beyond the machine's
+// interfaces: what the hub sent (its deny list, the address it sees the
+// agent at; an entry that does not parse is skipped) and every public
+// address the agent's services answered, domestic and global.
+func (a *Agent) publicDeny(fromHub []string) []netip.Prefix {
+	var out []netip.Prefix
+	for _, s := range fromHub {
+		if p, err := netip.ParsePrefix(s); err == nil {
+			out = append(out, p.Masked())
+		}
+	}
+	for _, s := range a.pub.known() {
+		if ip, err := netip.ParseAddr(s); err == nil {
+			ip = ip.Unmap()
+			out = append(out, netip.PrefixFrom(ip, ip.BitLen()))
+		}
+	}
+	return out
 }
 
 func (a *Agent) reply(ctx context.Context, id string, res checks.Result) {

@@ -18,12 +18,16 @@ import (
 
 // DefaultPublicIPURLs are global services that answer with the caller's
 // address: Cloudflare's trace ("ip=…" among other lines) or a bare address.
-// All of them answer over IPv4 only: on a dual-stack line a service that
-// answers over either would flip between the two with Happy Eyeballs.
+// All but the last answer over IPv4 only: on a dual-stack line a service that
+// answers over either would flip between the two with Happy Eyeballs. The
+// last (www.cloudflare.com's trace, dual-stack) is the fallback that keeps
+// an IPv6-only agent's address; answers keep the order of the services, so
+// an IPv4 answer always comes first.
 var DefaultPublicIPURLs = []string{
 	"https://1.1.1.1/cdn-cgi/trace",
 	"https://api.ipify.org",
 	"https://ipv4.icanhazip.com",
+	"https://www.cloudflare.com/cdn-cgi/trace",
 }
 
 // DefaultLocalIPURLs are domestic (Russian) services, hosted in Russia: a
@@ -278,3 +282,10 @@ func publicAddr(a netip.Addr) bool {
 }
 
 var cgnat = netip.MustParsePrefix("100.64.0.0/10")
+
+// known is every address the services answered last, without asking.
+func (p *publicIP) known() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append(slices.Clone(p.local), p.global...)
+}

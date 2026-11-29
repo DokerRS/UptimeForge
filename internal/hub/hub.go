@@ -76,6 +76,10 @@ type Hub struct {
 	pmu     sync.Mutex
 	pending map[string]chan checks.Result // run-once requests waiting for agents
 
+	// publicRuns counts the public runs each point is taking now (h.mu):
+	// past PublicAPI.PointRuns more are answered busy (see runStream).
+	publicRuns map[string]int
+
 	// now and liveTicker are the clock of live metrics (live.go); tests
 	// replace them.
 	now        func() time.Time

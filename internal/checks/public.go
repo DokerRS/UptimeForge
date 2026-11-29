@@ -187,6 +187,13 @@ func IsAddrRefusal(err error) bool {
 // be public; a name that does not resolve, or a spec whose host cannot be
 // told, is refused too.
 func PublicTarget(ctx context.Context, spec *Spec, resolve func(ctx context.Context, host string) ([]netip.Addr, error)) error {
+	return PublicTargetFor(ctx, spec, resolve, nil)
+}
+
+// PublicTargetFor is PublicTarget that also refuses an address in nets
+// (InternalFor): the chosen points' own addresses, the hub's, the operator's
+// deny list.
+func PublicTargetFor(ctx context.Context, spec *Spec, resolve func(ctx context.Context, host string) ([]netip.Addr, error), nets []netip.Prefix) error {
 	if spec == nil {
 		return errNoTarget
 	}
@@ -199,7 +206,7 @@ func PublicTarget(ctx context.Context, spec *Spec, resolve func(ctx context.Cont
 		return err
 	}
 	for _, h := range hosts {
-		if err := publicHost(ctx, h, resolve); err != nil {
+		if err := publicHost(ctx, h, resolve, nets); err != nil {
 			return err
 		}
 	}
@@ -218,12 +225,12 @@ func numericHost(host string) bool {
 
 // publicHost checks host exactly as given: what is validated is what the
 // resolver is asked, so no trimming happens here.
-func publicHost(ctx context.Context, host string, resolve func(context.Context, string) ([]netip.Addr, error)) error {
+func publicHost(ctx context.Context, host string, resolve func(context.Context, string) ([]netip.Addr, error), nets []netip.Prefix) error {
 	if host == "" || strings.ContainsAny(host, "[]/@ \t\r\n") {
 		return errNoTarget
 	}
 	if a, err := netip.ParseAddr(host); err == nil {
-		if !IsPublicAddr(a) {
+		if InternalFor(a, nets) {
 			return errNotPublic
 		}
 		return nil
@@ -238,7 +245,7 @@ func publicHost(ctx context.Context, host string, resolve func(context.Context, 
 		return errUnresolvable
 	}
 	for _, a := range addrs {
-		if !IsPublicAddr(a) {
+		if InternalFor(a, nets) {
 			return errNotPublic
 		}
 	}

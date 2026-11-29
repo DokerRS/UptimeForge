@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -212,6 +213,11 @@ type Env struct {
 	// Public marks a run for the public Checks API: it may connect to public
 	// addresses only (see publicdial.go).
 	Public bool
+	// Deny is what a public run on this probe must not reach beyond the
+	// machine's own interfaces, which are added at every run: the probe's
+	// public addresses as services and the hub see them, the operator's
+	// deny list (see InternalFor).
+	Deny []netip.Prefix
 
 	guard *dialGuard // set by Run on public runs
 }

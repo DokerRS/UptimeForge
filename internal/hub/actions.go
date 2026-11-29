@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strings"
 	"time"
@@ -185,7 +186,9 @@ const errNeedsTrusted = "needs a trusted agent: the check carries secrets"
 // Checks API: it runs only on check points (checkers that are not proxy
 // probes, and the hub's own probe), on agents only when they confine it to
 // public addresses (proto.CapPublicDial), with "http" redirects off, and every
-// connection it makes is judged at dial time (checks.Env.Public).
+// connection it makes is judged at dial time (checks.Env.Public) against the
+// point's own addresses and the operator's deny list too (pointDeny). A point
+// takes PublicAPI.PointRuns public runs at once; more are answered busy.
 type RunOptions struct {
 	Public bool
 }
@@ -193,6 +196,71 @@ type RunOptions struct {
 // errUnavailable is the outcome of a public run on a probe that may not or
 // cannot take it.
 const errUnavailable = "unavailable"
+
+// errBusy is the outcome of a public run on a point already taking
+// PublicAPI.PointRuns of them: it is not sent, so the owner's own runs keep
+// the rest of the point's slots.
+const errBusy = "busy"
+
+// pointDeny is what a public run on p must not reach beyond the interfaces
+// of the machine it runs on: the operator's deny list and p's own public
+// addresses (where the hub sees it connect from, what its "what is my
+// address" services answered). Another point's addresses are not in it:
+// they are none of p's business. Callers hold h.mu.
+func (h *Hub) pointDeny(p *probe) []netip.Prefix {
+	out := slices.Clone(h.cfg.PublicAPI.denyNets())
+	host := func(a netip.Addr) {
+		if a = a.Unmap(); a.IsValid() && !slices.Contains(out, netip.PrefixFrom(a, a.BitLen())) {
+			out = append(out, netip.PrefixFrom(a, a.BitLen()))
+		}
+	}
+	host(p.addr)
+	for _, r := range p.hello.PublicIPs {
+		if a, err := netip.ParseAddr(r.IP); err == nil {
+			host(a)
+		}
+	}
+	return out
+}
+
+// PublicDeny is what the API checks a public run's target against before
+// the run (checks.PublicTargetFor): the deny list, every address of the
+// chosen points (pointDeny) and the hub's own interface addresses. It never
+// leaves the hub.
+func (h *Hub) PublicDeny(probeIDs []string) []netip.Prefix {
+	out := checks.HostPrefixes(checks.InterfaceNets())
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out = append(out, h.cfg.PublicAPI.denyNets()...)
+	for _, id := range probeIDs {
+		if p := h.probes[id]; p != nil {
+			out = append(out, h.pointDeny(p)...)
+		}
+	}
+	return out
+}
+
+// takePublicSlot holds one of p's public run slots, false when all are
+// taken. Callers hold h.mu.
+func (h *Hub) takePublicSlot(id string) bool {
+	if h.publicRuns[id] >= h.cfg.PublicAPI.pointRuns() {
+		return false
+	}
+	if h.publicRuns == nil {
+		h.publicRuns = map[string]int{}
+	}
+	h.publicRuns[id]++
+	return true
+}
+
+// freePublicSlot gives back a slot takePublicSlot held.
+func (h *Hub) freePublicSlot(id string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.publicRuns[id]--; h.publicRuns[id] <= 0 {
+		delete(h.publicRuns, id)
+	}
+}
 
 // publicPoint reports whether p may take a public run now: what was listed
 // when the run was asked for may have changed since (a checker turned
@@ -274,6 +342,8 @@ func (h *Hub) runStream(ctx context.Context, spec checks.Spec, probeIDs []string
 		out    RunOutcome
 		runner *runner.Runner
 		conn   *agentConn
+		slot   bool           // holds a public run slot of the point
+		deny   []netip.Prefix // a public run's pointDeny
 	}
 	var targets []target
 	secret := checks.CarriesSecrets(&spec)
@@ -300,6 +370,13 @@ func (h *Hub) runStream(ctx context.Context, spec checks.Spec, probeIDs []string
 		default:
 			t.out.Error = "offline"
 		}
+		if opts.Public && (t.runner != nil || t.conn != nil) {
+			if h.takePublicSlot(id) {
+				t.slot, t.deny = true, h.pointDeny(p)
+			} else {
+				t.runner, t.conn, t.out.Error = nil, nil, errBusy
+			}
+		}
 		targets = append(targets, t)
 	}
 	h.mu.Unlock()
@@ -316,22 +393,35 @@ func (h *Hub) runStream(ctx context.Context, spec checks.Spec, probeIDs []string
 	var now []int
 	for i, t := range targets {
 		o := t.out
+		free := func() {
+			if t.slot {
+				h.freePublicSlot(t.out.Probe)
+			}
+		}
 		switch {
 		case t.runner != nil:
 			r := t.runner
 			go func() {
-				res := r.RunOnce(ctx, spec, opts.Public)
+				defer free()
+				var res checks.Result
+				if opts.Public {
+					res = r.RunPublic(ctx, spec, t.deny)
+				} else {
+					res = r.RunOnce(ctx, spec, false)
+				}
 				o.Result = &res
 				answers <- answer{i, o}
 			}()
 		case t.conn != nil:
-			wait, err := h.sendRun(t.conn, spec, opts.Public)
+			wait, err := h.sendRun(t.conn, spec, opts.Public, t.deny)
 			if err != nil {
+				free()
 				targets[i].out.Error = err.Error()
 				now = append(now, i)
 				continue
 			}
 			go func() {
+				defer free()
 				res, err := wait(ctx)
 				if err != nil {
 					o.Error = err.Error()
@@ -386,7 +476,7 @@ func (h *Hub) runStream(ctx context.Context, spec checks.Spec, probeIDs []string
 
 // sendRun asks an agent to run spec now and returns how to wait for its
 // answer.
-func (h *Hub) sendRun(conn *agentConn, spec checks.Spec, public bool) (wait func(context.Context) (checks.Result, error), err error) {
+func (h *Hub) sendRun(conn *agentConn, spec checks.Spec, public bool, deny []netip.Prefix) (wait func(context.Context) (checks.Result, error), err error) {
 	id := newID()
 	ch := make(chan checks.Result, 1)
 	h.pmu.Lock()
@@ -397,7 +487,11 @@ func (h *Hub) sendRun(conn *agentConn, spec checks.Spec, public bool) (wait func
 		delete(h.pending, id)
 		h.pmu.Unlock()
 	}
-	msg, err := proto.Encode(proto.TypeRun, proto.Run{ID: id, Spec: spec, Public: public})
+	run := proto.Run{ID: id, Spec: spec, Public: public}
+	for _, p := range deny {
+		run.Deny = append(run.Deny, p.String())
+	}
+	msg, err := proto.Encode(proto.TypeRun, run)
 	if err != nil {
 		forget()
 		return nil, err

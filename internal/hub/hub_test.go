@@ -5947,3 +5947,187 @@ func TestRunOnceOrderUnchanged(t *testing.T) {
 		t.Fatalf("outcomes: %+v", got)
 	}
 }
+
+// public_api: deny takes CIDRs and bare addresses, point_runs 1 or 2
+// (default 2); anything else is refused at load. It survives Clone.
+func TestPublicAPIConfig(t *testing.T) {
+	c, err := LoadConfig(writeConfig(t, "public_api:\n  deny: [\"185.71.64.0/22\", \"95.24.1.2\", \"2a01:4f8::/32\", \" 81.2.69.7/24 \"]\n  point_runs: 1\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []netip.Prefix{netip.MustParsePrefix("185.71.64.0/22"), netip.MustParsePrefix("95.24.1.2/32"),
+		netip.MustParsePrefix("2a01:4f8::/32"), netip.MustParsePrefix("81.2.69.0/24")}
+	if !slices.Equal(c.PublicAPI.denyNets(), want) || c.PublicAPI.pointRuns() != 1 {
+		t.Fatalf("deny %v, point_runs %d", c.PublicAPI.denyNets(), c.PublicAPI.pointRuns())
+	}
+	if cl := c.Clone(); cl.PublicAPI == nil || !slices.Equal(cl.PublicAPI.denyNets(), want) || cl.PublicAPI.pointRuns() != 1 {
+		t.Fatalf("clone lost public_api: %+v", cl.PublicAPI)
+	}
+	d, err := LoadConfig(writeConfig(t, "lang: en\n"))
+	if err != nil || d.PublicAPI.denyNets() != nil || d.PublicAPI.pointRuns() != DefaultPublicPointRuns {
+		t.Fatalf("defaults: %v %+v", err, d.PublicAPI)
+	}
+	for _, bad := range []string{
+		"public_api:\n  deny: [\"185.71.64.0/33\"]\n",
+		"public_api:\n  deny: [\"panel.example\"]\n",
+		"public_api:\n  deny: [\"fe80::1%eth0\"]\n",
+		"public_api:\n  point_runs: 3\n",
+		"public_api:\n  point_runs: -1\n",
+		"public_api:\n  allow: []\n",
+	} {
+		if _, err := LoadConfig(writeConfig(t, bad)); err == nil || !strings.Contains(err.Error(), "public_api") && !strings.Contains(err.Error(), "allow") {
+			t.Errorf("%q: %v", bad, err)
+		}
+	}
+}
+
+// withPublicAPI gives a running hub a public_api section.
+func withPublicAPI(t *testing.T, h *Hub, pa PublicAPI) {
+	t.Helper()
+	if err := pa.normalize(); err != nil {
+		t.Fatal(err)
+	}
+	h.mu.Lock()
+	c := *h.cfg
+	c.PublicAPI = &pa
+	h.cfg = &c
+	h.mu.Unlock()
+}
+
+// A public run tells the point what it must not reach beyond its own
+// interfaces: the operator's deny list and the point's own public addresses
+// (where the hub sees it connect from, what its services answered), never
+// another point's. An admin run carries none.
+func TestPublicRunSendsPointDeny(t *testing.T) {
+	h := locHub(t)
+	withPublicAPI(t, h, PublicAPI{Deny: []string{"185.71.64.0/22"}})
+	out := connectFakeHello(h, "chk-petya", proto.Hello{Proto: proto.Version, Caps: []string{proto.CapPublicDial},
+		PublicIPs: []proto.PublicIP{{IP: "95.24.1.2", Group: proto.PublicIPLocal}, {IP: "185.1.1.1", Group: proto.PublicIPGlobal}}})
+	connectFake(h, "chk-vasya")
+	h.mu.Lock()
+	h.probes["chk-petya"].addr = netip.MustParseAddr("95.24.1.2")
+	h.probes["chk-vasya"].addr = netip.MustParseAddr("46.4.4.4")
+	h.mu.Unlock()
+	plain := checks.Spec{Type: "tcp", TCP: &checks.TCPParams{Address: "1.2.3.4:443"}}
+	streamAll(cancelled(), h, plain, []string{"chk-petya"}, RunOptions{Public: true})
+	run, sent := sentRun(t, out)
+	if !sent {
+		t.Fatal("no public run sent")
+	}
+	slices.Sort(run.Deny)
+	if want := []string{"185.1.1.1/32", "185.71.64.0/22", "95.24.1.2/32"}; !slices.Equal(run.Deny, want) {
+		t.Fatalf("deny sent %v, want %v", run.Deny, want)
+	}
+	streamAll(cancelled(), h, plain, []string{"chk-petya"}, RunOptions{})
+	if run, _ := sentRun(t, out); run.Public || len(run.Deny) != 0 {
+		t.Fatalf("admin run: public %v, deny %v", run.Public, run.Deny)
+	}
+}
+
+// What the API checks a target against before a run: the deny list, every
+// chosen point's own addresses and the hub's own.
+func TestPublicDenyPreflight(t *testing.T) {
+	h := locHub(t)
+	withPublicAPI(t, h, PublicAPI{Deny: []string{"185.71.64.0/22"}})
+	connectFakeHello(h, "chk-petya", proto.Hello{Proto: proto.Version, Caps: []string{proto.CapPublicDial},
+		PublicIPs: []proto.PublicIP{{IP: "185.1.1.1", Group: proto.PublicIPGlobal}}})
+	connectFake(h, "chk-vasya")
+	h.mu.Lock()
+	h.probes["chk-petya"].addr = netip.MustParseAddr("95.24.1.2")
+	h.probes["chk-vasya"].addr = netip.MustParseAddr("46.4.4.4")
+	h.mu.Unlock()
+	nets := h.PublicDeny([]string{"chk-petya", "hub-own"})
+	for _, a := range []string{"185.71.65.1", "95.24.1.2", "185.1.1.1"} {
+		if !checks.InternalFor(netip.MustParseAddr(a), nets) {
+			t.Errorf("%s not refused", a)
+		}
+	}
+	if checks.InternalFor(netip.MustParseAddr("46.4.4.4"), nets) {
+		t.Error("an address of a point not chosen is refused")
+	}
+	for _, p := range checks.InterfaceNets() {
+		if !slices.Contains(nets, netip.PrefixFrom(p.Addr(), p.Addr().BitLen())) {
+			t.Errorf("the hub's own address %s is missing", p.Addr())
+		}
+	}
+}
+
+// The hub's own probe holds a public run to the deny list as well.
+func TestPublicRunOnHubRefusesDenied(t *testing.T) {
+	h := runningLocHub(t)
+	withPublicAPI(t, h, PublicAPI{Deny: []string{"93.184.215.0/24"}})
+	spec := checks.Spec{Type: "tcp", Timeout: checks.Duration(5 * time.Second), TCP: &checks.TCPParams{Address: "93.184.215.14:443"}}
+	o := outcomeOf(streamAll(context.Background(), h, spec, []string{"hub-own"}, RunOptions{Public: true}), "hub-own")
+	if o.Result == nil || o.Result.Status != checks.Down || o.Result.Reason != "refused" {
+		t.Fatalf("public run on the hub reached a denied address: %+v (%+v)", o, o.Result)
+	}
+}
+
+// A point takes point_runs public runs at once: more are answered busy
+// without reaching it, while the owner's own runs still go through. A slot
+// frees when its run answers.
+func TestPublicRunsCappedPerPoint(t *testing.T) {
+	h := locHub(t)
+	out := connectFake(h, "chk-petya")
+	plain := checks.Spec{Type: "tcp", TCP: &checks.TCPParams{Address: "1.2.3.4:443"}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var wg sync.WaitGroup
+	for range DefaultPublicPointRuns {
+		wg.Go(func() { streamAll(ctx, h, plain, []string{"chk-petya"}, RunOptions{Public: true}) })
+	}
+	var held []proto.Run
+	for range DefaultPublicPointRuns {
+		select {
+		case msg := <-out:
+			var env proto.Envelope
+			var run proto.Run
+			if json.Unmarshal(msg, &env) != nil || json.Unmarshal(env.Data, &run) != nil || !run.Public {
+				t.Fatalf("not a public run: %s", msg)
+			}
+			held = append(held, run)
+		case <-time.After(5 * time.Second):
+			t.Fatal("a public run within the cap did not reach the agent")
+		}
+	}
+	for range 3 {
+		o := outcomeOf(streamAll(cancelled(), h, plain, []string{"chk-petya"}, RunOptions{Public: true}), "chk-petya")
+		if o.Error != errBusy || o.Result != nil {
+			t.Fatalf("a public run past the cap: %+v", o)
+		}
+	}
+	if run, sent := sentRun(t, out); sent {
+		t.Fatalf("a public run past the cap reached the agent: %+v", run)
+	}
+	streamAll(cancelled(), h, plain, []string{"chk-petya"}, RunOptions{})
+	if run, sent := sentRun(t, out); !sent || run.Public {
+		t.Fatalf("the owner's run: sent %v, public %v", sent, run.Public)
+	}
+	// Another point has slots of its own.
+	other := connectFake(h, "chk-vasya")
+	streamAll(cancelled(), h, plain, []string{"chk-vasya"}, RunOptions{Public: true})
+	if _, sent := sentRun(t, other); !sent {
+		t.Fatal("another point's public run was held to this one's cap")
+	}
+	// One answer frees one slot.
+	h.runResult(proto.RunResult{ID: held[0].ID, Result: checks.Result{CheckID: held[0].Spec.ID, Status: checks.Up, At: time.Now()}})
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		streamAll(cancelled(), h, plain, []string{"chk-petya"}, RunOptions{Public: true})
+		if _, sent := sentRun(t, out); sent {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("an answered run kept its slot")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	wg.Wait()
+	h.mu.Lock()
+	left := h.publicRuns["chk-petya"]
+	h.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("%d slots still held after every run ended", left)
+	}
+}

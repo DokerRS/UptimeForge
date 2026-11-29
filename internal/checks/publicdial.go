@@ -14,8 +14,9 @@ import (
 // can resolve elsewhere by the time it is dialed (DNS rebinding) and an
 // HTTP redirect names a new host, so every connection of the run is judged
 // again on the address the socket is about to connect to: Run gives the
-// checker a dialer whose Control hook refuses anything IsPublicAddr does
-// not accept, xray's own dials go through the same judgement (see
+// checker a dialer whose Control hook refuses anything internal for this
+// point (InternalFor: not public, or the point's own addresses and networks,
+// see pointnets.go), xray's own dials go through the same judgement (see
 // xray.StartGuarded), ping checks its address before sending. Any refusal
 // turns the result into down/refused, whatever the checker made of the
 // failed dial.
@@ -34,12 +35,16 @@ func publicDialRunnable(typ string) bool {
 }
 
 // dialGuard judges the connections of one public run and remembers whether
-// it refused any.
-type dialGuard struct{ refused atomic.Bool }
+// it refused any. nets are the point's own addresses and networks, and
+// whatever else the run must not reach (Env.Deny).
+type dialGuard struct {
+	refused atomic.Bool
+	nets    []netip.Prefix
+}
 
 // Allow says whether the run may connect to ap, and remembers a refusal.
 func (g *dialGuard) Allow(ap netip.AddrPort) bool {
-	if publicDialAllowed(ap) {
+	if publicDialAllowed(ap, g.nets) {
 		return true
 	}
 	g.refused.Store(true)
@@ -69,8 +74,8 @@ func (e *Env) allowIP(ip net.IP) bool {
 	return ok && e.guard.Allow(netip.AddrPortFrom(a.Unmap(), 0))
 }
 
-func publicDialAllowed(ap netip.AddrPort) bool {
-	if IsPublicAddr(ap.Addr()) {
+func publicDialAllowed(ap netip.AddrPort, nets []netip.Prefix) bool {
+	if !InternalFor(ap.Addr(), nets) {
 		return true
 	}
 	testPublicMu.Lock()
@@ -117,7 +122,9 @@ func publicGate(s *Spec, env *Env) (r Result, ok bool) {
 		// Where the proxy connects is beyond this probe's sight.
 		return Result{Status: Down, Reason: "unavailable", Error: "a probe behind an upstream proxy takes no public runs"}, false
 	}
-	env.guard = &dialGuard{}
+	// The machine's interfaces are read now: an address it got since the
+	// last run counts from this one on.
+	env.guard = &dialGuard{nets: append(InterfaceNets(), env.Deny...)}
 	env.Dial = env.guard.dialer().DialContext
 	return Result{}, true
 }

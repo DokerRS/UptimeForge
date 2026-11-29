@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -85,5 +86,17 @@ func TestBrokenViaReportsDown(t *testing.T) {
 	// A run from the UI says the same.
 	if res := r.RunOnce(context.Background(), checks.Spec{ID: "b", Type: "tcp", TCP: &checks.TCPParams{Address: "127.0.0.1:1"}}, false); res.Reason != "via" {
 		t.Fatalf("RunOnce: got %+v, want reason via", res)
+	}
+}
+
+// A public run is held to what the caller says the probe must not reach
+// beyond its interfaces (its own public addresses, the deny list).
+func TestRunPublicDeny(t *testing.T) {
+	r := New(context.Background(), slog.Default(), func(checks.Result) {})
+	defer r.Stop()
+	spec := checks.Spec{ID: "p", Type: "tcp", Timeout: checks.Duration(2 * time.Second), TCP: &checks.TCPParams{Address: "95.24.1.2:22"}}
+	res := r.RunPublic(context.Background(), spec, []netip.Prefix{netip.MustParsePrefix("95.24.1.0/24")})
+	if res.Status != checks.Down || res.Reason != "refused" {
+		t.Fatalf("a public run reached a denied address: %+v", res)
 	}
 }

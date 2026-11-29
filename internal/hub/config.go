@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
@@ -48,6 +49,66 @@ type Config struct {
 	// AgentUpdate is which agents the hub updates to its own version: all
 	// (the default when empty), checkers, or off.
 	AgentUpdate string `yaml:"agent_update" json:"agent_update,omitempty"`
+	// PublicAPI tunes the public Checks API. It comes from the config file
+	// only (nil: the defaults).
+	PublicAPI *PublicAPI `yaml:"public_api" json:"-"`
+}
+
+// PublicAPI is the operator's say over public runs.
+type PublicAPI struct {
+	// Deny lists networks (CIDR, or a bare address) no public run may reach
+	// from any point: the owner's servers, the hub's public address behind
+	// NAT. It is sent to the points with every public run.
+	Deny []string `yaml:"deny" json:"deny,omitempty"`
+	// PointRuns is how many public runs one point takes at once (default
+	// 2). An agent runs at most 4 checks on demand at once; half of them
+	// stay for the owner's runs.
+	PointRuns int `yaml:"point_runs" json:"point_runs,omitempty"`
+
+	nets []netip.Prefix // Deny, parsed by normalize
+}
+
+// DefaultPublicPointRuns is PublicAPI.PointRuns when unset, and its maximum.
+const DefaultPublicPointRuns = 2
+
+// denyNets is Deny parsed; nil without a PublicAPI.
+func (p *PublicAPI) denyNets() []netip.Prefix {
+	if p == nil {
+		return nil
+	}
+	return p.nets
+}
+
+// pointRuns is PointRuns with the default filled in.
+func (p *PublicAPI) pointRuns() int {
+	if p == nil || p.PointRuns == 0 {
+		return DefaultPublicPointRuns
+	}
+	return p.PointRuns
+}
+
+// normalize parses and validates the section.
+func (p *PublicAPI) normalize() error {
+	if p.PointRuns < 0 || p.PointRuns > DefaultPublicPointRuns {
+		return fmt.Errorf("public_api.point_runs must be 1 to %d: an agent runs at most 4 checks on demand at once, half stay for yours", DefaultPublicPointRuns)
+	}
+	p.nets = nil
+	for _, s := range p.Deny {
+		s = strings.TrimSpace(s)
+		pfx, err := netip.ParsePrefix(s)
+		if err != nil {
+			a, aerr := netip.ParseAddr(s)
+			if aerr != nil || a.Zone() != "" {
+				return fmt.Errorf("public_api.deny: %q is not a CIDR or an address", s)
+			}
+			pfx = netip.PrefixFrom(a.Unmap(), a.Unmap().BitLen())
+		}
+		if pfx.Addr().Is4In6() {
+			return fmt.Errorf("public_api.deny: %q: write IPv4 networks as IPv4", s)
+		}
+		p.nets = append(p.nets, pfx.Masked())
+	}
+	return nil
 }
 
 // Agent update modes (Config.AgentUpdate).
@@ -372,6 +433,11 @@ func (c *Config) normalize() error {
 			{Type: "tcp", TCP: &checks.TCPParams{Address: "8.8.8.8:443"}},
 		}
 	}
+	if c.PublicAPI != nil {
+		if err := c.PublicAPI.normalize(); err != nil {
+			return err
+		}
+	}
 	switch c.AgentUpdate {
 	case "", AgentUpdateAll, AgentUpdateCheckers, AgentUpdateOff:
 	default:
@@ -675,6 +741,11 @@ func (c *Config) Clone() *Config {
 	out := &Config{}
 	json.Unmarshal(b, out)
 	out.Listen, out.DataDir, out.AdminToken = c.Listen, c.DataDir, c.AdminToken
+	if c.PublicAPI != nil {
+		pa := *c.PublicAPI
+		pa.Deny, pa.nets = slices.Clone(pa.Deny), slices.Clone(pa.nets)
+		out.PublicAPI = &pa
+	}
 	out.Probes = make([]ProbeConfig, len(c.Probes))
 	for i, p := range c.Probes {
 		b, _ := json.Marshal(p)

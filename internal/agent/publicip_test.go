@@ -371,3 +371,27 @@ func TestCheckerMarkerWrittenOnce(t *testing.T) {
 		t.Fatalf("marker still there: %v", err)
 	}
 }
+
+// An IPv6-only agent keeps a public address: the last global service answers
+// over either family. Its answer comes after every IPv4 one, so a dual-stack
+// line still leads with its IPv4 address (the hello's old field, and the
+// order the hub's split labelling reads them in).
+func TestDualStackFallbackLast(t *testing.T) {
+	if n := len(DefaultPublicIPURLs); DefaultPublicIPURLs[n-1] != "https://www.cloudflare.com/cdn-cgi/trace" || DefaultPublicIPURLs[0] != "https://1.1.1.1/cdn-cgi/trace" {
+		t.Fatalf("global services %v", DefaultPublicIPURLs)
+	}
+	v4 := serveBody(t, "fl=1\nip=198.51.100.9\n")
+	dual := serveBody(t, "fl=1\nip=2a01:4f8::9\n")
+	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "no", 502) }))
+	defer down.Close()
+	var p publicIP
+	first, all := p.get(context.Background(), nil, []string{v4, down.URL, dual}, nil)
+	want := []proto.PublicIP{{IP: "198.51.100.9", Group: proto.PublicIPGlobal}, {IP: "2a01:4f8::9", Group: proto.PublicIPGlobal}}
+	if first != "198.51.100.9" || !slices.Equal(all, want) {
+		t.Fatalf("dual-stack: %q %+v", first, all)
+	}
+	var only6 publicIP
+	if first, _ := only6.get(context.Background(), nil, []string{down.URL, down.URL, dual}, nil); first != "2a01:4f8::9" {
+		t.Fatalf("IPv6-only: %q", first)
+	}
+}

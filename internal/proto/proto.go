@@ -190,6 +190,10 @@ type Run struct {
 	// Public marks a run for the public Checks API: every connection it makes
 	// must go to a public address (see CapPublicDial).
 	Public bool `json:"public,omitempty"`
+	// Deny is what a public run must not reach beyond the agent's own
+	// interfaces and public addresses (CIDRs): the operator's deny list and the
+	// agent's address as the hub sees it.
+	Deny []string `json:"deny,omitempty"`
 }
 
 type RunResult struct {
