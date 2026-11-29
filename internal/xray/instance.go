@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"sync"
 
 	xnet "github.com/xtls/xray-core/common/net"
 	xcore "github.com/xtls/xray-core/core"
@@ -33,12 +34,23 @@ func Start(target, via Outbound, logLevel string) (*Instance, error) {
 	return startConfig(cfg)
 }
 
+// newMu serializes xcore.New: it sets xray-core's package-level system
+// dialer (transport/internet.InitSystemDialer), and two checks starting at
+// once raced on it.
+var newMu sync.Mutex
+
+func newCore(pb *xcore.Config) (*xcore.Instance, error) {
+	newMu.Lock()
+	defer newMu.Unlock()
+	return xcore.New(pb)
+}
+
 func startConfig(cfg []byte) (*Instance, error) {
 	pb, err := serial.LoadJSONConfig(bytes.NewReader(cfg))
 	if err != nil {
 		return nil, fmt.Errorf("xray config: %w", err)
 	}
-	inst, err := xcore.New(pb)
+	inst, err := newCore(pb)
 	if err != nil {
 		return nil, fmt.Errorf("xray init: %w", err)
 	}
@@ -151,7 +163,7 @@ func StartServer(config string) (*Instance, error) {
 	if err != nil {
 		return nil, err
 	}
-	inst, err := xcore.New(pb)
+	inst, err := newCore(pb)
 	if err != nil {
 		return nil, err
 	}
