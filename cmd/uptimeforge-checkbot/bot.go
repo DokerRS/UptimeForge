@@ -1,0 +1,753 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math"
+	"net/url"
+	"runtime/debug"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// The dialogue: which updates the bot listens to, what a mention starts, and
+// what each button of a picker does. Runs and the card edits are in run.go.
+// State lives in memory only; a restart forgets every picker, and a press on
+// one then gets "Запрос устарел".
+//
+// Handle never waits on the network beyond answering a press: Telegram wants
+// a press answered within seconds, and the poll loop must not queue presses
+// behind a slow hub. Everything else runs in goroutines that Wait covers.
+//
+// Logs carry update ids, chat and thread ids, picker ids and outcome codes,
+// never the message text, the target, its labels or who wrote it.
+
+type Config struct {
+	Chat     int64
+	Thread   int
+	Admins   map[int64]bool // no limit of one run at a time
+	Username string         // the bot's own, from getMe; a leading "@" is dropped
+	BotID    int64          // the bot's user id, from getMe: text_mention and own cards
+	Zone     *time.Location // time zone of the result footer; nil keeps cardZone
+}
+
+const (
+	pickerTTL = 10 * time.Minute // a picker nobody presses expires
+	resultTTL = 30 * time.Minute // a result keeps its buttons this long
+	errorTTL  = 60 * time.Second // short error replies are deleted after this
+	rightsTTL = 10 * time.Minute // the bot's own delete right, once asked, is trusted this long
+	// deleteTimeout bounds the delete of a message with a key, which goes
+	// out even while the process stops.
+	deleteTimeout = 15 * time.Second
+)
+
+type phase int
+
+const (
+	phasePicking phase = iota // the picker's buttons
+	phaseRunning              // a run is editing the card
+	phaseDone                 // the result with «Ещё раз» / «Другие точки»
+)
+
+// session is one picker card and what became of it. Its fields are guarded by
+// Bot.mu; ref and ed never change, and ed has its own lock.
+type session struct {
+	p       *Picker
+	ref     Ref
+	replyTo int // what short replies answer: the author's message, or the card when that was deleted
+	phase   phase
+	touched time.Time // the last press, or the end of the last run
+	result  Card      // the last result, kept to take its buttons off later
+	ed      *editor
+}
+
+type Bot struct {
+	cfg   Config
+	api   *API
+	tg    *TG
+	clock func() time.Time
+
+	// Seams for tests: timers (auto-delete, paced edits), picker ids, logs.
+	after func(time.Duration, func())
+	newID func() string
+	log   *slog.Logger
+	// onPanic, if set, hears every recovered panic (tests).
+	onPanic func(where string, r any)
+
+	mu       sync.Mutex
+	sessions map[string]*session
+	running  map[int64]int // runs going, per author
+	noticed  bool          // the "give me delete rights" notice was shown
+	noticing bool          // ... is being sent
+	rightsAt time.Time     // when the bot's delete right was last asked (zero: never)
+	rightsOK bool          // ... and the answer
+
+	seq   atomic.Uint64  // orders the states of the cards (editor.push)
+	work  sync.WaitGroup // handlers and runs
+	tasks atomic.Int64   // handlers going (runs not counted)
+}
+
+// New makes the bot. clock nil means time.Now.
+func New(cfg Config, api *API, tg *TG, clock func() time.Time) *Bot {
+	if clock == nil {
+		clock = time.Now
+	}
+	cfg.Username = strings.TrimPrefix(strings.TrimSpace(cfg.Username), "@")
+	if cfg.Zone != nil {
+		cardZone = cfg.Zone
+	}
+	b := &Bot{
+		cfg: cfg, api: api, tg: tg, clock: clock,
+		newID:    randomID,
+		log:      slog.Default(),
+		sessions: make(map[string]*session),
+		running:  make(map[int64]int),
+	}
+	b.after = func(d time.Duration, f func()) {
+		time.AfterFunc(d, func() {
+			defer b.guard("timer")
+			f()
+		})
+	}
+	return b
+}
+
+// randomID names a picker in callback data. Random, not a counter: a press on
+// a card from before a restart must not reach a new picker with the same id.
+func randomID() string {
+	var b [6]byte
+	rand.Read(b[:]) // never fails
+	return base64.RawURLEncoding.EncodeToString(b[:])
+}
+
+// Wait returns once every handler and run has finished; main calls it after
+// the ctx given to Handle is cancelled.
+func (b *Bot) Wait() { b.work.Wait() }
+
+// guard is deferred at the top of every goroutine and loop step: a panic is
+// logged (the value's type and the stack, never the value, which could carry
+// message text) and swallowed, so one poison update cannot crash the process.
+func guard(lg *slog.Logger, where string) {
+	if r := recover(); r != nil {
+		reportPanic(lg, where, r)
+	}
+}
+
+func reportPanic(lg *slog.Logger, where string, r any) {
+	lg.Error("panic", "where", where, "type", fmt.Sprintf("%T", r), "stack", string(debug.Stack()))
+}
+
+// guard is the bot's: it also tells onPanic, which tests set to fail on a
+// panic they do not expect.
+func (b *Bot) guard(where string) {
+	if r := recover(); r != nil {
+		reportPanic(b.log, where, r)
+		if b.onPanic != nil {
+			b.onPanic(where, r)
+		}
+	}
+}
+
+// spawn runs f as a handler: counted in tasks and covered by Wait.
+func (b *Bot) spawn(f func()) {
+	b.work.Add(1)
+	b.tasks.Add(1)
+	go func() {
+		defer b.work.Done()
+		defer b.tasks.Add(-1)
+		defer b.guard("handler")
+		f()
+	}()
+}
+
+// nextSeq numbers a state of a card; a higher number is a newer state.
+func (b *Bot) nextSeq() uint64 { return b.seq.Add(1) }
+
+// Handle takes one update from the poll loop. A press is answered before it
+// returns; the rest goes on in goroutines under ctx, which should live as
+// long as the process.
+func (b *Bot) Handle(ctx context.Context, u Update) {
+	switch {
+	case u.Callback != nil:
+		b.onPress(ctx, u.ID, u.Callback)
+	case u.Message != nil && b.wanted(u.Message):
+		m := u.Message
+		b.spawn(func() { b.onMessage(ctx, u.ID, m) })
+	}
+}
+
+func (b *Bot) inTopic(m *Message) bool {
+	return m != nil && m.Chat.ID == b.cfg.Chat && m.Thread == b.cfg.Thread
+}
+
+// wanted: a person's message in the topic that mentions the bot.
+func (b *Bot) wanted(m *Message) bool {
+	if !b.inTopic(m) || m.From == nil || m.From.IsBot {
+		return false
+	}
+	text, ents := content(m)
+	return b.mentioned(text, ents)
+}
+
+// content is a message's text, or the caption of a photo or file.
+func content(m *Message) (string, []Entity) {
+	if m.Text != "" {
+		return m.Text, m.Entities
+	}
+	return m.Caption, m.CaptionEntities
+}
+
+func (b *Bot) mentioned(text string, ents []Entity) bool {
+	for _, e := range ents {
+		switch e.Type {
+		case "mention":
+			if b.cfg.Username != "" && strings.EqualFold(EntityText(text, e), "@"+b.cfg.Username) {
+				return true
+			}
+		case "text_mention":
+			if e.User != nil && b.cfg.BotID != 0 && e.User.ID == b.cfg.BotID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (b *Bot) isSelf(u *User) bool {
+	if u == nil {
+		return false
+	}
+	if b.cfg.BotID != 0 {
+		return u.ID == b.cfg.BotID
+	}
+	return u.IsBot && strings.EqualFold(u.Username, b.cfg.Username)
+}
+
+func isHysteria(t Target) bool {
+	if t.Kind != KindShare {
+		return false
+	}
+	scheme, _, _ := strings.Cut(t.Raw, "://")
+	scheme = strings.ToLower(scheme)
+	return scheme == "hy2" || scheme == "hysteria2"
+}
+
+// credentialed: the target itself carries a secret, whatever detect says or
+// whether it can be asked. Keys (Hysteria too) and MTProxy links always do;
+// a SOCKS link or a site with a login does.
+func credentialed(t Target) bool {
+	switch t.Kind {
+	case KindShare, KindTGProxy:
+		return true
+	case KindTGSocks:
+		_, q, _ := strings.Cut(t.Raw, "?")
+		v, _ := url.ParseQuery(q)
+		return v.Get("user") != "" || v.Get("pass") != ""
+	case KindURL:
+		u, err := url.Parse(t.Raw)
+		return err == nil && u.User != nil
+	}
+	return false
+}
+
+// onMessage: a mention in the topic. The target comes from the message, else
+// from the one it replies to; then detect, the target's message deleted when
+// it carries a secret, the points, and the picker.
+func (b *Bot) onMessage(ctx context.Context, upd int, m *Message) {
+	lg := b.log.With("update", upd, "chat", m.Chat.ID, "thread", m.Thread)
+	text, ents := content(m)
+	src := m // the message with the target
+	t, ok := Extract(text, ents)
+	if !ok && m.ReplyTo != nil && !b.isSelf(m.ReplyTo.From) {
+		rt, re := content(m.ReplyTo)
+		if t, ok = Extract(rt, re); ok {
+			src = m.ReplyTo
+		}
+	}
+	if !ok {
+		b.reply(ctx, lg, "help", HelpCard(), m.ID, false)
+		return
+	}
+	// hide deletes the target's message (once); replies then answer the
+	// mention, or nothing when the mention itself was deleted. A delete that
+	// fails leaves the key visible, and the cards say so.
+	author := *m.From
+	to := addressee{msg: m.ID, who: &author}
+	deleted, tried := false, false
+	hide := func() {
+		if tried {
+			return
+		}
+		tried = true
+		deleted = b.deleteSecret(ctx, lg, src)
+		to.undeleted = !deleted
+		if deleted && src == m {
+			to.msg = 0
+		}
+	}
+	// Credentials are known from the target itself: they go before anything
+	// else is done with it, the hub's detect included.
+	if credentialed(t) {
+		hide()
+	}
+	if t.Kind == KindTGSocks || isHysteria(t) {
+		// The API cannot check these; nothing is sent to it.
+		kind := ErrHysteria
+		if t.Kind == KindTGSocks {
+			kind = ErrSocksLink
+		}
+		b.fail(ctx, lg, kind, 0, to)
+		return
+	}
+
+	det, err := b.api.Detect(ctx, t.APITarget())
+	if err != nil {
+		b.apiFailed(ctx, lg, "detect", err, to)
+		return
+	}
+	if det.Secret {
+		hide()
+	}
+	all, err := b.api.Locations(ctx)
+	if err != nil {
+		b.apiFailed(ctx, lg, "locations", err, to)
+		return
+	}
+	locs := pickerLocations(all, det)
+	if len(locs) == 0 {
+		b.fail(ctx, lg, ErrNoPoints, 0, to)
+		return
+	}
+
+	p := &Picker{
+		ID: b.newID(), Author: author, Target: t, Det: det,
+		Locs: locs, Picked: make([]bool, len(locs)), Deleted: deleted, Undeleted: to.undeleted,
+		Note: t.Note, At: b.clock(),
+	}
+	card, kb := PickerCard(p)
+	ref, err := b.tg.SendCard(ctx, b.cfg.Chat, b.cfg.Thread, card, kb, to.msg)
+	if err != nil {
+		lg.Warn("checkbot: picker not sent", "outcome", "send_failed", "err", err)
+		if deleted && ctx.Err() == nil {
+			// The key is gone and nothing came instead: say something.
+			b.fail(ctx, lg, ErrServiceDown, 0, to)
+		}
+		return
+	}
+	s := &session{p: p, ref: ref, replyTo: to.msg, phase: phasePicking, touched: b.clock(), ed: newEditor(b, ref)}
+	if s.replyTo == 0 {
+		s.replyTo = ref.ID
+	}
+	b.mu.Lock()
+	b.sessions[p.ID] = s
+	b.mu.Unlock()
+	lg.Info("checkbot: picker sent", "outcome", "picker", "picker", p.ID, "points", len(locs),
+		"secret", det.Secret, "deleted", deleted)
+}
+
+// deleteSecret deletes the message with a secret. Without the right to, the
+// topic is told once per process (the notice stays: it is for the admins),
+// and the check goes on. The delete goes out even when ctx ends (the
+// process stops): the key must not stay because of that.
+func (b *Bot) deleteSecret(ctx context.Context, lg *slog.Logger, m *Message) bool {
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deleteTimeout)
+	defer cancel()
+	err := b.tg.Delete(dctx, b.cfg.Chat, m.ID)
+	if errors.Is(err, ErrNotDeletable) && !b.mayDelete(dctx, lg) {
+		// Telegram says "can't be deleted" also once the right is taken away.
+		err = ErrNoRights
+	}
+	switch {
+	case err == nil:
+		return true
+	case errors.Is(err, ErrNotDeletable):
+		// Too old to delete: no one could, rights would not help.
+		lg.Warn("checkbot: message with a key can't be deleted", "outcome", "not_deletable")
+	case errors.Is(err, ErrNoRights):
+		lg.Warn("checkbot: may not delete the message with a key", "outcome", "no_delete_rights")
+		b.mu.Lock()
+		show := !b.noticed && !b.noticing
+		b.noticing = b.noticing || show
+		b.mu.Unlock()
+		if show {
+			sent := b.reply(ctx, lg, kindNames[ErrNoDeleteRights], ErrorCard(ErrNoDeleteRights, 0, nil, false), m.ID, false)
+			b.mu.Lock()
+			b.noticing = false
+			b.noticed = b.noticed || sent
+			b.mu.Unlock()
+		}
+	default:
+		lg.Warn("checkbot: message with a key not deleted", "outcome", "delete_failed", "err", err)
+	}
+	return false
+}
+
+// mayDelete reports whether the bot holds the right to delete messages in
+// the group, asked of Telegram at most once per rightsTTL. When it cannot be
+// asked, the answer is yes: the notice is for a right known to be missing.
+func (b *Bot) mayDelete(ctx context.Context, lg *slog.Logger) bool {
+	now := b.clock()
+	b.mu.Lock()
+	if !b.rightsAt.IsZero() && now.Sub(b.rightsAt) < rightsTTL {
+		defer b.mu.Unlock()
+		return b.rightsOK
+	}
+	b.mu.Unlock()
+	if b.cfg.BotID == 0 {
+		return true
+	}
+	ok, err := b.tg.CanDelete(ctx, b.cfg.Chat, b.cfg.BotID)
+	if err != nil {
+		lg.Warn("checkbot: delete right not checked", "err", err)
+		return true
+	}
+	b.mu.Lock()
+	b.rightsAt, b.rightsOK = now, ok
+	b.mu.Unlock()
+	return ok
+}
+
+// addressee is whom a short reply answers: the message (0: none), its
+// author (nil: no one), and whether the author's key could not be deleted.
+type addressee struct {
+	msg       int
+	who       *User
+	undeleted bool
+}
+
+// reply posts a short card answering replyTo (0: none). A temporary one is
+// deleted after errorTTL. It reports whether the card went out.
+func (b *Bot) reply(ctx context.Context, lg *slog.Logger, outcome string, card Card, replyTo int, temporary bool) bool {
+	ref, err := b.tg.SendCard(ctx, b.cfg.Chat, b.cfg.Thread, card, nil, replyTo)
+	if err != nil {
+		lg.Warn("checkbot: reply not sent", "outcome", outcome, "err", err)
+		return false
+	}
+	lg.Info("checkbot: replied", "outcome", outcome)
+	if temporary {
+		b.after(errorTTL, func() {
+			if err := b.tg.Delete(context.Background(), ref.Chat, ref.ID); err != nil {
+				b.log.Warn("checkbot: error reply not deleted", "chat", ref.Chat, "msg", ref.ID, "err", err)
+			}
+		})
+	}
+	return true
+}
+
+func (b *Bot) fail(ctx context.Context, lg *slog.Logger, kind ErrKind, n int, to addressee) {
+	b.reply(ctx, lg, kindNames[kind], ErrorCard(kind, n, to.who, to.undeleted), to.msg, true)
+}
+
+// apiFailed answers a failed API call, unless the process is stopping.
+func (b *Bot) apiFailed(ctx context.Context, lg *slog.Logger, step string, err error, to addressee) {
+	if ctx.Err() != nil {
+		return
+	}
+	kind, n := errKind(err)
+	logAPIError(lg, step, kind, err)
+	b.fail(ctx, lg, kind, n, to)
+}
+
+// logAPIError: the hub down (401 among these: the token needs a look) is an
+// error; a refusal is the user's target and only a warning.
+func logAPIError(lg *slog.Logger, step string, kind ErrKind, err error) {
+	if kind == ErrServiceDown {
+		lg.Error("checkbot: checks API failed", "step", step, "outcome", kindNames[kind], "err", safeErr(err))
+		return
+	}
+	lg.Warn("checkbot: checks API refused", "step", step, "outcome", kindNames[kind], "err", safeErr(err))
+}
+
+// errKind maps an API error to the reply people see.
+func errKind(err error) (ErrKind, int) {
+	var rl *RateLimited
+	if errors.As(err, &rl) {
+		return ErrRateLimited, int(math.Ceil(rl.After.Seconds()))
+	}
+	var ae *APIError
+	if errors.As(err, &ae) {
+		switch {
+		case ae.IsHysteria():
+			return ErrHysteria, 0
+		case ae.IsRefusedAddr():
+			return ErrRefusedAddr, 0
+		case ae.IsNotUnderstood():
+			return ErrNotUnderstood, 0
+		case ae.IsNoLocation():
+			return ErrNoPoints, 0
+		}
+	}
+	return ErrServiceDown, 0
+}
+
+// safeErr is an error for the logs: an APIError by its status only, as its
+// message is the hub's text, which is not ours to vouch for.
+func safeErr(err error) string {
+	var ae *APIError
+	if errors.As(err, &ae) {
+		return "checks API: status " + strconv.Itoa(ae.Status)
+	}
+	return err.Error()
+}
+
+var kindNames = map[ErrKind]string{
+	ErrNotUnderstood:  "not_understood",
+	ErrHysteria:       "hysteria",
+	ErrSocksLink:      "socks_link",
+	ErrRefusedAddr:    "refused_addr",
+	ErrRateLimited:    "rate_limited",
+	ErrServiceDown:    "service_down",
+	ErrNoPoints:       "no_points",
+	ErrBusy:           "busy",
+	ErrNoDeleteRights: "no_delete_rights_notice",
+}
+
+// ---- buttons ----
+
+// parseData reads "p:<id>:<action>" and "p:<id>:t:<index>".
+func parseData(data string) (id, action string, idx int, ok bool) {
+	parts := strings.Split(data, ":")
+	if len(parts) < 3 || parts[0] != "p" || parts[1] == "" {
+		return "", "", 0, false
+	}
+	id, action = parts[1], parts[2]
+	switch {
+	case action == cbToggle && len(parts) == 4:
+		n, err := strconv.Atoi(parts[3])
+		if err != nil || n < 0 {
+			return "", "", 0, false
+		}
+		idx = n
+	case action == cbToggle || len(parts) != 3:
+		return "", "", 0, false
+	}
+	return id, action, idx, true
+}
+
+// press is what a button press leads to, worked out under the lock and done
+// after it: Telegram and the API are never called with Bot.mu held.
+type press struct {
+	toast   string
+	outcome string
+	edit    bool // show card/kb now
+	seq     uint64
+	card    Card
+	kb      *Keyboard
+	run     *Picker // start a run of this snapshot
+	reopen  bool    // «Другие точки»: refresh the points, show the picker
+	cancel  bool    // «Отмена»: delete the card
+}
+
+// onPress answers a press at once and leaves the rest to a handler.
+func (b *Bot) onPress(ctx context.Context, upd int, cb *Callback) {
+	if !b.inTopic(cb.Message) {
+		// One of the bot's buttons on a message out of reach (older than
+		// 48 hours, so Telegram sends it without its topic) still gets an
+		// answer, so no spinner stays; anything else is not ours.
+		if _, _, _, ok := parseData(cb.Data); ok {
+			if err := b.tg.Answer(ctx, cb.ID, toastStale); err != nil {
+				b.log.Warn("checkbot: press not answered", "update", upd, "err", err)
+			}
+			b.log.Info("checkbot: press", "update", upd, "outcome", "stale_elsewhere")
+		}
+		return
+	}
+	lg := b.log.With("update", upd, "chat", cb.Message.Chat.ID, "thread", cb.Message.Thread)
+	id, action, idx, ok := parseData(cb.Data)
+
+	var s *session
+	var pr press
+	func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		s = b.sessions[id]
+		switch {
+		case !ok || s == nil || s.ref.ID != cb.Message.ID:
+			pr = press{toast: toastStale, outcome: "stale"}
+		case cb.From.ID != s.p.Author.ID:
+			pr = press{toast: toastNotYours, outcome: "not_author"}
+		default:
+			pr = b.decide(s, action, idx)
+		}
+	}()
+
+	if pr.outcome != "stale" {
+		lg = lg.With("picker", id)
+	}
+	if err := b.tg.Answer(ctx, cb.ID, pr.toast); err != nil {
+		lg.Warn("checkbot: press not answered", "err", err)
+	}
+	lg.Info("checkbot: press", "outcome", pr.outcome)
+	switch {
+	case pr.edit:
+		b.spawn(func() { s.ed.push(pr.seq, true, pr.card, pr.kb) })
+	case pr.run != nil:
+		b.work.Add(1)
+		go func() {
+			defer b.guard("run")
+			b.run(ctx, lg, s, pr.run)
+		}()
+	case pr.reopen:
+		b.spawn(func() { b.reopen(ctx, lg, s) })
+	case pr.cancel:
+		b.spawn(func() { b.cancel(ctx, lg, s) })
+	}
+}
+
+// decide applies a press of the author to the session. Called with b.mu held.
+func (b *Bot) decide(s *session, action string, idx int) press {
+	now := b.clock()
+	p := s.p
+	picker := func(outcome string) press {
+		card, kb := PickerCard(p)
+		return press{outcome: outcome, edit: true, seq: b.nextSeq(), card: card, kb: kb}
+	}
+	switch {
+	case action == cbHeading:
+		return press{outcome: "heading"}
+
+	case action == cbToggle && s.phase == phasePicking:
+		if idx >= len(p.Locs) {
+			return press{toast: toastStale, outcome: "stale"}
+		}
+		p.Picked[idx] = !p.Picked[idx]
+		s.touched = now
+		return picker("toggle")
+
+	case action == cbAll && s.phase == phasePicking:
+		// «Все» picks every point, or clears them when all are picked.
+		all := p.count() < len(p.Locs)
+		for i := range p.Picked {
+			p.Picked[i] = all
+		}
+		s.touched = now
+		return picker("all")
+
+	case action == cbGo && s.phase == phasePicking, action == cbAgain && s.phase == phaseDone:
+		if p.count() == 0 {
+			return press{toast: toastPickFirst, outcome: "pick_first"}
+		}
+		uid := p.Author.ID
+		if b.running[uid] > 0 && !b.cfg.Admins[uid] {
+			return press{toast: toastBusy, outcome: "busy"}
+		}
+		b.running[uid]++
+		s.phase = phaseRunning
+		return press{outcome: "run", run: p.clone()}
+
+	case action == cbMore && s.phase == phaseDone:
+		s.phase = phasePicking
+		s.touched = now
+		return press{outcome: "more", reopen: true}
+
+	case action == cbCancel && s.phase == phasePicking:
+		delete(b.sessions, p.ID)
+		return press{outcome: "cancel", cancel: true}
+	}
+	// A button the card no longer shows (pressed twice, or during a run).
+	return press{outcome: "ignored"}
+}
+
+// reopen shows the picker again after a result, with fresh points (some may
+// have gone offline) and the picks kept. With no point left, the result
+// stays and a short reply says so; when the points cannot be fetched, the
+// old ones are shown.
+func (b *Bot) reopen(ctx context.Context, lg *slog.Logger, s *session) {
+	all, err := b.api.Locations(ctx)
+	if err != nil {
+		lg.Warn("checkbot: points not refreshed, showing the old ones", "err", safeErr(err))
+	}
+	var card Card
+	var kb *Keyboard
+	var seq uint64
+	noPoints := false
+	var to addressee
+	func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if err == nil {
+			locs := pickerLocations(all, s.p.Det)
+			if len(locs) == 0 {
+				s.phase = phaseDone
+				s.touched = b.clock()
+				author := s.p.Author
+				noPoints, to = true, addressee{msg: s.replyTo, who: &author}
+				return
+			}
+			picked := map[string]bool{}
+			for i, l := range s.p.Locs {
+				picked[l.ID] = s.p.picked(i)
+			}
+			s.p.Locs, s.p.Picked = locs, make([]bool, len(locs))
+			for i, l := range locs {
+				s.p.Picked[i] = picked[l.ID]
+			}
+		}
+		s.touched = b.clock()
+		card, kb = PickerCard(s.p)
+		seq = b.nextSeq()
+	}()
+	if noPoints {
+		b.fail(ctx, lg, ErrNoPoints, 0, to)
+		return
+	}
+	s.ed.push(seq, true, card, kb)
+}
+
+// cancel deletes the picker; if that fails, its buttons go at least.
+func (b *Bot) cancel(ctx context.Context, lg *slog.Logger, s *session) {
+	err := b.tg.Delete(ctx, s.ref.Chat, s.ref.ID)
+	if err == nil {
+		s.ed.close()
+		return
+	}
+	lg.Warn("checkbot: picker not deleted", "err", err)
+	card, seq := func() (Card, uint64) {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return ExpiredCard(s.p), b.nextSeq()
+	}()
+	s.ed.push(seq, true, card, nil)
+}
+
+// Sweep closes what nobody uses: a picker untouched for pickerTTL turns into
+// "⌛ Запрос истёк", a result older than resultTTL loses its buttons. Both
+// are forgotten, so a later press gets "Запрос устарел". Runs are left alone.
+// now should come from the clock given to New.
+func (b *Bot) Sweep(now time.Time) {
+	type closing struct {
+		s       *session
+		seq     uint64
+		card    Card
+		outcome string
+	}
+	var out []closing
+	func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		for id, s := range b.sessions {
+			switch {
+			case s.phase == phasePicking && now.Sub(s.touched) >= pickerTTL:
+				out = append(out, closing{s, b.nextSeq(), ExpiredCard(s.p), "expired"})
+			case s.phase == phaseDone && now.Sub(s.touched) >= resultTTL:
+				out = append(out, closing{s, b.nextSeq(), s.result, "result_closed"})
+			default:
+				continue
+			}
+			delete(b.sessions, id)
+		}
+	}()
+	sort.Slice(out, func(i, j int) bool { return out[i].s.ref.ID < out[j].s.ref.ID })
+	for _, c := range out {
+		c.s.ed.push(c.seq, true, c.card, nil)
+		b.log.Info("checkbot: swept", "outcome", c.outcome, "picker", c.s.p.ID, "chat", c.s.ref.Chat)
+	}
+}

@@ -1,0 +1,32 @@
+== rich ==
+<h3>🔎 Проверка доступности</h3>
+<table bordered compact>
+<tr><td>🎯 Что</td><td><b>VLESS · Reality · TCP</b></td></tr>
+<tr><td>📍 Куда</td><td><code>1.2.3.4:443</code></td></tr>
+<tr><td>👤 Кто</td><td>@alice</td></tr>
+</table>
+<p><i>ℹ️ Проверяю первое из сообщения</i></p>
+<p>Выберите точки ниже и нажмите «Проверить» 👇</p>
+<footer>UptimeForge</footer>
+
+== plain ==
+<b>🔎 Проверка доступности</b>
+
+🎯 <b>Что:</b> VLESS · Reality · TCP
+📍 <b>Куда:</b> <code>1.2.3.4:443</code>
+👤 <b>Кто:</b> @alice
+
+<i>ℹ️ Проверяю первое из сообщения</i>
+Выберите точки ниже и нажмите «Проверить» 👇
+
+<i>UptimeForge</i>
+
+== keyboard ==
+[🇷🇺 Россия | p:k7Qm2xV9:n]
+[МТС | p:k7Qm2xV9:t:0] [✅ Ростелеком | p:k7Qm2xV9:t:1]
+[Северен-Телеком | p:k7Qm2xV9:t:2]
+[🇩🇪 Германия | p:k7Qm2xV9:n]
+[✅ Hetzner Online | p:k7Qm2xV9:t:3]
+[🏠 Хаб | p:k7Qm2xV9:t:4]
+[☑️ Все | p:k7Qm2xV9:all] [▶️ Проверить · 2 | p:k7Qm2xV9:go]
+[✖️ Отмена | p:k7Qm2xV9:x]

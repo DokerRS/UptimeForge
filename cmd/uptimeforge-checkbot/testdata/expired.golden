@@ -1,0 +1,20 @@
+== rich ==
+<h3>⌛ Запрос истёк</h3>
+<table bordered compact>
+<tr><td>🎯 Что</td><td><b>VLESS · Reality · TCP</b></td></tr>
+<tr><td>📍 Куда</td><td><code>1.2.3.4:443</code></td></tr>
+<tr><td>👤 Кто</td><td>@alice</td></tr>
+</table>
+<footer>UptimeForge</footer>
+
+== plain ==
+<b>⌛ Запрос истёк</b>
+
+🎯 <b>Что:</b> VLESS · Reality · TCP
+📍 <b>Куда:</b> <code>1.2.3.4:443</code>
+👤 <b>Кто:</b> @alice
+
+<i>UptimeForge</i>
+
+== keyboard ==
+(none)

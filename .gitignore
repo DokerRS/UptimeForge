@@ -19,3 +19,4 @@ coverage.out
 THIRD_PARTY_LICENSES*
 /CLAUDE.md
 /docs/superpowers/
+/deploy/checkbot/secrets/
