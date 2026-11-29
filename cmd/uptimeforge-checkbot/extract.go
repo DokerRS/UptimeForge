@@ -1,10 +1,7 @@
 package main
 
 import (
-	"encoding/base64"
-	"encoding/json"
 	"net"
-	"net/url"
 	"strconv"
 	"strings"
 	"unicode"
@@ -60,25 +57,51 @@ type candidate struct {
 	raw  string
 }
 
+// refused: targets the bot or the API turns down (Hysteria, SOCKS via
+// Telegram). They lose to a checkable target of the same tier, so a pasted
+// "hy2… vless…" pair checks the vless key; alone they still win and get their
+// polite refusal.
+func (c candidate) refused() bool {
+	if c.kind == KindTGSocks {
+		return true
+	}
+	scheme, _, _ := strings.Cut(c.raw, "://")
+	scheme = strings.ToLower(scheme)
+	return c.kind == KindShare && (scheme == "hy2" || scheme == "hysteria2")
+}
+
+// before ranks candidates by (tier, refused, position).
+func (c candidate) before(d candidate) bool {
+	if c.kind.tier() != d.kind.tier() {
+		return c.kind.tier() < d.kind.tier()
+	}
+	if c.refused() != d.refused() {
+		return !c.refused()
+	}
+	return c.pos < d.pos
+}
+
 // Extract finds the target of a message (text or caption with its entities).
-// Of the most preferred kind present it takes the first by position; a
-// second, different target of that kind adds the note.
+// Of the most preferred kind present it takes the first by position, a
+// checkable target before a refused one; a second, different target of the
+// same rank adds the note.
 func Extract(text string, entities []Entity) (Target, bool) {
 	cands := candidates(text, entities)
 	best := -1
 	for i, c := range cands {
-		if best < 0 || c.kind.tier() < cands[best].kind.tier() ||
-			c.kind.tier() == cands[best].kind.tier() && c.pos < cands[best].pos {
+		if best < 0 || c.before(cands[best]) {
 			best = i
 		}
 	}
 	if best < 0 {
 		return Target{}, false
 	}
-	t := Target{Raw: cands[best].raw, Kind: cands[best].kind}
+	b := cands[best]
+	t := Target{Raw: b.raw, Kind: b.kind}
 	for _, c := range cands {
 		// The same key with another remark is the same check.
-		if c.kind.tier() == t.Kind.tier() && (Target{Raw: c.raw, Kind: c.kind}).APITarget() != t.APITarget() {
+		if c.kind.tier() == b.kind.tier() && c.refused() == b.refused() &&
+			(Target{Raw: c.raw, Kind: c.kind}).APITarget() != t.APITarget() {
 			t.Note = noteFirst
 			break
 		}
@@ -130,7 +153,10 @@ func candidates(text string, entities []Entity) []candidate {
 			continue
 		}
 		switch e.Type {
-		case "code", "pre":
+		case "code", "pre", "spoiler", "bold", "italic", "underline", "strikethrough",
+			"blockquote", "expandable_blockquote":
+			// A key in a spoiler or in bold glued to the next word ends with
+			// the entity.
 			cut[s], cut[end] = true, true
 		case "text_link":
 			cut[s], cut[end] = true, true
@@ -196,7 +222,7 @@ func scanToken(tok string, pos int) []candidate {
 		for j > 0 && isSchemeByte(tok[j-1]) {
 			j--
 		}
-		if kind, raw, ok := classifyLink(trimLinkEnd(tok[j:])); ok {
+		if kind, raw, ok := classifyLink(trimLinkEnd(cutShareLink(tok[j:]))); ok {
 			return []candidate{{pos: pos + j, kind: kind, raw: raw}}
 		}
 		return nil
@@ -221,6 +247,25 @@ func scanToken(tok string, pos int) []candidate {
 }
 
 func isSeparator(r rune) bool { return strings.ContainsRune(",;|()<>\"'«»“”„`", r) }
+
+// cutShareLink ends a share link at the first non-ASCII rune before its
+// #remark: links are ASCII up to the name, so "…flow=xtls-rprx-visionработает"
+// is the key and a glued word.
+func cutShareLink(link string) string {
+	scheme, _, _ := strings.Cut(link, "://")
+	if !shareSchemes[strings.ToLower(scheme)] {
+		return link
+	}
+	for i, r := range link {
+		if r == '#' {
+			break
+		}
+		if r >= utf8.RuneSelf {
+			return link[:i]
+		}
+	}
+	return link
+}
 
 // tmePrefixes are Telegram proxy links pasted without a scheme.
 var tmePrefixes = []struct {
@@ -350,15 +395,17 @@ func hostOrPort(s string) (TargetKind, string, bool) {
 		if end < 0 || !isIPv6(s[1:end]) {
 			return "", "", false
 		}
-		switch rest := s[end+1:]; {
-		case rest == "":
+		rest := s[end+1:]
+		if rest == "" {
 			return KindBareHost, s, true
-		case rest[0] == ':' && validPort(rest[1:]):
-			return KindHostPort, s, true
+		}
+		hostport, _, _ := strings.Cut(rest, "/")
+		if hostport != "" && hostport[0] == ':' && validPort(hostport[1:]) {
+			return KindHostPort, s[:end+1+len(hostport)], true // a path after the port is dropped
 		}
 		return "", "", false
 	}
-	if isIPv6(s) {
+	if isIPv6(s) && plausibleIPv6(s) {
 		return KindBareHost, s, true
 	}
 	hostport, _, hasPath := strings.Cut(s, "/")
@@ -367,21 +414,30 @@ func hostOrPort(s string) (TargetKind, string, bool) {
 		return "", "", false // 1.2.3.4:70000 is not 1.2.3.4
 	}
 	switch {
-	case isIPv4(host):
-		if hasPath {
-			return "", "", false // 10.0.0.0/8 is a network, not a target
-		}
-		if hasPort {
-			return KindHostPort, s, true
-		}
+	case !isIPv4(host) && !isDomain(host):
+		return "", "", false
+	case hasPort:
+		// 1.2.3.4:8080/admin: the port is what was asked about; the path
+		// cannot be checked without knowing http from https.
+		return KindHostPort, hostport, true
+	case !hasPath:
 		return KindBareHost, s, true
-	case isDomain(host):
-		if hasPath || !hasPort {
-			return KindBareHost, s, true
-		}
-		return KindHostPort, s, true
+	case isIPv4(host):
+		return "", "", false // 10.0.0.0/8 is a network, not a target
 	}
-	return "", "", false
+	return KindBareHost, s, true // example.com/path, checked as a site
+}
+
+// plausibleIPv6: an unbracketed IPv6 in chat has a digit or three groups;
+// "beef::dead" and "cafe::babe" are words.
+func plausibleIPv6(s string) bool {
+	groups := 0
+	for _, g := range strings.Split(s, ":") {
+		if g != "" {
+			groups++
+		}
+	}
+	return groups >= 3 || strings.ContainsAny(s, "0123456789")
 }
 
 func validPort(p string) bool {
@@ -419,8 +475,31 @@ var fileExts = map[string]bool{
 // purpose: "г.Москва" is a city, not a site.
 var cyrTLDs = map[string]bool{"рф": true, "рус": true, "онлайн": true, "сайт": true, "орг": true, "ком": true, "бел": true, "укр": true, "срб": true}
 
-// isDomain: two labels or more, a TLD of letters (two or more, not a file
-// extension) or punycode; Cyrillic names only under a Cyrillic zone.
+// tlds: every two-letter country code plus the generic zones people actually
+// paste. "Any letters" made "Clash.Meta", "Hiddify.next" and "ok.thanks"
+// sites, and such a false target hides the key of the message replied to.
+var tlds = func() map[string]bool {
+	m := map[string]bool{}
+	for _, t := range strings.Fields(`
+ac ad ae af ag ai al am ao aq ar as at au aw ax az ba bb bd be bf bg bh bi bj bm bn bo br bs bt bw by bz
+ca cc cd cf cg ch ci ck cl cm cn co cr cu cv cw cx cy cz de dj dk dm do dz ec ee eg er es et eu fi fj fk
+fm fo fr ga gd ge gf gg gh gi gl gm gn gp gq gr gs gt gu gw gy hk hm hn hr ht hu id ie il im in io iq ir
+is it je jm jo jp ke kg kh ki km kn kp kr kw ky kz la lb lc li lk lr ls lt lu lv ly ma mc md me mg mh mk
+ml mm mn mo mp mq mr ms mt mu mv mw mx my mz na nc ne nf ng ni nl no np nr nu nz om pa pe pf pg ph pk pl
+pm pn pr ps pt pw py qa re ro rs ru rw sa sb sc sd se sg sh si sk sl sm sn so sr ss st su sv sx sy sz tc
+td tf tg th tj tk tl tm tn to tr tt tv tw tz ua ug uk us uy uz va vc ve vg vi vn vu wf ws ye yt za zm zw
+com net org info biz name pro mobi gov edu mil int xyz online site top club shop store tech space live
+cloud host website icu vip win dev app link blog news media network digital world today agency email
+group solutions services company center life studio design art fun games moe one run page zone tools
+chat social work best ltd global travel academy`) {
+		m[t] = true
+	}
+	return m
+}()
+
+// isDomain: two labels or more under a known zone (not a file extension:
+// "readme.md", "main.py") or punycode; Cyrillic names only under a Cyrillic
+// zone.
 func isDomain(host string) bool {
 	host = strings.ToLower(host)
 	if len(host) > 253 {
@@ -439,13 +518,8 @@ func isDomain(host string) bool {
 		}
 	case strings.HasPrefix(tld, "xn--"):
 	default:
-		if len(tld) < 2 || fileExts[tld] {
+		if !tlds[tld] || fileExts[tld] {
 			return false
-		}
-		for i := 0; i < len(tld); i++ {
-			if tld[i] < 'a' || tld[i] > 'z' {
-				return false
-			}
 		}
 	}
 	for _, l := range labels {
@@ -489,327 +563,4 @@ func (t Target) APITarget() string {
 		return "https://" + t.Raw
 	}
 	return t.Raw
-}
-
-// share is what the labels need from a share link: never its credentials.
-type share struct {
-	proto             string // lower-case scheme, socks5 and hysteria2 folded
-	host, port        string
-	security, network string
-	hasHost           bool
-}
-
-// parseShare reads the endpoint, security and transport of a share link.
-func parseShare(raw string) (share, bool) {
-	scheme, body, ok := strings.Cut(raw, "://")
-	if !ok {
-		return share{}, false
-	}
-	sh := share{proto: strings.ToLower(scheme)}
-	if !shareSchemes[sh.proto] {
-		return share{}, false
-	}
-	switch sh.proto {
-	case "socks5":
-		sh.proto = "socks"
-	case "hysteria2":
-		sh.proto = "hy2"
-	}
-	body, _, _ = strings.Cut(body, "#")
-	switch sh.proto {
-	case "vmess":
-		if v, ok := vmessJSONOf(body); ok {
-			sh.host, sh.port = v.str("add"), v.str("port")
-			sh.hasHost = sh.host != "" && validPort(sh.port)
-			sh.security, sh.network = v.str("tls"), v.str("net")
-			return sh, true
-		}
-	case "ss":
-		if head, _, _ := strings.Cut(body, "?"); !strings.Contains(head, "@") {
-			dec, err := decodeB64(head)
-			if err != nil {
-				return sh, true
-			}
-			body = string(dec)
-		}
-	}
-	var query string
-	sh.host, sh.port, query, sh.hasHost = endpoint(body)
-	if sh.proto != "ss" && sh.proto != "socks" && sh.proto != "hy2" {
-		q, _ := url.ParseQuery(query) // the values read so far are kept on error
-		sh.security = q.Get("security")
-		sh.network = q.Get("type")
-		if sh.network == "" {
-			sh.network = q.Get("network")
-		}
-	}
-	return sh, true
-}
-
-// endpoint finds host:port after the userinfo. Credentials may hold "/", "?"
-// or "@" unescaped, so it tries each "@" from the last one and takes the first
-// that leaves a well-formed host and port; with an "@" present nothing before
-// it is ever read as the host.
-func endpoint(body string) (host, port, query string, ok bool) {
-	try := func(s string) bool {
-		hp := s
-		query = ""
-		if i := strings.IndexAny(s, "/?"); i >= 0 {
-			hp = s[:i]
-			if j := strings.IndexByte(s, '?'); j >= 0 {
-				query = s[j+1:]
-			}
-		}
-		host, port, ok = splitEndpoint(hp)
-		return ok
-	}
-	if !strings.Contains(body, "@") {
-		if try(body) {
-			return
-		}
-		return "", "", "", false
-	}
-	for i := strings.LastIndexByte(body, '@'); i >= 0; i = strings.LastIndexByte(body[:i], '@') {
-		if try(body[i+1:]) {
-			return
-		}
-	}
-	return "", "", "", false
-}
-
-// splitEndpoint reads "host:port", "[v6]:port" and Hysteria's port hopping
-// "host:443,20000-30000" (the first port).
-func splitEndpoint(hp string) (string, string, bool) {
-	var host, port string
-	if strings.HasPrefix(hp, "[") {
-		end := strings.IndexByte(hp, ']')
-		if end < 0 || !isIPv6(hp[1:end]) || !strings.HasPrefix(hp[end+1:], ":") {
-			return "", "", false
-		}
-		host, port = hp[1:end], hp[end+2:]
-	} else {
-		i := strings.LastIndexByte(hp, ':')
-		if i < 0 {
-			return "", "", false
-		}
-		host, port = hp[:i], hp[i+1:]
-		if !isIPv4(host) && !isHostname(host) {
-			return "", "", false
-		}
-	}
-	if i := strings.IndexAny(port, ",-"); i >= 0 {
-		port = port[:i]
-	}
-	if !validPort(port) {
-		return "", "", false
-	}
-	return host, port, true
-}
-
-func isHostname(s string) bool {
-	if s == "" || len(s) > 253 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if !isSchemeByte(s[i]) && s[i] != '.' && s[i] != '-' && s[i] != '_' {
-			return false
-		}
-	}
-	return true
-}
-
-type vmessFields map[string]any
-
-func (v vmessFields) str(k string) string {
-	switch x := v[k].(type) {
-	case string:
-		return x
-	case float64:
-		return strconv.FormatFloat(x, 'f', -1, 64)
-	}
-	return ""
-}
-
-func vmessJSONOf(body string) (vmessFields, bool) {
-	data, err := decodeB64(body)
-	if err != nil {
-		return nil, false
-	}
-	var v vmessFields
-	if json.Unmarshal(data, &v) != nil {
-		return nil, false
-	}
-	return v, true
-}
-
-func decodeB64(s string) ([]byte, error) {
-	s = strings.TrimRight(strings.TrimSpace(s), "=")
-	var err error
-	for _, enc := range []*base64.Encoding{base64.RawStdEncoding, base64.RawURLEncoding} {
-		var b []byte
-		if b, err = enc.DecodeString(s); err == nil {
-			return b, nil
-		}
-	}
-	return nil, err
-}
-
-var (
-	protoLabels = map[string]string{
-		"vless": "VLESS", "vmess": "VMess", "trojan": "Trojan", "ss": "Shadowsocks",
-		"socks": "SOCKS", "hy2": "Hysteria2",
-	}
-	securityLabels  = map[string]string{"reality": "Reality", "tls": "TLS"}
-	transportLabels = map[string]string{
-		"tcp": "TCP", "raw": "TCP", "ws": "WS", "grpc": "gRPC", "gun": "gRPC", "xhttp": "XHTTP",
-		"splithttp": "XHTTP", "httpupgrade": "HTTPUpgrade", "kcp": "mKCP", "mkcp": "mKCP",
-		"quic": "QUIC", "h2": "H2", "http": "H2",
-	}
-)
-
-// Describe is the "🎯 Что" label: from the API's type, and for a share link
-// the protocol, security and transport the link states, e.g.
-// "VLESS · Reality · TCP". Only fixed labels come out, never link text.
-func Describe(raw, apiType string) string {
-	switch apiType {
-	case "http":
-		return "Сайт"
-	case "tcp":
-		return "TCP-порт"
-	case "mtproto":
-		return "MTProxy"
-	case "xray":
-		if sh, ok := parseShare(strings.TrimSpace(raw)); ok {
-			return shareLabel(sh)
-		}
-		return "VPN-ключ"
-	}
-	t, ok := Extract(raw, nil)
-	if !ok {
-		return "—"
-	}
-	switch t.Kind {
-	case KindShare:
-		if sh, ok := parseShare(t.Raw); ok {
-			return shareLabel(sh)
-		}
-		return "VPN-ключ"
-	case KindTGProxy:
-		return "MTProxy"
-	case KindTGSocks:
-		return "SOCKS"
-	case KindURL:
-		return "Сайт"
-	case KindHostPort:
-		return "TCP-порт"
-	}
-	if strings.HasPrefix(t.APITarget(), "https://") {
-		return "Сайт"
-	}
-	return "TCP-порт"
-}
-
-func shareLabel(sh share) string {
-	parts := []string{protoLabels[sh.proto]}
-	if l := securityLabels[strings.ToLower(sh.security)]; l != "" {
-		parts = append(parts, l)
-	}
-	if l := transportLabels[strings.ToLower(sh.network)]; l != "" {
-		parts = append(parts, l)
-	}
-	return strings.Join(parts, " · ")
-}
-
-// Where is the "📍 Куда" line: host:port for keys, proxies and ports; host
-// and a short path for sites. It never shows userinfo, a uuid or password,
-// a proxy secret, a query, or a path segment that looks like a token. When
-// the link cannot be read, the API's display (already without secrets) is
-// read the same way.
-func Where(raw, display string) string {
-	if w := whereOf(raw); w != "" {
-		return w
-	}
-	return whereOf(display)
-}
-
-func whereOf(s string) string {
-	t, ok := Extract(strings.TrimSpace(s), nil)
-	if !ok {
-		return ""
-	}
-	target := t.APITarget()
-	switch t.Kind {
-	case KindShare:
-		if sh, ok := parseShare(target); ok && sh.hasHost {
-			return net.JoinHostPort(sh.host, sh.port)
-		}
-		return ""
-	case KindTGProxy, KindTGSocks:
-		_, query, _ := strings.Cut(target, "?")
-		q, _ := url.ParseQuery(query)
-		server, port := q.Get("server"), q.Get("port")
-		if !isIPv4(server) && !isIPv6(server) && !isHostname(server) {
-			return ""
-		}
-		if validPort(port) {
-			return net.JoinHostPort(server, port)
-		}
-		return server
-	case KindHostPort:
-		if host, port, err := net.SplitHostPort(target); err == nil {
-			return net.JoinHostPort(host, port)
-		}
-		return ""
-	}
-	if host, port, err := net.SplitHostPort(target); err == nil && !strings.Contains(target, "/") {
-		return net.JoinHostPort(host, port) // a bare IP, checked on :443
-	}
-	return whereSite(target)
-}
-
-// maxWherePath is how much of a site's path the card shows.
-const maxWherePath = 24
-
-func whereSite(target string) string {
-	u, err := url.Parse(target)
-	if err != nil || u.Hostname() == "" {
-		return ""
-	}
-	where := u.Hostname()
-	if strings.Contains(where, ":") {
-		where = "[" + where + "]"
-	}
-	if p := u.Port(); p != "" {
-		where += ":" + p
-	}
-	path := u.Path
-	if path == "/" || strings.Contains(path, "@") {
-		return where
-	}
-	for _, seg := range strings.Split(path, "/") {
-		if looksSecret(seg) {
-			return where // a subscription token, a uuid: the host only
-		}
-	}
-	if r := []rune(path); len(r) > maxWherePath {
-		path = string(r[:maxWherePath]) + "…"
-	}
-	return where + path
-}
-
-// looksSecret: a path segment long and random enough to be a token, uuid or
-// key rather than a word.
-func looksSecret(seg string) bool {
-	if len(seg) >= 32 {
-		return true
-	}
-	if len(seg) < 16 {
-		return false
-	}
-	var letter, digit bool
-	for _, r := range seg {
-		letter = letter || unicode.IsLetter(r)
-		digit = digit || unicode.IsDigit(r)
-	}
-	return letter && digit
 }

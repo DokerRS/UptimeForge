@@ -48,8 +48,10 @@ var (
 
 	vmessJSON = `{"v":"2","ps":"🇳🇱 Нидерланды","add":"nl1.shadowq.cc","port":"443","id":"` + vmessID +
 		`","aid":"0","scy":"auto","net":"ws","type":"none","host":"nl1.shadowq.cc","path":"/ws","tls":"tls","sni":"nl1.shadowq.cc"}`
-	vmessLink = "vmess://" + base64.StdEncoding.EncodeToString([]byte(vmessJSON))
-	vmessTCP  = "vmess://" + base64.StdEncoding.EncodeToString([]byte(
+	vmessLink   = "vmess://" + base64.StdEncoding.EncodeToString([]byte(vmessJSON))
+	vmessBadAdd = "vmess://" + base64.StdEncoding.EncodeToString([]byte(
+		`{"v":"2","add":"<b>SECRETID</b>","port":"443","id":"`+vmessID+`","net":"tcp"}`))
+	vmessTCP = "vmess://" + base64.StdEncoding.EncodeToString([]byte(
 		`{"v":"2","ps":"x","add":"5.6.7.8","port":8080,"id":"`+vmessID+`","net":"tcp","tls":""}`))
 )
 
@@ -227,6 +229,28 @@ func TestExtract(t *testing.T) {
 			ents: []es{mention}},
 		{name: "a mention that looks like a domain is ignored", text: "Check.me спроси",
 			ents: []es{{typ: "text_mention", sub: "Check.me"}}},
+
+		// Fix round 1.
+		{name: "Clash.Meta is an app, not a site", text: testBot + " в Clash.Meta не работает", ents: []es{mention}},
+		{name: "Hiddify.next is an app, not a site", text: testBot + " через Hiddify.next тоже", ents: []es{mention}},
+		{name: "ok.thanks is not a site", text: testBot + " ok.thanks", ents: []es{mention}},
+		{name: "subdomain under a ccTLD", text: testBot + " vpn.shadowq.cc лежит?", ents: []es{mention},
+			raw: "vpn.shadowq.cc", kind: KindBareHost, api: "https://vpn.shadowq.cc"},
+		{name: "hy2 first: the checkable key wins, no note", text: testBot + "\n" + hy2Link + "\n" + vlessR, ents: []es{mention},
+			raw: vlessR, kind: KindShare, api: vlessR},
+		{name: "hy2 first and two checkable keys: note", text: testBot + "\n" + hy2Link + "\n" + vlessR + "\n" + trojanG,
+			ents: []es{mention}, raw: vlessR, kind: KindShare, note: two, api: vlessR},
+		{name: "tg socks first: the proxy wins", text: testBot + " tg://socks?server=1.2.3.4&port=1080 или " + tgProxy,
+			ents: []es{mention}, raw: tgProxy, kind: KindTGProxy, api: tgProxy},
+		{name: "share link ends at glued Cyrillic", text: testBot + " " + vlessR + "работает?", ents: []es{mention},
+			raw: vlessR, kind: KindShare, api: vlessR},
+		{name: "key in a spoiler glued to a word", text: testBot + " " + vlessR + "thx",
+			ents: []es{mention, {typ: "spoiler", sub: vlessR}}, raw: vlessR, kind: KindShare, api: vlessR},
+		{name: "ip:port with a path is the port", text: testBot + " 1.2.3.4:8080/admin", ents: []es{mention},
+			raw: "1.2.3.4:8080", kind: KindHostPort, api: "1.2.3.4:8080"},
+		{name: "[v6]:port with a path is the port", text: testBot + " [2a00::1]:443/path", ents: []es{mention},
+			raw: "[2a00::1]:443", kind: KindHostPort, api: "[2a00::1]:443"},
+		{name: "beef::dead is a word, not an address", text: testBot + " beef::dead", ents: []es{mention}},
 	}
 	if len(cases) < 30 {
 		t.Fatalf("only %d cases", len(cases))
@@ -334,6 +358,14 @@ func TestWhere(t *testing.T) {
 		{"vmess base64", vmessLink, "", "nl1.shadowq.cc:443", []string{vmessID}},
 		{"vmess numeric port", vmessTCP, "", "5.6.7.8:8080", []string{vmessID}},
 		{"vmess url form", "vmess://" + vmessID + "@1.2.3.4:443?type=ws", "", "1.2.3.4:443", []string{vmessID}},
+		{"vmess add is not a host", vmessBadAdd, "", "", []string{"SECRETID"}},
+		{"vmess add is not a host: the display", vmessBadAdd, "VMess · 1.2.3.4:443", "1.2.3.4:443", []string{"SECRETID"}},
+		{"vless without @", "vless://" + uuidR + ":443?security=tls", "", "", []string{uuidR}},
+		{"trojan without @", "trojan://S3cretPass:443?security=tls", "", "", []string{"S3cretPass"}},
+		{"hy2 without @", "hy2://Hy2Secr3t:443", "", "", []string{"Hy2Secr3t"}},
+		{"vmess url form without @", "vmess://" + vmessID + ":443?type=ws", "", "", []string{vmessID}},
+		{"ss legacy without @", "ss://" + base64.StdEncoding.EncodeToString([]byte("Secr3tPa55:8388")), "", "", []string{"Secr3tPa55"}},
+		{"socks without auth needs no @", "socks5://1.2.3.4:1080", "", "1.2.3.4:1080", nil},
 		{"ss SIP002", ssLink, "", "45.83.180.187:8388", []string{ssPass, ssUser, "chacha20"}},
 		{"ss legacy", ssOld, "", "146.19.143.168:8388", []string{ssLegacyPass, ssBody, "aes-256-gcm"}},
 		{"ss plain userinfo", "ss://chacha20-ietf-poly1305:" + ssPass + "@1.2.3.4:8388", "", "1.2.3.4:8388", []string{ssPass}},
@@ -352,6 +384,10 @@ func TestWhere(t *testing.T) {
 		{"subscription token hidden", "https://sub.shadowq.cc/sub/" + subToken, "", "sub.shadowq.cc", []string{subToken}},
 		{"uuid in path hidden", "https://cab.shadowq.cc/api/" + uuidR, "", "cab.shadowq.cc", []string{uuidR}},
 		{"at in path hidden", "https://medium.com/@someone/post", "", "medium.com", []string{"someone"}},
+		{"site password with an unescaped /", "https://admin:pa/ss@panel.example.com/x", "", "panel.example.com/x",
+			[]string{"admin", "pa/"}},
+		{"site user with an unescaped /", "https://admin/x@panel.example.com/", "", "panel.example.com", []string{"admin"}},
+		{"short token in path hidden", "https://example.com/s/aB3dE9fG", "", "example.com", []string{"aB3dE9fG"}},
 		{"http proxy form", "http://user:Pa55@203.0.113.7:3128", "", "203.0.113.7:3128", []string{"Pa55", "user"}},
 		{"host:port", "194.26.229.27:443", "", "194.26.229.27:443", nil},
 		{"ipv6 host:port", "[2a00:1450:4010:c0e::64]:443", "", "[2a00:1450:4010:c0e::64]:443", nil},
