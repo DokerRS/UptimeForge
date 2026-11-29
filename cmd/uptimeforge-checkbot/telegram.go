@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf16"
@@ -47,7 +48,22 @@ type TG struct {
 
 	// richOff is set once the server shows it has no rich messages at all.
 	richOff atomic.Bool
+
+	// plain holds cards sent rich whose rich edit was refused: they are
+	// edited plain from then on. Bounded; plainOrder drops the oldest.
+	mu         sync.Mutex
+	plain      map[msgKey]struct{}
+	plainOrder []msgKey
 }
+
+type msgKey struct {
+	chat int64
+	id   int
+}
+
+// maxPlainRefs bounds the plain set; a card edited long after 1000 others
+// were refused is long finished.
+const maxPlainRefs = 1000
 
 // Card is one card in both renderings: Rich for sendRichMessage, Plain (HTML
 // for parse_mode) when rich is refused.
@@ -301,7 +317,7 @@ func (t *TG) SendCard(ctx context.Context, chat int64, thread int, card Card, kb
 		}
 		delete(p, "rich_message")
 	}
-	p["text"] = card.Plain
+	p["text"] = plainText(card)
 	p["parse_mode"] = "HTML"
 	p["link_preview_options"] = map[string]any{"is_disabled": true}
 	if err := t.call(ctx, "sendMessage", p, callTimeout, &msg); err != nil {
@@ -330,20 +346,121 @@ func (t *TG) richRefused(err error) bool {
 
 // EditCard edits a card the way it was sent. A nil kb removes the buttons;
 // an edit that changes nothing is not an error.
+//
+// A rich card whose rich edit is refused is edited plain instead, and stays
+// plain: the result card is edited many times and its final state must show.
+// With rich switched off for the process, rich cards are edited plain too.
 func (t *TG) EditCard(ctx context.Context, ref Ref, card Card, kb *Keyboard) error {
 	p := map[string]any{"chat_id": ref.Chat, "message_id": ref.ID, "reply_markup": markup(kb)}
-	if ref.Rich {
+	if ref.Rich && !t.richOff.Load() && !t.isPlain(ref) {
 		p["rich_message"] = map[string]any{"html": card.Rich}
-	} else {
-		p["text"] = card.Plain
-		p["parse_mode"] = "HTML"
-		p["link_preview_options"] = map[string]any{"is_disabled": true}
+		err := t.call(ctx, "editMessageText", p, callTimeout, nil)
+		if !t.richEditRefused(err) {
+			return ignoreNotModified(err)
+		}
+		t.markPlain(ref)
+		delete(p, "rich_message")
 	}
-	err := t.call(ctx, "editMessageText", p, callTimeout, nil)
+	p["text"] = plainText(card)
+	p["parse_mode"] = "HTML"
+	p["link_preview_options"] = map[string]any{"is_disabled": true}
+	return ignoreNotModified(t.call(ctx, "editMessageText", p, callTimeout, nil))
+}
+
+func ignoreNotModified(err error) error {
 	if te := asTG(err); te != nil && te.Code == http.StatusBadRequest && te.has("message is not modified") {
 		return nil
 	}
 	return err
+}
+
+// richEditRefused: a 400 on a rich edit that is about the rich content, not
+// about the message (unchanged, gone, too old to edit), where a plain edit
+// would fail the same way.
+func (t *TG) richEditRefused(err error) bool {
+	te := asTG(err)
+	if te == nil || te.Code != http.StatusBadRequest ||
+		te.has("message is not modified") || te.has("message to edit not found") || te.has("message can't be edited") {
+		return false
+	}
+	if te.has("method") && !t.richOff.Swap(true) {
+		slog.Warn("telegram: this Bot API server has no rich messages, sending plain HTML", "code", te.Code, "description", te.Description)
+		return true
+	}
+	slog.Warn("telegram: rich edit refused, edited as plain HTML", "code", te.Code, "description", te.Description)
+	return true
+}
+
+func (t *TG) markPlain(ref Ref) {
+	k := msgKey{ref.Chat, ref.ID}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.plain == nil {
+		t.plain = make(map[msgKey]struct{})
+	}
+	if _, ok := t.plain[k]; ok {
+		return
+	}
+	if len(t.plainOrder) >= maxPlainRefs {
+		delete(t.plain, t.plainOrder[0])
+		t.plainOrder = t.plainOrder[1:]
+	}
+	t.plain[k] = struct{}{}
+	t.plainOrder = append(t.plainOrder, k)
+}
+
+func (t *TG) isPlain(ref Ref) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	_, ok := t.plain[msgKey{ref.Chat, ref.ID}]
+	return ok
+}
+
+// plainText is the card's plain rendering. A card without one gets its rich
+// HTML with the tags stripped (entities stay: parse_mode is HTML), so the
+// plain forms never carry an empty text, which Telegram refuses.
+func plainText(card Card) string {
+	if card.Plain != "" {
+		return card.Plain
+	}
+	var b strings.Builder
+	s := card.Rich
+	for s != "" {
+		i := strings.IndexByte(s, '<')
+		if i < 0 {
+			b.WriteString(s)
+			break
+		}
+		b.WriteString(s[:i])
+		j := strings.IndexByte(s[i:], '>')
+		if j < 0 { // a stray "<": escape it, the text is parsed as HTML
+			b.WriteString("&lt;")
+			s = s[i+1:]
+			continue
+		}
+		tag := strings.ToLower(strings.TrimSpace(s[i+1 : i+j]))
+		s = s[i+j+1:]
+		closing := strings.HasPrefix(tag, "/")
+		name, _, _ := strings.Cut(strings.Trim(tag, "/ "), " ")
+		switch {
+		case name == "br":
+			b.WriteByte('\n')
+		case closing && (name == "td" || name == "th"):
+			b.WriteByte(' ')
+		case closing && (name == "h3" || name == "p" || name == "tr" || name == "table" || name == "blockquote" || name == "footer"):
+			b.WriteByte('\n')
+		}
+	}
+	var lines []string
+	for l := range strings.SplitSeq(b.String(), "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			lines = append(lines, l)
+		}
+	}
+	if len(lines) == 0 {
+		return "…"
+	}
+	return strings.Join(lines, "\n")
 }
 
 // Delete removes a message. ErrNoRights when the bot may not; a message that

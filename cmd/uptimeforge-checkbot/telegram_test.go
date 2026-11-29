@@ -205,6 +205,38 @@ func TestUpdatesTimeoutAboveLongPoll(t *testing.T) {
 	}
 }
 
+// Updates runs under updatesTimeout, the other calls under callTimeout: with
+// the short timeout far below the server's delay, getUpdates still succeeds
+// and getMe does not; with updatesTimeout below the delay, getUpdates fails.
+func TestUpdatesUsesItsOwnTimeout(t *testing.T) {
+	oldCall, oldUpd := callTimeout, updatesTimeout
+	t.Cleanup(func() { callTimeout, updatesTimeout = oldCall, oldUpd })
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(200 * time.Millisecond):
+		case <-r.Context().Done():
+			return
+		}
+		io.WriteString(w, `{"ok":true,"result":[]}`)
+	}))
+	defer srv.Close()
+	tg := &TG{Token: testBotToken, Base: srv.URL, HTTP: srv.Client()}
+
+	callTimeout, updatesTimeout = 20*time.Millisecond, 5*time.Second
+	if _, err := tg.Updates(context.Background(), 0); err != nil {
+		t.Fatalf("Updates limited by callTimeout: %v", err)
+	}
+	if _, err := tg.Me(context.Background()); err == nil {
+		t.Fatal("getMe not limited by callTimeout")
+	}
+
+	callTimeout, updatesTimeout = 5*time.Second, 20*time.Millisecond
+	_, err := tg.Updates(context.Background(), 0)
+	if err == nil || errors.Is(err, context.Canceled) {
+		t.Fatalf("Updates past updatesTimeout: err = %v, want a timeout error", err)
+	}
+}
+
 func TestSendCardRich(t *testing.T) {
 	f := newFakeBotAPI(t, nil)
 	ref, err := f.client().SendCard(context.Background(), -100500, 8611, testCard, testKB, 5)
@@ -388,6 +420,141 @@ func TestRichOtherErrorsNoFallback(t *testing.T) {
 	}
 }
 
+const wantRichEdit = `{"chat_id":-100500,"message_id":77,
+	"rich_message":{"html":"<h3>🔎 Проверка</h3><footer>UptimeForge</footer>"},"reply_markup":` + testKBJSON + `}`
+
+// The result card is edited many times; if the server refuses the rich
+// edit, the card must still change: it is retried as plain HTML once, and
+// that message is edited plain from then on.
+func TestRichEditRefusedRetriesPlain(t *testing.T) {
+	f := newFakeBotAPI(t, func(method string, n int) (int, string) {
+		if n == 0 {
+			return tgFail(400, "Bad Request: can't parse rich message")
+		}
+		return 200, `{"ok":true,"result":true}`
+	})
+	tg := f.client()
+	ctx := context.Background()
+	ref := Ref{Chat: -100500, ID: 77, Rich: true}
+	if err := tg.EditCard(ctx, ref, testCard, testKB); err != nil {
+		t.Fatal(err)
+	}
+	if err := tg.EditCard(ctx, ref, testCard, testKB); err != nil {
+		t.Fatal(err)
+	}
+	// another rich card is not affected
+	if err := tg.EditCard(ctx, Ref{Chat: -100500, ID: 78, Rich: true}, testCard, nil); err != nil {
+		t.Fatal(err)
+	}
+	wantCalls(t, f.Calls(),
+		call(t, "editMessageText", wantRichEdit),
+		call(t, "editMessageText", wantPlainEdit),
+		call(t, "editMessageText", wantPlainEdit),
+		call(t, "editMessageText", `{"chat_id":-100500,"message_id":78,
+			"rich_message":{"html":"<h3>🔎 Проверка</h3><footer>UptimeForge</footer>"},"reply_markup":{"inline_keyboard":[]}}`),
+	)
+}
+
+// Refusals that are about the message, not the rich form, are returned:
+// a plain edit would fail the same way.
+func TestRichEditOtherErrorsNoPlainRetry(t *testing.T) {
+	for _, c := range []struct {
+		code int
+		desc string
+	}{
+		{400, "Bad Request: message to edit not found"},
+		{400, "Bad Request: message can't be edited"},
+		{403, "Forbidden: bot was kicked from the supergroup chat"},
+		{500, "Internal Server Error"},
+	} {
+		f := newFakeBotAPI(t, func(string, int) (int, string) { return tgFail(c.code, c.desc) })
+		err := f.client().EditCard(context.Background(), Ref{Chat: -100500, ID: 77, Rich: true}, testCard, testKB)
+		if te := asTG(err); te == nil || te.Code != c.code {
+			t.Fatalf("%q: err = %v", c.desc, err)
+		}
+		wantCalls(t, f.Calls(), call(t, "editMessageText", wantRichEdit))
+	}
+}
+
+// Once the server shows it has no rich messages, cards sent rich before are
+// edited plain directly.
+func TestRichOffEditsPlain(t *testing.T) {
+	f := newFakeBotAPI(t, func(method string, n int) (int, string) {
+		switch method {
+		case "sendRichMessage":
+			return tgFail(404, "Not Found")
+		case "editMessageText":
+			return 200, `{"ok":true,"result":true}`
+		}
+		return 200, ""
+	})
+	tg := f.client()
+	if _, err := tg.SendCard(context.Background(), -100500, 8611, testCard, testKB, 5); err != nil {
+		t.Fatal(err)
+	}
+	if err := tg.EditCard(context.Background(), Ref{Chat: -100500, ID: 77, Rich: true}, testCard, testKB); err != nil {
+		t.Fatal(err)
+	}
+	wantCalls(t, f.Calls(),
+		call(t, "sendRichMessage", wantRichSend),
+		call(t, "sendMessage", wantPlainSend),
+		call(t, "editMessageText", wantPlainEdit),
+	)
+}
+
+func TestPlainRefsBounded(t *testing.T) {
+	var tg TG
+	for i := range maxPlainRefs + 1 {
+		tg.markPlain(Ref{Chat: -1, ID: i})
+	}
+	if tg.isPlain(Ref{Chat: -1, ID: 0}) {
+		t.Fatal("the oldest entry was not dropped")
+	}
+	if !tg.isPlain(Ref{Chat: -1, ID: 1}) || !tg.isPlain(Ref{Chat: -1, ID: maxPlainRefs}) {
+		t.Fatal("recent entries lost")
+	}
+	if tg.isPlain(Ref{Chat: -2, ID: 1}) {
+		t.Fatal("keyed by message id only, not chat+id")
+	}
+	tg.markPlain(Ref{Chat: -1, ID: 5}) // already there: no duplicate in the queue
+	if n := len(tg.plainOrder); n != maxPlainRefs {
+		t.Fatalf("%d entries, want %d", n, maxPlainRefs)
+	}
+}
+
+// A card with no plain rendering still has a text for the plain forms: the
+// rich HTML without its tags (entities kept, parse_mode is HTML).
+func TestEmptyPlainFromRich(t *testing.T) {
+	f := newFakeBotAPI(t, func(method string, n int) (int, string) {
+		if method == "sendRichMessage" {
+			return tgFail(400, "Bad Request: can't parse rich message")
+		}
+		return 200, `{"ok":true,"result":{"message_id":77}}`
+	})
+	tg := f.client()
+	card := Card{Rich: "<h3>🔎 A &amp; B</h3>\n<table bordered compact><tr><td>🎯 Что</td><td><b>VLESS</b></td></tr></table>" +
+		"<blockquote>q<br>r</blockquote><footer>UptimeForge</footer>"}
+	if _, err := tg.SendCard(context.Background(), -100500, 0, card, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := tg.EditCard(context.Background(), Ref{Chat: -100500, ID: 77}, Card{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	wantCalls(t, f.Calls(),
+		call(t, "sendRichMessage", `{"chat_id":-100500,"rich_message":{"html":`+mustQuote(card.Rich)+`}}`),
+		call(t, "sendMessage", `{"chat_id":-100500,"text":"🔎 A &amp; B\n🎯 Что VLESS\nq\nr\nUptimeForge",
+			"parse_mode":"HTML","link_preview_options":{"is_disabled":true}}`),
+		// nothing at all: a minimal text, since Telegram refuses an empty one
+		call(t, "editMessageText", `{"chat_id":-100500,"message_id":77,"text":"…",
+			"parse_mode":"HTML","link_preview_options":{"is_disabled":true},"reply_markup":{"inline_keyboard":[]}}`),
+	)
+}
+
+func mustQuote(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
 func TestNotModifiedIgnored(t *testing.T) {
 	for _, rich := range []bool{true, false} {
 		f := newFakeBotAPI(t, func(string, int) (int, string) {
@@ -499,7 +666,7 @@ func TestRetryOn429OnlyOnce(t *testing.T) {
 	if !errors.As(err, &te) || te.Code != 429 || te.RetryAfter != 1 {
 		t.Fatalf("err = %#v, want *TGError 429", err)
 	}
-	// a 429 is not a refusal of rich either: nothing else is tried
+	// exactly one retry: two calls, then the 429 goes back to the caller
 	wantCalls(t, f.Calls(), call(t, "deleteMessage", `{"chat_id":-100500,"message_id":9}`),
 		call(t, "deleteMessage", `{"chat_id":-100500,"message_id":9}`))
 }
