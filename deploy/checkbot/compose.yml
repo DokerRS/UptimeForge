@@ -1,4 +1,7 @@
 # Run from this directory:  docker compose up -d --build
+# The two token files live OUTSIDE the git checkout (the build context is the
+# repository root): by default in /opt/uptimeforge-checkbot/secrets, or in
+# the directory CHECKBOT_SECRETS names (set it in the shell or in .env).
 services:
   checkbot:
     build:
@@ -6,6 +9,8 @@ services:
       dockerfile: deploy/checkbot/Dockerfile
     image: uptimeforge-checkbot:local
     restart: unless-stopped
+    # main waits up to 20 s for running checks to show their final card.
+    stop_grace_period: 30s
     read_only: true
     security_opt:
       - no-new-privileges:true
@@ -25,6 +30,6 @@ services:
 
 secrets:
   tg_token:
-    file: ./secrets/tg_token
+    file: ${CHECKBOT_SECRETS:-/opt/uptimeforge-checkbot/secrets}/tg_token
   api_token:
-    file: ./secrets/api_token
+    file: ${CHECKBOT_SECRETS:-/opt/uptimeforge-checkbot/secrets}/api_token

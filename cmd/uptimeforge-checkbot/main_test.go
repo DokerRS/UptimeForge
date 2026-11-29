@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -177,5 +178,47 @@ func TestGuardKeepsValueOutOfLog(t *testing.T) {
 	}()
 	if !strings.Contains(buf.String(), "panic") || strings.Contains(buf.String(), "MESSAGE-TEXT") {
 		t.Fatalf("log: %s", buf.String())
+	}
+}
+
+// TestDeployFiles: the deploy files keep the tokens out of the image's
+// build context (the repository root) and match main's shutdown.
+func TestDeployFiles(t *testing.T) {
+	read := func(path string) string {
+		t.Helper()
+		b, err := os.ReadFile("../../" + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	ignore := strings.Fields(read(".dockerignore"))
+	for _, want := range []string{"**/secrets", "**/.env"} {
+		if !slices.Contains(ignore, want) {
+			t.Errorf(".dockerignore lacks %s", want)
+		}
+	}
+
+	compose := read("deploy/checkbot/compose.yml")
+	if !strings.Contains(compose, "file: ${CHECKBOT_SECRETS:-/opt/uptimeforge-checkbot/secrets}/tg_token") ||
+		!strings.Contains(compose, "file: ${CHECKBOT_SECRETS:-/opt/uptimeforge-checkbot/secrets}/api_token") {
+		t.Error("compose secrets do not live outside the checkout by default")
+	}
+	if strings.Contains(compose, "./secrets") {
+		t.Error("compose still reads secrets from the checkout")
+	}
+	// main waits shutdownWait for the work; docker must wait longer.
+	if !strings.Contains(compose, "stop_grace_period: 30s") || shutdownWait >= 30*time.Second {
+		t.Errorf("stop_grace_period must be 30s, above shutdownWait %v", shutdownWait)
+	}
+
+	docker := read("deploy/checkbot/Dockerfile")
+	if strings.Contains(docker, "go mod download") || strings.Contains(docker, "COPY . .") {
+		t.Error("the Dockerfile downloads modules or copies the whole repository")
+	}
+	for _, want := range []string{"COPY go.mod go.sum ./", "COPY cmd/uptimeforge-checkbot ./cmd/uptimeforge-checkbot", "distroless/static-debian12:nonroot", "USER nonroot:nonroot"} {
+		if !strings.Contains(docker, want) {
+			t.Errorf("the Dockerfile lacks %q", want)
+		}
 	}
 }

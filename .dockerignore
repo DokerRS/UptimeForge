@@ -4,6 +4,11 @@
 .superpowers
 .env
 .env.*
+# Tokens anywhere in the tree (deploy/checkbot/.env, a secrets/ dir) must
+# never reach a build context.
+**/.env
+**/.env.*
+**/secrets
 config.yaml
 dist
 data
