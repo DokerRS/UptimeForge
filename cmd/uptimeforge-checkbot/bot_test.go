@@ -254,6 +254,21 @@ func (f *botTG) all() []botCall {
 	return slices.Clone(f.calls)
 }
 
+// lastCard is the id of the last card sent to chat: not simply the last
+// call, which a run going on in another chat may have made since.
+func (f *botTG) lastCard(t *testing.T, chat int64) int {
+	t.Helper()
+	calls := f.all()
+	for i := len(calls) - 1; i >= 0; i-- {
+		c := calls[i]
+		if strings.HasPrefix(c.Method, "send") && botInt(c.Body["chat_id"]) == chat {
+			return c.ID
+		}
+	}
+	t.Fatalf("no card sent to chat %d", chat)
+	return 0
+}
+
 // since is the calls made after the first n.
 func (f *botTG) since(n int) []botCall { return f.all()[n:] }
 
@@ -1798,7 +1813,7 @@ func TestNoSecretsInLogs(t *testing.T) {
 	// A host in a private chat: its chat id is Alice's user id.
 	h.tg.setMembers(map[int64]string{botAlice.ID: "member", botBob.ID: "left"})
 	h.dm(botAlice, "203.0.113.77:8443")
-	dmCard := h.tg.all()[len(h.tg.all())-1].ID
+	dmCard := h.tg.lastCard(t, botAlice.ID)
 	h.dmPress(botAlice, dmCard, "p:pk3:t:0")
 	h.dmPress(botAlice, dmCard, "p:pk3:go")
 	h.settle()

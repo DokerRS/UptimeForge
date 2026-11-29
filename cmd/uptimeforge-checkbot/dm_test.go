@@ -289,7 +289,7 @@ func TestDMShareLimit(t *testing.T) {
 		return h.b.running[botAlice.ID] == 1
 	})
 	h.dm(botAlice, vlessWS)
-	private := h.tg.all()[len(h.tg.all())-1].ID
+	private := h.tg.lastCard(t, botAlice.ID)
 	h.dmPress(botAlice, private, "p:pk2:t:0")
 	n := h.tg.count()
 	h.dmPress(botAlice, private, "p:pk2:go")
