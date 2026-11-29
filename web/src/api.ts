@@ -210,7 +210,9 @@ export interface StatusRelayPage {
   slug: string; state?: string; removing?: boolean; last_ok?: string; last_try?: string; last_status?: number; last_error?: string;
 }
 export interface StatusRelayState {
-  configured: boolean; url?: string; pages: string[]; interval?: string; last_round?: string; error?: string; results: StatusRelayPage[] | null;
+  configured: boolean; url?: string; pages: string[]; interval?: string; last_round?: string; error?: string;
+  /** error_code: known_unreadable, no_builder, pages_unreadable (a newer hub may add more: fall back to error). */
+  error_code?: string; results: StatusRelayPage[] | null;
 }
 
 export interface Settings { config: HubConfig; managed: Record<string, boolean> }
@@ -582,8 +584,9 @@ export const useApiTokens = () => useQuery({ queryKey: ['api-tokens'], queryFn: 
 export const useUsers = () => useQuery({ queryKey: ['users'], queryFn: () => api<User[]>('GET', '/api/v1/users') });
 export const useStatusPages = () => useQuery({ queryKey: ['status-pages'], queryFn: () => api<StatusPage[]>('GET', '/api/v1/status-pages') });
 
+export const STATUS_RELAY_STATE_KEY = ['status-relay-state'];
 export const useStatusRelayState = (enabled = true) =>
-  useQuery({ enabled, queryKey: ['status-relay-state'], queryFn: () => api<StatusRelayState>('GET', '/api/v1/status-relay/state'), refetchInterval: 10_000 });
+  useQuery({ enabled, queryKey: STATUS_RELAY_STATE_KEY, queryFn: () => api<StatusRelayState>('GET', '/api/v1/status-relay/state'), refetchInterval: 10_000 });
 export const testStatusRelay = () => api<StatusRelayState>('POST', '/api/v1/status-relay/test');
 
 /** useApiMutation runs a write and refreshes everything that may have changed. */

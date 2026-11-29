@@ -12,7 +12,7 @@ hub (home, NAT) --HTTPS PUT, HMAC-signed--> Caddy :443 --> relay 127.0.0.1:8080 
 
 - Every interval the hub builds each published page (the same builder as `/api/public/status/<slug>`) and sends a signed `PUT /api/relay/status/<slug>`. The signature is an HMAC-SHA256 over the time, the method, the slug and the body, keyed with the shared secret.
 - A page that has not changed is sent again anyway as a **heartbeat**, so the relay can tell "nothing changed" from "the hub is gone".
-- The relay keeps only the last snapshot of each page (in `/data/status.json`, across restarts). Without a push for `UF_STATUS_STALE` (3 minutes by default) the page is marked **stale**: the public page keeps showing the last status and a banner "Data from <time> — the source is not answering"; the JSON carries `relay: {received, stale}`.
+- The relay keeps only the last snapshot of each page (in `/data/status.json`, across restarts). Without a push for `UF_STATUS_STALE` (3 minutes by default) the page is marked **stale** (counted from when the relay received it, across relay restarts too): the public page shows a grey banner "Data from <time> — the source is not answering" at the top, mutes the overall status box to grey and keeps the last known statuses below; the JSON carries `relay: {received, stale}`.
 - A page deleted on the hub (or dropped from the published list) is removed from the relay with a signed `DELETE`.
 - Pages are pushed one after another. `409` (not newer than the last push), `503`, `408` and `429` are retried at the next interval, not treated as alerts.
 

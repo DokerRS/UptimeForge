@@ -1,7 +1,7 @@
-import { Box, Card, Center, Collapse, Divider, Group, SegmentedControl, Skeleton, Stack, Text, Title, UnstyledButton } from '@mantine/core';
+import { Alert, Box, Card, Center, Collapse, Divider, Group, SegmentedControl, Skeleton, Stack, Text, Title, UnstyledButton } from '@mantine/core';
 import { useColorScheme, useMediaQuery } from '@mantine/hooks';
 import {
-  IconAlertTriangleFilled, IconChevronDown, IconCircleCheckFilled, IconCircleXFilled, IconHelpCircleFilled, IconWorldOff,
+  IconAlertTriangleFilled, IconChevronDown, IconCircleCheckFilled, IconCircleXFilled, IconClockExclamation, IconHelpCircleFilled, IconWorldOff,
 } from '@tabler/icons-react';
 import { useQuery } from '@tanstack/react-query';
 import dayjs from 'dayjs';
@@ -244,7 +244,11 @@ export default function PublicStatus() {
     );
   }
 
-  const overall = look(p.status);
+  const stale = !!p.relay?.stale;
+  // A stale page keeps its last known statuses, but its overall box is muted:
+  // it must not claim "all systems operational" in green for data that stopped coming.
+  const live = look(p.status);
+  const overall = stale ? { ...live, color: colors.unknown, ink: '#fff' } : live;
   const OverallIcon = overall.icon;
   const headline = { operational: t('all_ok'), degraded: t('degraded_all'), outage: t('outage_all'), unknown: t('unknown_all') }[p.status] ?? t('unknown_all');
   const groups = (p.groups ?? []).filter((g) => g.items?.length);
@@ -255,6 +259,12 @@ export default function PublicStatus() {
         <Title order={1} fz={{ base: 26, sm: 32 }} fw={750} style={{ letterSpacing: '-0.01em' }}>{p.title}</Title>
         {p.description && <Text c="dimmed" size="md" style={{ whiteSpace: 'pre-line' }}>{p.description}</Text>}
       </Stack>
+
+      {stale && p.relay && (
+        <Alert color="gray" variant="light" radius="lg" icon={<IconClockExclamation size={20} />} role="status">
+          {t('stale', dayjs(p.relay.received).format('DD.MM.YYYY HH:mm'))}
+        </Alert>
+      )}
 
       <Box
         p={{ base: 'md', sm: 'lg' }}
@@ -314,9 +324,6 @@ export default function PublicStatus() {
       )}
 
       <Stack gap={0}>
-        {p.relay?.stale && (
-          <Text size="sm" c="dimmed" ta="center" mb="xs" role="status">{t('stale', dayjs(p.relay.received).format('DD.MM.YYYY HH:mm'))}</Text>
-        )}
         <Text size="sm" c="dimmed" ta="right">{t('updated', dayjs(p.relay?.received ?? p.updated).format('DD.MM.YYYY HH:mm'))}</Text>
         <Divider mt="md" />
         <Footer />
