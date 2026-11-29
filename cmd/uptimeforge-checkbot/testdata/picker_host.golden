@@ -1,0 +1,29 @@
+== rich ==
+<h3>🔎 Проверка доступности</h3>
+<table bordered compact>
+<tr><td>🎯 Что</td><td><b>Хост</b></td></tr>
+<tr><td>📍 Куда</td><td><code>194.26.229.27</code></td></tr>
+<tr><td>🧪 Проверки</td><td>ICMP · 22 · 80 · 443 · TLS · 8443</td></tr>
+<tr><td>👤 Кто</td><td>@alice</td></tr>
+</table>
+<p>Выберите точки ниже и нажмите «Проверить» 👇</p>
+<footer>UptimeForge</footer>
+
+== plain ==
+<b>🔎 Проверка доступности</b>
+
+🎯 <b>Что:</b> Хост
+📍 <b>Куда:</b> <code>194.26.229.27</code>
+🧪 <b>Проверки:</b> ICMP · 22 · 80 · 443 · TLS · 8443
+👤 <b>Кто:</b> @alice
+
+Выберите точки ниже и нажмите «Проверить» 👇
+
+<i>UptimeForge</i>
+
+== keyboard ==
+[🇷🇺 Россия · МТС | p:k7Qm2xV9:t:0]
+[✅ 🇷🇺 Россия · Ростелеком | p:k7Qm2xV9:t:1]
+[🏠 Хаб | p:k7Qm2xV9:t:2]
+[☑️ Все | p:k7Qm2xV9:all] [▶️ Проверить · 1 | p:k7Qm2xV9:go]
+[✖️ Отмена | p:k7Qm2xV9:x]

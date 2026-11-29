@@ -49,6 +49,10 @@ func (b *Bot) run(ctx context.Context, lg *slog.Logger, s *session, p *Picker) {
 	defer b.work.Done()
 	ctx, cancel := context.WithTimeout(ctx, maxRun)
 	defer cancel()
+	if checks := hostChecks(p.Target); len(checks) > 0 {
+		b.runHost(ctx, lg, s, p, checks)
+		return
+	}
 
 	ids := p.pickedIDs()
 	lines := make(map[string]Line, len(ids))
@@ -58,23 +62,9 @@ func (b *Bot) run(ctx context.Context, lg *slog.Logger, s *session, p *Picker) {
 	// state. released is set, under b.mu, by the paths that do it themselves.
 	released := false
 	defer func() {
-		if released {
-			return
+		if !released {
+			b.panicked(s, p, func() (Card, *Keyboard) { return ResultCard(p, lines, true, b.clock()) })
 		}
-		b.mu.Lock()
-		s.phase = phaseDone
-		s.touched = b.clock()
-		b.release(p.Author.ID)
-		b.mu.Unlock()
-		func() {
-			defer b.guard("run cleanup")
-			card, kb := ResultCard(p, lines, true, b.clock())
-			b.mu.Lock()
-			s.result = card
-			seq := b.nextSeq()
-			b.mu.Unlock()
-			s.ed.push(seq, true, card, kb)
-		}()
 	}()
 	card, kb := ResultCard(p, lines, false, b.clock())
 	s.ed.push(b.nextSeq(), true, card, kb) // the answer to «Проверить»: at once
@@ -86,23 +76,7 @@ func (b *Bot) run(ctx context.Context, lg *slog.Logger, s *session, p *Picker) {
 	})
 
 	if err != nil && got == 0 && ctx.Err() == nil {
-		kind, n := errKind(err)
-		logAPIError(lg, "checks", kind, err)
-		// The reply, then the picker back on the card, then the phase:
-		// whoever sees the run over sees all of it done.
-		b.fail(ctx, lg, kind, n, addressee{msg: s.replyTo, who: &p.Author})
-		card, kb, seq := func() (Card, *Keyboard, uint64) {
-			b.mu.Lock()
-			defer b.mu.Unlock()
-			card, kb := PickerCard(s.p)
-			return card, kb, b.nextSeq()
-		}()
-		<-s.ed.push(seq, true, card, kb)
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		s.phase = phasePicking
-		s.touched = b.clock()
-		b.release(p.Author.ID)
+		b.refused(ctx, lg, s, p, err)
 		released = true
 		return
 	}
@@ -117,20 +91,224 @@ func (b *Bot) run(ctx context.Context, lg *slog.Logger, s *session, p *Picker) {
 	card, kb = ResultCard(p, lines, true, b.clock())
 	// Wait for the final card, so the run counts as going until it shows.
 	<-s.ed.push(b.nextSeq(), false, card, kb)
-	func() {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		s.phase = phaseDone
-		s.touched = b.clock()
-		s.result = card
-		b.release(p.Author.ID)
-		released = true
-	}()
+	b.finished(s, p, card)
+	released = true
 	if err != nil {
 		lg.Warn("checkbot: run ended", "outcome", outcome, "points", len(ids), "answers", got, "err", safeErr(err))
 		return
 	}
 	lg.Info("checkbot: run ended", "outcome", outcome, "points", len(ids), "answers", got)
+}
+
+// panicked cleans up after a run that panicked: the slot is freed and the
+// final state, as far as it got, shows.
+func (b *Bot) panicked(s *session, p *Picker, final func() (Card, *Keyboard)) {
+	b.mu.Lock()
+	s.phase = phaseDone
+	s.touched = b.clock()
+	b.release(p.Author.ID)
+	b.mu.Unlock()
+	defer b.guard("run cleanup")
+	card, kb := final()
+	b.mu.Lock()
+	s.result = card
+	seq := b.nextSeq()
+	b.mu.Unlock()
+	s.ed.push(seq, true, card, kb)
+}
+
+// refused answers a run the hub refused before any answer (429, refused
+// address, hub down): the reply, then the picker back on the card, then the
+// phase, so whoever sees the run over sees all of it done.
+func (b *Bot) refused(ctx context.Context, lg *slog.Logger, s *session, p *Picker, err error) {
+	kind, n := errKind(err)
+	logAPIError(lg, "checks", kind, err)
+	b.fail(ctx, lg, kind, n, addressee{msg: s.replyTo, who: &p.Author})
+	card, kb, seq := func() (Card, *Keyboard, uint64) {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		card, kb := PickerCard(s.p)
+		return card, kb, b.nextSeq()
+	}()
+	<-s.ed.push(seq, true, card, kb)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	s.phase = phasePicking
+	s.touched = b.clock()
+	b.release(p.Author.ID)
+}
+
+// finished: the final card shows; the run is over.
+func (b *Bot) finished(s *session, p *Picker, card Card) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	s.phase = phaseDone
+	s.touched = b.clock()
+	s.result = card
+	b.release(p.Author.ID)
+}
+
+// hostRetryMax: a host check refused with a 429 asking to wait at most this
+// long (the token's runs at once, Retry-After 2) is sent once more after
+// the wait; a longer wait (the hourly limit) is reported instead.
+const hostRetryMax = 5 * time.Second
+
+// hostPair: a point takes at most two public runs at once, so a host's
+// checks go two at a time.
+const hostPair = 2
+
+// runHost checks a host from the picked points: its checks two at a time
+// (ICMP with 22, 80 with 443, TLS with the message's port), each pair once
+// the one before is over, all of them editing one card. A refusal of the
+// first pair with nothing answered is handled as for any run; a later one
+// leaves the checks not run marked, with a note why, and stops there.
+func (b *Bot) runHost(ctx context.Context, lg *slog.Logger, s *session, p *Picker, checks []HostCheck) {
+	ids := p.pickedIDs()
+	res := HostResult{Checks: checks, Lines: make([]map[string]Line, len(checks)), Skipped: make([]bool, len(checks))}
+	for i := range res.Lines {
+		res.Lines[i] = map[string]Line{}
+	}
+	var mu sync.Mutex // res and got: two streams write them
+	got := 0
+	snapshot := func(done bool) (Card, *Keyboard) {
+		mu.Lock()
+		defer mu.Unlock()
+		return HostResultCard(p, res, done, b.clock())
+	}
+	released := false
+	defer func() {
+		if !released {
+			b.panicked(s, p, func() (Card, *Keyboard) { return snapshot(true) })
+		}
+	}()
+	card, kb := snapshot(false)
+	s.ed.push(b.nextSeq(), true, card, kb) // the answer to «Проверить»: at once
+
+	var firstErr error
+	cut := false
+	for start := 0; start < len(checks) && ctx.Err() == nil; start += hostPair {
+		end := min(start+hostPair, len(checks))
+		errs := make([]error, end-start)
+		answered := make([]int, end-start)
+		var wg sync.WaitGroup
+		for i := start; i < end; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer b.guard("host check")
+				var done bool
+				answered[i-start], done, errs[i-start] = b.checkHost(ctx, checks[i].Target, ids, func(l Line) {
+					mu.Lock()
+					res.Lines[i][l.Location] = l
+					got++
+					card, kb := HostResultCard(p, res, false, b.clock())
+					seq := b.nextSeq()
+					mu.Unlock()
+					s.ed.push(seq, false, card, kb)
+				})
+				if !done && errs[i-start] == nil {
+					errs[i-start] = errCut
+				}
+			}()
+		}
+		wg.Wait()
+		if ctx.Err() != nil {
+			break
+		}
+		// A check the hub refused (an error before any answer) was not run;
+		// one cut short shows what came, the points that did not answer ⚠️.
+		refused := make([]bool, len(errs))
+		var stopErr error
+		for j, err := range errs {
+			switch {
+			case err == nil:
+			case answered[j] > 0 || errors.Is(err, errCut):
+				cut = true
+			default:
+				refused[j] = true
+				if stopErr == nil {
+					stopErr = err
+				}
+			}
+		}
+		if stopErr == nil {
+			continue
+		}
+		mu.Lock()
+		nothing := got == 0
+		mu.Unlock()
+		if start == 0 && nothing {
+			b.refused(ctx, lg, s, p, stopErr)
+			released = true
+			return
+		}
+		// The rest would most likely be refused too: it is not sent.
+		firstErr = stopErr
+		kind, n := errKind(stopErr)
+		mu.Lock()
+		for i := start; i < len(checks); i++ {
+			res.Skipped[i] = i >= end || refused[i-start]
+		}
+		res.Note = hostSkippedNote(res, kind, n)
+		mu.Unlock()
+		logAPIError(lg, "checks", kind, stopErr)
+		break
+	}
+
+	outcome := "done"
+	switch {
+	case ctx.Err() != nil:
+		outcome = "stopped"
+	case firstErr != nil:
+		outcome = "partial"
+	case cut:
+		outcome = "cut"
+	}
+	card, kb = snapshot(true)
+	<-s.ed.push(b.nextSeq(), false, card, kb)
+	b.finished(s, p, card)
+	released = true
+	mu.Lock()
+	answers := got
+	mu.Unlock()
+	lg.Info("checkbot: run ended", "outcome", outcome, "kind", "host", "checks", len(checks), "points", len(ids), "answers", answers)
+}
+
+// errCut marks a stream that ended without {"done":true}.
+var errCut = errors.New("checks API: stream cut short")
+
+// checkHost runs one check of a host and reports how many answers came. A
+// 429 before any answer that asks to wait at most hostRetryMax is waited
+// out (on the bot's clock) and the check sent once more.
+func (b *Bot) checkHost(ctx context.Context, target string, ids []string, each func(Line)) (int, bool, error) {
+	n := 0
+	count := func(l Line) { n++; each(l) }
+	done, err := b.api.Check(ctx, target, ids, count)
+	var rl *RateLimited
+	if err == nil || n > 0 || !errors.As(err, &rl) || rl.After > hostRetryMax || ctx.Err() != nil {
+		return n, done, err
+	}
+	if !b.wait(ctx, rl.After) {
+		return n, false, ctx.Err()
+	}
+	done, err = b.api.Check(ctx, target, ids, count)
+	return n, done, err
+}
+
+// wait waits d on the bot's clock, or until ctx ends; it reports whether
+// the wait ran out.
+func (b *Bot) wait(ctx context.Context, d time.Duration) bool {
+	b.retrying.Add(1)
+	defer b.retrying.Add(-1)
+	ch := make(chan struct{})
+	var once sync.Once
+	b.after(d, func() { once.Do(func() { close(ch) }) })
+	select {
+	case <-ch:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // release ends a run of uid. Called with b.mu held.

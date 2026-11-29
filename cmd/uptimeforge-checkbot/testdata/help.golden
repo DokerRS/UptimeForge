@@ -5,7 +5,8 @@
 <tr><td>🔑</td><td>Ключ VLESS / VMess / Trojan / Shadowsocks</td></tr>
 <tr><td>✈️</td><td>Прокси Telegram: tg://proxy… или t.me/proxy…</td></tr>
 <tr><td>🌐</td><td>Сайт: https://…</td></tr>
-<tr><td>🔌</td><td>Адрес и порт: 1.2.3.4:443</td></tr>
+<tr><td>🖥</td><td>Хост или IP: 1.2.3.4, example.com — ICMP, порты 22, 80, 443 и TLS</td></tr>
+<tr><td>🔌</td><td>С портом: 1.2.3.4:8443 — и этот порт</td></tr>
 </table>
 <blockquote>Можно ответить на сообщение с ключом и упомянуть меня, или прислать ключ ответом на любое моё сообщение.</blockquote>
 
@@ -16,7 +17,8 @@
 🔑 Ключ VLESS / VMess / Trojan / Shadowsocks
 ✈️ Прокси Telegram: tg://proxy… или t.me/proxy…
 🌐 Сайт: https://…
-🔌 Адрес и порт: 1.2.3.4:443
+🖥 Хост или IP: 1.2.3.4, example.com — ICMP, порты 22, 80, 443 и TLS
+🔌 С портом: 1.2.3.4:8443 — и этот порт
 
 <blockquote>Можно ответить на сообщение с ключом и упомянуть меня, или прислать ключ ответом на любое моё сообщение.</blockquote>
 

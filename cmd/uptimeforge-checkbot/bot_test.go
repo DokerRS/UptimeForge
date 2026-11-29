@@ -255,6 +255,9 @@ type botHub struct {
 	detect    func(target string) (int, string)
 	locations func() (int, string)
 	checks    func(w http.ResponseWriter, r *http.Request, ids []string)
+	// byTarget, when set, answers /checks instead of checks (host runs send
+	// several targets).
+	byTarget func(w http.ResponseWriter, r *http.Request, target string, ids []string)
 }
 
 func newBotHub(t *testing.T) *botHub {
@@ -291,7 +294,7 @@ func (h *botHub) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	h.mu.Lock()
 	h.reqs = append(h.reqs, botReq{Path: r.Method + " " + r.URL.Path, Body: body})
-	detect, locations, checks := h.detect, h.locations, h.checks
+	detect, locations, checks, byTarget := h.detect, h.locations, h.checks, h.byTarget
 	h.mu.Unlock()
 
 	var status int
@@ -311,6 +314,11 @@ func (h *botHub) handle(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		w.Header().Set("Content-Type", "application/x-ndjson")
+		if byTarget != nil {
+			target, _ := body["target"].(string)
+			byTarget(w, r, target, ids)
+			return
+		}
 		checks(w, r, ids)
 		return
 	default:
@@ -499,8 +507,9 @@ func (h *botH) settle() {
 		if !running && !pending && h.b.tasks.Load() == 0 {
 			return
 		}
-		// A call waiting out a 429 needs the clock to move, and skips no state.
-		if ready || h.clk.sleepers.Load() > 0 {
+		// A call waiting out a 429 needs the clock to move, and skips no state;
+		// so does a host run waiting out the hub's Retry-After.
+		if ready || h.clk.sleepers.Load() > 0 || h.b.retrying.Load() > 0 {
 			h.clk.Advance(time.Second)
 		}
 		time.Sleep(time.Millisecond)

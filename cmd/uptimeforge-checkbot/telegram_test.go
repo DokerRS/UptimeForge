@@ -170,7 +170,7 @@ func TestUpdates(t *testing.T) {
 
 	want := []Update{
 		{ID: 10, Message: &Message{
-			ID: 5, Thread: 8611, Chat: Chat{ID: -1003820944879},
+			ID: 5, Thread: 8611, Chat: Chat{ID: -1003820944879, Type: "supergroup"},
 			From: &User{ID: 7, Username: "alice"},
 			Text: "@uf_check_bot vless://x",
 			Entities: []Entity{
@@ -971,6 +971,36 @@ func TestCanDelete(t *testing.T) {
 		got, err := f.client().CanDelete(context.Background(), -100500, 7)
 		if err != nil || got != c.want {
 			t.Errorf("%s: CanDelete = %v, %v; want %v", c.result, got, err, c.want)
+		}
+		wantCalls(t, f.Calls(), call(t, "getChatMember", `{"chat_id":-100500,"user_id":7}`))
+	}
+}
+
+// TestMember: who counts as being in the group for a private chat.
+func TestMember(t *testing.T) {
+	for _, c := range []struct {
+		status int
+		answer string
+		want   bool
+		err    bool
+	}{
+		{200, `{"ok":true,"result":{"status":"creator","user":{"id":7}}}`, true, false},
+		{200, `{"ok":true,"result":{"status":"administrator","user":{"id":7}}}`, true, false},
+		{200, `{"ok":true,"result":{"status":"member","user":{"id":7}}}`, true, false},
+		{200, `{"ok":true,"result":{"status":"restricted","user":{"id":7},"is_member":true}}`, true, false},
+		{200, `{"ok":true,"result":{"status":"restricted","user":{"id":7},"is_member":false}}`, false, false},
+		{200, `{"ok":true,"result":{"status":"left","user":{"id":7}}}`, false, false},
+		{200, `{"ok":true,"result":{"status":"kicked","user":{"id":7}}}`, false, false},
+		{400, `{"ok":false,"error_code":400,"description":"Bad Request: user not found"}`, false, false},
+		{400, `{"ok":false,"error_code":400,"description":"Bad Request: PARTICIPANT_ID_INVALID"}`, false, false},
+		{400, `{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}`, false, true},
+		{500, `{"ok":false,"error_code":500,"description":"Internal Server Error"}`, false, true},
+		{403, `{"ok":false,"error_code":403,"description":"Forbidden: bot was kicked"}`, false, true},
+	} {
+		f := newFakeBotAPI(t, func(string, int) (int, string) { return c.status, c.answer })
+		got, err := f.client().Member(context.Background(), -100500, 7)
+		if got != c.want || (err != nil) != c.err {
+			t.Errorf("%s: Member = %v, %v; want %v, error %v", c.answer, got, err, c.want, c.err)
 		}
 		wantCalls(t, f.Calls(), call(t, "getChatMember", `{"chat_id":-100500,"user_id":7}`))
 	}

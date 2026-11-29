@@ -210,6 +210,10 @@ func Describe(raw, apiType string) string {
 		return "Сайт"
 	case "tcp":
 		return "TCP-порт"
+	case "ping":
+		return "Хост"
+	case "tls":
+		return "TLS"
 	case "mtproto":
 		return "MTProxy"
 	case "xray":
@@ -222,6 +226,9 @@ func Describe(raw, apiType string) string {
 	if !ok {
 		return "—"
 	}
+	if _, _, host := t.Host(); host {
+		return "Хост"
+	}
 	switch t.Kind {
 	case KindShare:
 		if sh, ok := parseShare(t.Raw); ok {
@@ -232,15 +239,8 @@ func Describe(raw, apiType string) string {
 		return "MTProxy"
 	case KindTGSocks:
 		return "SOCKS"
-	case KindURL:
-		return "Сайт"
-	case KindHostPort:
-		return "TCP-порт"
 	}
-	if strings.HasPrefix(t.APITarget(), "https://") {
-		return "Сайт"
-	}
-	return "TCP-порт"
+	return "Сайт" // a URL, or a domain with a path
 }
 
 func shareLabel(sh share) string {
@@ -289,14 +289,12 @@ func whereOf(s string) string {
 			return net.JoinHostPort(server, port)
 		}
 		return server
-	case KindHostPort:
-		if host, port, err := net.SplitHostPort(target); err == nil {
+	}
+	if host, port, ok := t.Host(); ok {
+		if port != "" {
 			return net.JoinHostPort(host, port)
 		}
-		return ""
-	}
-	if host, port, err := net.SplitHostPort(target); err == nil && !strings.Contains(target, "/") {
-		return net.JoinHostPort(host, port) // a bare IP, checked on :443
+		return host // as written: a Cyrillic domain stays Cyrillic
 	}
 	return whereSite(target)
 }

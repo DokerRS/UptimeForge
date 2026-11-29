@@ -97,7 +97,8 @@ type User struct {
 }
 
 type Chat struct {
-	ID int64 `json:"id"`
+	ID   int64  `json:"id"`
+	Type string `json:"type"` // "private", "group", "supergroup", "channel"
 }
 
 // Entity offsets and lengths are in UTF-16 code units; use EntityText.
@@ -577,6 +578,31 @@ func (t *TG) CanDelete(ctx context.Context, chat, user int64) (bool, error) {
 		return false, err
 	}
 	return m.Status == "creator" || (m.Status == "administrator" && m.CanDelete), nil
+}
+
+// Member reports whether user is in chat now: its creator, an admin, a
+// member, or restricted but still a member. A user Telegram does not know
+// in the chat at all is not a member; any other failure is an error.
+func (t *TG) Member(ctx context.Context, chat, user int64) (bool, error) {
+	var m struct {
+		Status   string `json:"status"`
+		IsMember bool   `json:"is_member"`
+	}
+	err := t.call(ctx, "getChatMember", chat, map[string]any{"chat_id": chat, "user_id": user}, callTimeout, &m)
+	if te := asTG(err); te != nil && te.Code == http.StatusBadRequest &&
+		(te.has("user not found") || te.has("member not found") || te.has("participant_id_invalid")) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	switch m.Status {
+	case "creator", "administrator", "member":
+		return true, nil
+	case "restricted":
+		return m.IsMember, nil
+	}
+	return false, nil
 }
 
 // Answer answers a button press; a non-empty text shows as a toast. It goes

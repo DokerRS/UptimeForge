@@ -133,8 +133,37 @@ func cardCases() []cardCase {
 	result("result_stream_cut", cardKeyPicker(ru3, "p_rt", "p_mts", "p_sev"), cardLines(cardUp("p_rt", 184)), true)
 	result("result_site_one_point", cardSitePicker([]Location{cardSPB}, "p_spb"), cardLines(cardUp("p_spb", 57)), true)
 
+	pick("picker_host", cardHostPicker([]Location{cardRT, cardMTS, cardHub}, "194.26.229.27:8443", KindHostPort, "p_rt"))
+	host4 := cardHostPicker([]Location{cardRT, cardMTS, cardDom, cardHub}, "194.26.229.27:8443", KindHostPort, "p_rt", "p_mts", "p_dom", "p_hub")
+	hostRes := func(name string, p *Picker, r HostResult, done bool) {
+		c, kb := HostResultCard(p, r, done, cardNow)
+		add(name, c, kb)
+	}
+	run := cardHostResult(host4)
+	run.Lines[0] = cardLines(cardUp("p_rt", 12), cardDown("p_mts", "unavailable"))
+	run.Lines[1] = cardLines(cardUp("p_rt", 30))
+	hostRes("host_running", host4, run, false)
+	mixed := cardHostResult(host4)
+	mixed.Lines[0] = cardLines(cardUp("p_rt", 12), cardDown("p_mts", "unavailable"), cardUp("p_hub", 3))
+	mixed.Lines[1] = cardLines(cardUp("p_rt", 30), cardDown("p_mts", "refused"), cardDown("p_hub", "busy"))
+	mixed.Lines[2] = cardLines(cardUp("p_rt", 30), cardDown("p_mts", "timeout"), cardUp("p_hub", 2))
+	mixed.Lines[3] = cardLines(cardUp("p_rt", 31), cardUp("p_mts", 40), cardUp("p_hub", 2))
+	mixed.Lines[4] = cardLines(cardUp("p_rt", 60), cardDown("p_mts", "reset"), cardUp("p_hub", 5))
+	mixed.Lines[5] = cardLines(cardDown("p_rt", "refused"), cardUp("p_mts", 41), cardDown("p_hub", "weird_thing"))
+	hostRes("host_result", host4, mixed, true) // p_dom never answered
+	part := cardHostResult(cardHostPicker([]Location{cardRT}, "example.com", KindBareHost, "p_rt"))
+	part.Lines[0] = cardLines(cardUp("p_rt", 12))
+	part.Lines[1] = cardLines(cardUp("p_rt", 30))
+	part.Lines[3] = cardLines(cardUp("p_rt", 31))
+	part.Skipped[2], part.Skipped[4] = true, true
+	part.Note = hostSkippedNote(part, ErrRateLimited, 7)
+	hostRes("host_partial", cardHostPicker([]Location{cardRT}, "example.com", KindBareHost, "p_rt"), part, true)
+
 	add("expired", ExpiredCard(cardKeyPicker(ru3)), nil)
 	add("help", HelpCard(), nil)
+	add("help_dm", HelpCardDM(), nil)
+	add("error_not_understood_dm", DMErrorCard(ErrNotUnderstood, 0), nil)
+	add("error_rate_limited_dm", DMErrorCard(ErrRateLimited, 42), nil)
 	alice := &User{ID: 4242, Username: "alice"}
 	for _, k := range cardErrKinds {
 		n := 0
@@ -145,6 +174,10 @@ func cardCases() []cardCase {
 		if k == ErrNoDeleteRights {
 			who = nil // for the admins, not an answer to someone
 		}
+		if k == ErrNotMember || k == ErrMemberUnknown { // private chats only
+			add("error_"+cardErrKindName(k), DMErrorCard(k, n), nil)
+			continue
+		}
 		add("error_"+cardErrKindName(k), ErrorCard(k, n, who, false), nil)
 	}
 	add("error_service_down_not_deleted", ErrorCard(ErrServiceDown, 0, &User{ID: 777, FirstName: "Анна"}, true), nil)
@@ -152,14 +185,160 @@ func cardCases() []cardCase {
 }
 
 var cardErrKinds = []ErrKind{ErrNotUnderstood, ErrHysteria, ErrSocksLink, ErrRefusedAddr, ErrRateLimited,
-	ErrServiceDown, ErrNoPoints, ErrBusy, ErrNoDeleteRights}
+	ErrServiceDown, ErrNoPoints, ErrBusy, ErrNoDeleteRights, ErrNotMember, ErrMemberUnknown}
 
 func cardErrKindName(k ErrKind) string {
 	return map[ErrKind]string{
 		ErrNotUnderstood: "not_understood", ErrHysteria: "hysteria", ErrSocksLink: "socks_link",
 		ErrRefusedAddr: "refused_addr", ErrRateLimited: "rate_limited", ErrServiceDown: "service_down",
 		ErrNoPoints: "no_points", ErrBusy: "busy", ErrNoDeleteRights: "no_delete_rights",
+		ErrNotMember: "not_member", ErrMemberUnknown: "member_unknown",
 	}[k]
+}
+
+// cardHostPicker: a host target (raw without a scheme) with the points.
+func cardHostPicker(locs []Location, raw string, kind TargetKind, picked ...string) *Picker {
+	p := cardKeyPicker(locs, picked...)
+	p.Target = Target{Raw: raw, Kind: kind}
+	host, _, _ := p.Target.Host()
+	p.Det = Detected{Type: "ping", Display: host, Locations: p.Det.Locations}
+	return p
+}
+
+// cardHostResult: no answer yet for any of the host's checks.
+func cardHostResult(p *Picker) HostResult {
+	cs := hostChecks(p.Target)
+	r := HostResult{Checks: cs, Lines: make([]map[string]Line, len(cs)), Skipped: make([]bool, len(cs))}
+	for i := range r.Lines {
+		r.Lines[i] = map[string]Line{}
+	}
+	return r
+}
+
+// TestHostCells: one mark per check, no ms; a point that could not check
+// is ⚠️, a check the hub did not run is "—".
+func TestHostCells(t *testing.T) {
+	p := cardHostPicker([]Location{cardRT}, "1.2.3.4", KindBareHost, "p_rt")
+	r := cardHostResult(p)
+	r.Lines[0] = cardLines(cardUp("p_rt", 12))
+	r.Lines[1] = cardLines(cardDown("p_rt", "refused"))
+	r.Lines[2] = cardLines(cardDown("p_rt", "unavailable"))
+	r.Skipped[4] = true
+	for _, c := range []struct {
+		done bool
+		want string
+	}{
+		{false, "<td>✅</td><td>❌</td><td>⚠️</td><td>⏳</td><td>—</td></tr>"},
+		{true, "<td>✅</td><td>❌</td><td>⚠️</td><td>⚠️</td><td>—</td></tr>"},
+	} {
+		card, kb := HostResultCard(p, r, c.done, cardNow)
+		if !strings.Contains(card.Rich, c.want) {
+			t.Errorf("done=%v: rich lacks %q:\n%s", c.done, c.want, card.Rich)
+		}
+		if strings.Contains(card.Rich, "мс") || strings.Contains(card.Plain, "мс") {
+			t.Errorf("done=%v: ms in a host card:\n%s", c.done, card.Rich)
+		}
+		if (kb != nil) != c.done {
+			t.Errorf("done=%v: keyboard %v", c.done, cardKeyboardText(kb))
+		}
+	}
+	card, _ := HostResultCard(p, r, true, cardNow)
+	if want := "🇷🇺 Россия · Ростелеком — ICMP ✅ · 22 ❌ · 80 ⚠️ · 443 ⚠️ · TLS —"; !strings.Contains(card.Plain, want) {
+		t.Errorf("plain lacks %q:\n%s", want, card.Plain)
+	}
+	if !strings.Contains(card.Rich, "<h3>🖥 Хост 1.2.3.4</h3>") {
+		t.Errorf("title:\n%s", card.Rich)
+	}
+}
+
+// TestHostResultFits: 30 points with the longest names, an extra port, a
+// long domain and a note fit Telegram's 4096 characters in both renderings.
+func TestHostResultFits(t *testing.T) {
+	var locs []Location
+	for i := range 30 {
+		l := cardPoint(fmt.Sprintf("p_%016d", i), "ru", "as4294967295", fmt.Sprintf("%02d-", i)+strings.Repeat("x", 60))
+		l.Region = strings.Repeat("Р", 100)
+		locs = append(locs, l)
+	}
+	domain := strings.Repeat("a", 60) + "." + strings.Repeat("b", 60) + "." + strings.Repeat("c", 60) + ".example.com"
+	p := cardHostPicker(locs, domain+":65535", KindHostPort, cardIDs(locs)...)
+	r := cardHostResult(p)
+	for i := range r.Lines {
+		for _, l := range locs {
+			r.Lines[i][l.ID] = cardDown(l.ID, "unavailable")
+		}
+	}
+	r.Note = hostSkippedNote(r, ErrRateLimited, 3600)
+	for _, done := range []bool{false, true} {
+		c, _ := HostResultCard(p, r, done, cardNow)
+		for kind, s := range map[string]string{"rich": c.Rich, "plain": c.Plain} {
+			if n := utf8.RuneCountInString(s); n > 4096 {
+				t.Errorf("done=%v %s: %d characters", done, kind, n)
+			}
+		}
+		if err := cardCheckHTML(c.Rich, cardRichTags); err != nil {
+			t.Error(err)
+		}
+		if err := cardCheckHTML(c.Plain, cardPlainTags); err != nil {
+			t.Error(err)
+		}
+		if strings.Count(c.Rich, "<tr>") != 31 {
+			t.Errorf("done=%v: %d rows", done, strings.Count(c.Rich, "<tr>")-1)
+		}
+		if strings.Count(c.Rich, "<th>") != 8 {
+			t.Errorf("done=%v: %d columns", done, strings.Count(c.Rich, "<th>"))
+		}
+	}
+	// 30 ordinary points keep the full layout.
+	var plain []Location
+	for i := range 30 {
+		plain = append(plain, cardPoint(fmt.Sprintf("p_%02d", i), "ru", "as12389", "rostelecom"))
+	}
+	hp := cardHostPicker(plain, "194.26.229.27:8443", KindHostPort, cardIDs(plain)...)
+	c, _ := HostResultCard(hp, cardHostResult(hp), false, cardNow)
+	if strings.Count(c.Rich, "<i>AS12389</i>") != 30 {
+		t.Errorf("ordinary 30-point card lost its ASN lines:\n%s", c.Rich)
+	}
+}
+
+// TestHostCardsEscape: the host and the points' names are escaped.
+func TestHostCardsEscape(t *testing.T) {
+	evil := Location{ID: "p_x", Kind: "checker", Country: "ru", ASN: "as1<2>", ISP: "a<b>&c", Region: "<r>&", Online: true, Secrets: true}
+	p := cardHostPicker([]Location{evil}, "example.com", KindBareHost, "p_x")
+	p.Target.Raw = "<script>&.com" // not a real host: the card must still escape it
+	p.Det.Display = "<i>&"
+	r := cardHostResult(cardHostPicker([]Location{evil}, "example.com", KindBareHost, "p_x"))
+	r.Lines[0] = cardLines(cardDown("p_x", "<bad>&"))
+	pc, _ := PickerCard(p)
+	rc, _ := HostResultCard(p, r, true, cardNow)
+	for name, c := range map[string]Card{"picker": pc, "result": rc} {
+		for kind, s := range map[string]string{"rich": c.Rich, "plain": c.Plain} {
+			for _, raw := range []string{"a<b>&c", "<r>", "<bad>", "<script>", "<i>&", "1<2>"} {
+				if strings.Contains(s, raw) {
+					t.Errorf("%s %s: %q not escaped: %s", name, kind, raw, s)
+				}
+			}
+			allowed := cardRichTags
+			if kind == "plain" {
+				allowed = cardPlainTags
+			}
+			if err := cardCheckHTML(s, allowed); err != nil {
+				t.Errorf("%s %s: %v", name, kind, err)
+			}
+		}
+	}
+}
+
+// TestHelpDM: in a private chat nobody needs to mention the bot.
+func TestHelpDM(t *testing.T) {
+	for _, c := range []Card{HelpCardDM(), DMErrorCard(ErrNotUnderstood, 0)} {
+		if strings.Contains(c.Rich, "Упомяните") || strings.Contains(c.Plain, "упомян") || strings.Contains(c.Rich, "упомян") {
+			t.Errorf("DM help asks for a mention:\n%s", c.Rich)
+		}
+	}
+	if strings.Contains(DMErrorCard(ErrServiceDown, 0).Rich, "👤") {
+		t.Error("a DM error names the author")
+	}
 }
 
 // prettyRich breaks the one-line rich HTML at block ends, for reading.

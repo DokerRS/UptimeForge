@@ -90,9 +90,10 @@ type Bot struct {
 	rightsAt time.Time     // when the bot's delete right was last asked (zero: never)
 	rightsOK bool          // ... and the answer
 
-	seq   atomic.Uint64  // orders the states of the cards (editor.push)
-	work  sync.WaitGroup // handlers and runs
-	tasks atomic.Int64   // handlers going (runs not counted)
+	seq      atomic.Uint64  // orders the states of the cards (editor.push)
+	work     sync.WaitGroup // handlers and runs
+	tasks    atomic.Int64   // handlers going (runs not counted)
+	retrying atomic.Int32   // host runs waiting out a Retry-After (tests move the clock)
 }
 
 // New makes the bot. clock nil means time.Now.
