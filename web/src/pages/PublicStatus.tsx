@@ -34,6 +34,7 @@ const L = {
     banner_ok: 'Все сервисы доступны и работают штатно.',
     banner_degraded: 'Часть сервисов работает с перебоями — подробности ниже.',
     banner_outage: 'Некоторые сервисы недоступны — подробности ниже.',
+    banner_stale: 'Последнее известное состояние: свежие данные пока не поступают.',
   },
   en: {
     all_ok: 'All systems operational', degraded_all: 'Partial outage', outage_all: 'Major outage', unknown_all: 'Status unknown',
@@ -44,6 +45,7 @@ const L = {
     banner_ok: 'Every service is available and working normally.',
     banner_degraded: 'Some services are having trouble — details below.',
     banner_outage: 'Some services are unavailable — details below.',
+    banner_stale: 'The last known state: fresh data is not coming in yet.',
   },
 };
 
@@ -249,7 +251,7 @@ export default function PublicStatus() {
   // it must not claim "all systems operational" in green for data that stopped coming.
   const live = look(p.status);
   const overall = stale ? { ...live, color: colors.unknown, ink: '#fff' } : live;
-  const OverallIcon = overall.icon;
+  const OverallIcon = stale ? IconClockExclamation : overall.icon;
   const headline = { operational: t('all_ok'), degraded: t('degraded_all'), outage: t('outage_all'), unknown: t('unknown_all') }[p.status] ?? t('unknown_all');
   const groups = (p.groups ?? []).filter((g) => g.items?.length);
 
@@ -278,7 +280,7 @@ export default function PublicStatus() {
           <Stack gap={2} style={{ minWidth: 0 }}>
             <Text fw={700} fz={{ base: 18, sm: 22 }} lh={1.25} c={overall.ink}>{headline}</Text>
             <Text size="sm" c={overall.ink} style={{ opacity: 0.85 }}>
-              {p.status === 'operational' ? t('banner_ok') : p.status === 'degraded' ? t('banner_degraded') : p.status === 'outage' ? t('banner_outage') : ''}
+              {stale ? t('banner_stale') : p.status === 'operational' ? t('banner_ok') : p.status === 'degraded' ? t('banner_degraded') : p.status === 'outage' ? t('banner_outage') : ''}
             </Text>
           </Stack>
         </Group>
