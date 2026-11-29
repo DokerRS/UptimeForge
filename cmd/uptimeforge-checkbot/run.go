@@ -254,6 +254,11 @@ func (e *editor) flush() {
 
 		e.mu.Lock()
 		e.busy = false
+		if te := asTG(err); te != nil && te.Code == http.StatusTooManyRequests {
+			// Whatever is sent next, newer state or retry, waits here for
+			// retry_after, where newer states still replace it.
+			e.notBefore = e.b.clock().Add(retryDelay(err))
+		}
 		retry := err != nil && e.next == nil && !e.closed && ed.tries+1 < editTries && retryable(err)
 		if retry {
 			// Still the newest state: send it again once Telegram allows.

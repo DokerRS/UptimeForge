@@ -578,12 +578,13 @@ func TestDelete(t *testing.T) {
 		name   string
 		status int
 		answer string
-		want   error // nil, ErrNoRights, or errOther
+		want   error // nil, ErrNoRights, ErrNotDeletable, or errOther
 	}{
 		{"ok", 200, `{"ok":true,"result":true}`, nil},
 		{"no rights", 400, "Bad Request: not enough rights to delete a message", ErrNoRights},
-		{"cannot", 400, "Bad Request: message can't be deleted", ErrNoRights},
-		{"cannot for everyone", 400, "Bad Request: message can't be deleted for everyone", ErrNoRights},
+		// Too old (48 h) or a service message: not about the bot's rights.
+		{"cannot", 400, "Bad Request: message can't be deleted", ErrNotDeletable},
+		{"cannot for everyone", 400, "Bad Request: message can't be deleted for everyone", ErrNotDeletable},
 		{"already gone", 400, "Bad Request: message to delete not found", nil},
 		{"other", 400, "Bad Request: chat not found", errOther},
 	}
@@ -601,12 +602,12 @@ func TestDelete(t *testing.T) {
 				if err != nil {
 					t.Fatalf("err = %v, want nil", err)
 				}
-			case ErrNoRights:
-				if !errors.Is(err, ErrNoRights) {
-					t.Fatalf("err = %v, want ErrNoRights", err)
+			case ErrNoRights, ErrNotDeletable:
+				if !errors.Is(err, c.want) || (c.want == ErrNotDeletable) == errors.Is(err, ErrNoRights) {
+					t.Fatalf("err = %v, want %v", err, c.want)
 				}
 			default:
-				if err == nil || errors.Is(err, ErrNoRights) {
+				if err == nil || errors.Is(err, ErrNoRights) || errors.Is(err, ErrNotDeletable) {
 					t.Fatalf("err = %v, want another error", err)
 				}
 			}
@@ -677,7 +678,7 @@ func TestRetryOn429TooLong(t *testing.T) {
 		return 429, `{"ok":false,"error_code":429,"description":"Too Many Requests","parameters":{"retry_after":3600}}`
 	})
 	start := time.Now()
-	err := f.client().Answer(context.Background(), "cb", "")
+	err := f.client().Delete(context.Background(), -100500, 9)
 	var te *TGError
 	if !errors.As(err, &te) || te.Code != 429 {
 		t.Fatalf("err = %v", err)
@@ -762,5 +763,193 @@ func TestEntityText(t *testing.T) {
 		if got := EntityText(text, c.e); got != c.want {
 			t.Errorf("%s: EntityText = %q, want %q", c.name, got, c.want)
 		}
+	}
+}
+
+// ---- final review: the per-chat flood gate, press answers, old messages ----
+
+// tgFakeTime gives tg a fake clock: Sleep moves it at once and records how
+// long each wait was. Nothing waits on real time.
+type tgFakeTime struct {
+	mu    sync.Mutex
+	now   time.Time
+	slept []time.Duration
+}
+
+func useFakeTime(tg *TG) *tgFakeTime {
+	ft := &tgFakeTime{now: time.Date(2026, 11, 29, 9, 0, 0, 0, time.UTC)}
+	tg.Now = func() time.Time {
+		ft.mu.Lock()
+		defer ft.mu.Unlock()
+		return ft.now
+	}
+	tg.Sleep = func(ctx context.Context, d time.Duration) error {
+		ft.mu.Lock()
+		defer ft.mu.Unlock()
+		ft.slept = append(ft.slept, d)
+		ft.now = ft.now.Add(d)
+		return ctx.Err()
+	}
+	return ft
+}
+
+func (ft *tgFakeTime) sleeps() []time.Duration {
+	ft.mu.Lock()
+	defer ft.mu.Unlock()
+	return append([]time.Duration(nil), ft.slept...)
+}
+
+const tg429After2 = `{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 2","parameters":{"retry_after":2}}`
+
+// TestFloodGatePerChat: a 429 on one call to a chat holds every later call
+// to that chat (send, edit, delete) until retry_after has passed, and leaves
+// other chats alone.
+func TestFloodGatePerChat(t *testing.T) {
+	f := newFakeBotAPI(t, func(method string, n int) (int, string) {
+		if method == "editMessageText" && n < 2 {
+			return 429, tg429After2
+		}
+		return 200, `{"ok":true,"result":{"message_id":77}}`
+	})
+	tg := f.client()
+	ft := useFakeTime(tg)
+
+	// The edit is refused twice (the call and its one retry).
+	err := tg.EditCard(context.Background(), Ref{Chat: -100500, ID: 77}, testCard, nil)
+	if te := asTG(err); te == nil || te.Code != 429 {
+		t.Fatalf("EditCard err = %v, want the 429", err)
+	}
+	if got := ft.sleeps(); len(got) != 1 || got[0] != 2*time.Second {
+		t.Fatalf("waits before the retry: %v, want [2s]", got)
+	}
+	// The next call to the chat waits out the second 429 first.
+	if err := tg.Delete(context.Background(), -100500, 9); err != nil {
+		t.Fatal(err)
+	}
+	if got := ft.sleeps(); len(got) != 2 || got[1] != 2*time.Second {
+		t.Fatalf("waits before the delete: %v, want [2s 2s]", got)
+	}
+	// The gate is open now, and another chat never had one.
+	if _, err := tg.SendCard(context.Background(), -100500, 0, testCard, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := tg.Delete(context.Background(), -100600, 3); err != nil {
+		t.Fatal(err)
+	}
+	if got := ft.sleeps(); len(got) != 2 {
+		t.Fatalf("waited again: %v", got)
+	}
+	var methods []string
+	for _, c := range f.Calls() {
+		methods = append(methods, c.Method)
+	}
+	if want := []string{"editMessageText", "editMessageText", "deleteMessage", "sendRichMessage", "deleteMessage"}; !reflect.DeepEqual(methods, want) {
+		t.Fatalf("calls %v, want %v", methods, want)
+	}
+}
+
+// TestFloodGateTooLong: while a chat is held for longer than the bot waits
+// (maxRetryWait), its calls fail at once with a 429 instead of being sent.
+func TestFloodGateTooLong(t *testing.T) {
+	f := newFakeBotAPI(t, func(string, int) (int, string) {
+		return 429, `{"ok":false,"error_code":429,"description":"Too Many Requests","parameters":{"retry_after":3600}}`
+	})
+	tg := f.client()
+	ft := useFakeTime(tg)
+	if err := tg.Delete(context.Background(), -100500, 9); asTG(err) == nil || asTG(err).Code != 429 {
+		t.Fatalf("err = %v, want 429", err)
+	}
+	_, err := tg.SendCard(context.Background(), -100500, 0, testCard, nil, 0)
+	te := asTG(err)
+	if te == nil || te.Code != 429 || te.RetryAfter != 3600 {
+		t.Fatalf("held send: err = %#v, want a 429 with retry_after 3600", err)
+	}
+	if n := len(f.Calls()); n != 1 {
+		t.Fatalf("%d calls reached Telegram, want 1", n)
+	}
+	if got := ft.sleeps(); len(got) != 0 {
+		t.Fatalf("waited %v", got)
+	}
+}
+
+// TestFloodGateCancelled: a call held by the gate stops with its ctx.
+func TestFloodGateCancelled(t *testing.T) {
+	f := newFakeBotAPI(t, func(method string, n int) (int, string) {
+		if n < 2 {
+			return 429, tg429After2
+		}
+		return 200, ""
+	})
+	tg := f.client()
+	useFakeTime(tg)
+	tg.Delete(context.Background(), -100500, 9)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := tg.Delete(ctx, -100500, 9); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if n := len(f.Calls()); n != 2 {
+		t.Fatalf("%d calls, want 2 (the held one is not sent)", n)
+	}
+}
+
+// TestAnswerNoFloodWait: a press answer never waits: not for its own 429
+// (no retry), and not for a chat that is held.
+func TestAnswerNoFloodWait(t *testing.T) {
+	f := newFakeBotAPI(t, func(method string, n int) (int, string) {
+		if method == "answerCallbackQuery" && n == 0 {
+			return 429, `{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 3","parameters":{"retry_after":3}}`
+		}
+		if method == "deleteMessage" {
+			return 429, tg429After2
+		}
+		return 200, `{"ok":true,"result":true}`
+	})
+	tg := f.client()
+	ft := useFakeTime(tg)
+	if err := tg.Answer(context.Background(), "cb1", ""); asTG(err) == nil || asTG(err).Code != 429 {
+		t.Fatalf("err = %v, want the 429 back at once", err)
+	}
+	if got := ft.sleeps(); len(got) != 0 {
+		t.Fatalf("Answer waited %v", got)
+	}
+	tg.Delete(context.Background(), -100500, 9) // holds the chat
+	before := len(ft.sleeps())
+	if err := tg.Answer(context.Background(), "cb2", "ok"); err != nil {
+		t.Fatal(err)
+	}
+	if got := ft.sleeps(); len(got) != before {
+		t.Fatalf("Answer waited for the chat: %v", got)
+	}
+	if n := len(f.Calls()); n != 4 {
+		t.Fatalf("%d calls, want 4 (answer, delete ×2, answer)", n)
+	}
+}
+
+// TestAnswerShortTimeout: a press answer gives up after answerTimeout (5 s),
+// far below callTimeout, so a slow Telegram does not hold the poll loop.
+func TestAnswerShortTimeout(t *testing.T) {
+	if answerTimeout != 5*time.Second {
+		t.Fatalf("answerTimeout = %v, want 5s", answerTimeout)
+	}
+	old := answerTimeout
+	t.Cleanup(func() { answerTimeout = old })
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+	defer close(release) // before Close, which waits for the handler
+	tg := &TG{Token: testBotToken, Base: srv.URL, HTTP: srv.Client()}
+	answerTimeout = 20 * time.Millisecond
+	start := time.Now()
+	if err := tg.Answer(context.Background(), "cb", ""); err == nil {
+		t.Fatal("Answer did not time out")
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("Answer took %v", d)
 	}
 }

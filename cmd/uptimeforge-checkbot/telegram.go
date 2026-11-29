@@ -38,6 +38,9 @@ const (
 var (
 	updatesTimeout = longPoll + 20*time.Second
 	callTimeout    = 30 * time.Second
+	// answerTimeout: a press answer shows within seconds or is no use, and
+	// the poll loop waits for it.
+	answerTimeout = 5 * time.Second
 	// retryUnit is one second of retry_after.
 	retryUnit = time.Second
 )
@@ -45,6 +48,10 @@ var (
 type TG struct {
 	Token, Base string
 	HTTP        *http.Client
+	// Now and Sleep are the clock of the flood gate and the 429 retry
+	// (tests); nil means real time. Sleep returns ctx's error if it ends first.
+	Now   func() time.Time
+	Sleep func(context.Context, time.Duration) error
 
 	// richOff is set once the server shows it has no rich messages at all.
 	richOff atomic.Bool
@@ -54,6 +61,12 @@ type TG struct {
 	mu         sync.Mutex
 	plain      map[msgKey]struct{}
 	plainOrder []msgKey
+
+	// flood: per chat, the time before which Telegram's last 429 asked to
+	// send it nothing. Every call to that chat waits for it, not only the
+	// refused one: any call before then is refused again.
+	floodMu sync.Mutex
+	flood   map[int64]time.Time
 }
 
 type msgKey struct {
@@ -168,9 +181,12 @@ func (e *TGError) has(s string) bool {
 	return strings.Contains(strings.ToLower(e.Description), s)
 }
 
-// ErrNoRights: the bot may not delete that message (no admin right, or the
-// message is too old / not deletable).
+// ErrNoRights: the bot has no right to delete messages in the chat.
 var ErrNoRights = errors.New("telegram: no rights to delete the message")
+
+// ErrNotDeletable: this one message cannot be deleted (older than 48 hours,
+// a service message), whatever the bot's rights.
+var ErrNotDeletable = errors.New("telegram: the message can't be deleted")
 
 func asTG(err error) *TGError {
 	var te *TGError
@@ -197,24 +213,90 @@ var defaultTGHTTP = &http.Client{Transport: &http.Transport{
 	IdleConnTimeout:     90 * time.Second,
 }}
 
-// call runs a method, retrying once after a 429's retry_after.
-func (t *TG) call(ctx context.Context, method string, params any, timeout time.Duration, out any) error {
+func (t *TG) now() time.Time {
+	if t.Now != nil {
+		return t.Now()
+	}
+	return time.Now()
+}
+
+func (t *TG) sleep(ctx context.Context, d time.Duration) error {
+	if t.Sleep != nil {
+		return t.Sleep(ctx, d)
+	}
+	tm := time.NewTimer(d)
+	defer tm.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-tm.C:
+		return nil
+	}
+}
+
+// call runs a method about chat (0: about no chat, getMe and getUpdates)
+// behind the chat's flood gate, and retries once after a 429, which closes
+// the gate for retry_after.
+func (t *TG) call(ctx context.Context, method string, chat int64, params any, timeout time.Duration, out any) error {
 	body, err := json.Marshal(params)
 	if err != nil {
 		return err
 	}
-	err = t.callOnce(ctx, method, body, timeout, out)
-	te := asTG(err)
-	if te == nil || te.Code != http.StatusTooManyRequests || te.RetryAfter > maxRetryWait {
-		return err
+	for try := 0; ; try++ {
+		if err := t.waitFlood(ctx, method, chat); err != nil {
+			return err
+		}
+		err = t.callOnce(ctx, method, body, timeout, out)
+		te := asTG(err)
+		if te == nil || te.Code != http.StatusTooManyRequests {
+			return err
+		}
+		t.holdFlood(chat, time.Duration(max(te.RetryAfter, 1))*retryUnit)
+		if try > 0 || te.RetryAfter > maxRetryWait {
+			return err
+		}
 	}
-	wait := max(te.RetryAfter, 1)
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-time.After(time.Duration(wait) * retryUnit):
+}
+
+// waitFlood waits until the chat's gate opens. A gate further off than
+// maxRetryWait is not waited out: the call fails at once with the 429
+// Telegram would give it.
+func (t *TG) waitFlood(ctx context.Context, method string, chat int64) error {
+	t.floodMu.Lock()
+	until, ok := t.flood[chat]
+	t.floodMu.Unlock()
+	if !ok {
+		return nil
 	}
-	return t.callOnce(ctx, method, body, timeout, out)
+	wait := until.Sub(t.now())
+	switch {
+	case wait <= 0:
+		return nil
+	case wait > maxRetryWait*retryUnit:
+		secs := int((wait + retryUnit - 1) / retryUnit)
+		return &TGError{Method: method, Code: http.StatusTooManyRequests,
+			Description: "Too Many Requests: an earlier retry_after is not over", RetryAfter: secs}
+	}
+	return t.sleep(ctx, wait)
+}
+
+// holdFlood closes the chat's gate for d from now, never shortening it.
+// Gates already open are dropped, so the map only holds chats on hold.
+func (t *TG) holdFlood(chat int64, d time.Duration) {
+	now := t.now()
+	t.floodMu.Lock()
+	defer t.floodMu.Unlock()
+	if t.flood == nil {
+		t.flood = make(map[int64]time.Time)
+	}
+	for c, until := range t.flood {
+		if !until.After(now) {
+			delete(t.flood, c)
+		}
+	}
+	if until := now.Add(d); until.After(t.flood[chat]) {
+		t.flood[chat] = until
+	}
 }
 
 func (t *TG) callOnce(ctx context.Context, method string, body []byte, timeout time.Duration, out any) error {
@@ -274,14 +356,14 @@ func (t *TG) callOnce(ctx context.Context, method string, body []byte, timeout t
 
 func (t *TG) Me(ctx context.Context) (User, error) {
 	var u User
-	err := t.call(ctx, "getMe", struct{}{}, callTimeout, &u)
+	err := t.call(ctx, "getMe", 0, struct{}{}, callTimeout, &u)
 	return u, err
 }
 
 // Updates long-polls for messages and button presses from offset on.
 func (t *TG) Updates(ctx context.Context, offset int) ([]Update, error) {
 	var ups []Update
-	err := t.call(ctx, "getUpdates", map[string]any{
+	err := t.call(ctx, "getUpdates", 0, map[string]any{
 		"offset":          offset,
 		"timeout":         int(longPoll / time.Second),
 		"allowed_updates": []string{"message", "callback_query"},
@@ -308,7 +390,7 @@ func (t *TG) SendCard(ctx context.Context, chat int64, thread int, card Card, kb
 	}
 	if card.Rich != "" && !t.richOff.Load() {
 		p["rich_message"] = map[string]any{"html": card.Rich}
-		err := t.call(ctx, "sendRichMessage", p, callTimeout, &msg)
+		err := t.call(ctx, "sendRichMessage", chat, p, callTimeout, &msg)
 		if err == nil {
 			return Ref{Chat: chat, ID: msg.ID, Rich: true}, nil
 		}
@@ -320,7 +402,7 @@ func (t *TG) SendCard(ctx context.Context, chat int64, thread int, card Card, kb
 	p["text"] = plainText(card)
 	p["parse_mode"] = "HTML"
 	p["link_preview_options"] = map[string]any{"is_disabled": true}
-	if err := t.call(ctx, "sendMessage", p, callTimeout, &msg); err != nil {
+	if err := t.call(ctx, "sendMessage", chat, p, callTimeout, &msg); err != nil {
 		return Ref{}, err
 	}
 	return Ref{Chat: chat, ID: msg.ID}, nil
@@ -354,7 +436,7 @@ func (t *TG) EditCard(ctx context.Context, ref Ref, card Card, kb *Keyboard) err
 	p := map[string]any{"chat_id": ref.Chat, "message_id": ref.ID, "reply_markup": markup(kb)}
 	if ref.Rich && !t.richOff.Load() && !t.isPlain(ref) {
 		p["rich_message"] = map[string]any{"html": card.Rich}
-		err := t.call(ctx, "editMessageText", p, callTimeout, nil)
+		err := t.call(ctx, "editMessageText", ref.Chat, p, callTimeout, nil)
 		if !t.richEditRefused(err) {
 			return ignoreNotModified(err)
 		}
@@ -364,7 +446,7 @@ func (t *TG) EditCard(ctx context.Context, ref Ref, card Card, kb *Keyboard) err
 	p["text"] = plainText(card)
 	p["parse_mode"] = "HTML"
 	p["link_preview_options"] = map[string]any{"is_disabled": true}
-	return ignoreNotModified(t.call(ctx, "editMessageText", p, callTimeout, nil))
+	return ignoreNotModified(t.call(ctx, "editMessageText", ref.Chat, p, callTimeout, nil))
 }
 
 func ignoreNotModified(err error) error {
@@ -463,30 +545,39 @@ func plainText(card Card) string {
 	return strings.Join(lines, "\n")
 }
 
-// Delete removes a message. ErrNoRights when the bot may not; a message that
-// is already gone counts as deleted.
+// Delete removes a message. ErrNoRights when the bot lacks the right,
+// ErrNotDeletable when this message cannot go (too old); a message that is
+// already gone counts as deleted.
 func (t *TG) Delete(ctx context.Context, chat int64, msg int) error {
-	err := t.call(ctx, "deleteMessage", map[string]any{"chat_id": chat, "message_id": msg}, callTimeout, nil)
+	err := t.call(ctx, "deleteMessage", chat, map[string]any{"chat_id": chat, "message_id": msg}, callTimeout, nil)
 	te := asTG(err)
 	if te == nil || te.Code != http.StatusBadRequest {
 		return err
 	}
 	switch {
-	case te.has("not enough rights"), te.has("can't be deleted"):
+	case te.has("not enough rights"):
 		return ErrNoRights
+	case te.has("can't be deleted"):
+		return ErrNotDeletable
 	case te.has("message to delete not found"):
 		return nil
 	}
 	return err
 }
 
-// Answer answers a button press; a non-empty text shows as a toast.
+// Answer answers a button press; a non-empty text shows as a toast. It goes
+// out once, under answerTimeout, outside the flood gate and without waiting
+// out a 429: the poll loop waits for it, and a late answer is no use.
 func (t *TG) Answer(ctx context.Context, callbackID, text string) error {
 	p := map[string]any{"callback_query_id": callbackID}
 	if text != "" {
 		p["text"] = text
 	}
-	return t.call(ctx, "answerCallbackQuery", p, callTimeout, nil)
+	body, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	return t.callOnce(ctx, "answerCallbackQuery", body, answerTimeout, nil)
 }
 
 // EntityText is the part of text an entity covers. Telegram counts offsets in

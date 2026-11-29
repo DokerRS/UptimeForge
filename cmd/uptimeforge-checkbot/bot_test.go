@@ -71,6 +71,29 @@ type botClock struct {
 	mu     sync.Mutex
 	now    time.Time
 	timers []botTimer
+
+	// sleepers: goroutines in Sleep; parked hears each new one.
+	sleepers atomic.Int32
+	parked   chan struct{}
+}
+
+// Sleep is a ctx-aware wait on the fake clock (the Bot API client's flood
+// gate and 429 retry).
+func (c *botClock) Sleep(ctx context.Context, d time.Duration) error {
+	c.sleepers.Add(1)
+	defer c.sleepers.Add(-1)
+	woke := make(chan struct{})
+	c.AfterFunc(d, func() { close(woke) })
+	select {
+	case c.parked <- struct{}{}:
+	default:
+	}
+	select {
+	case <-woke:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 type botTimer struct {
@@ -90,8 +113,10 @@ func (c *botClock) AfterFunc(d time.Duration, f func()) {
 	c.timers = append(c.timers, botTimer{c.now.Add(d), f})
 }
 
-// Advance moves the clock and runs the timers that are due, in order, on the
-// caller's goroutine.
+// Advance moves the clock and runs the timers that are due, in order, each
+// to its end before the next, unless it starts a Sleep: then Advance goes on
+// and returns, as the sleeper waits for a later Advance (a timer that edits a
+// card may wait out a 429 in the client).
 func (c *botClock) Advance(d time.Duration) {
 	c.mu.Lock()
 	c.now = c.now.Add(d)
@@ -108,7 +133,19 @@ func (c *botClock) Advance(d time.Duration) {
 	c.mu.Unlock()
 	sort.SliceStable(due, func(i, j int) bool { return due[i].at.Before(due[j].at) })
 	for _, tm := range due {
-		tm.f()
+		select { // a sleeper parked before this timer is not its
+		case <-c.parked:
+		default:
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			tm.f()
+		}()
+		select {
+		case <-done:
+		case <-c.parked:
+		}
 	}
 }
 
@@ -368,11 +405,13 @@ type botH struct {
 
 func newBotH(t *testing.T) *botH {
 	t.Helper()
-	clk := &botClock{now: botStart}
+	clk := &botClock{now: botStart, parked: make(chan struct{}, 1)}
 	h := &botH{t: t, ctx: context.Background(), clk: clk, tg: newBotTG(t, clk), hub: newBotHub(t), logs: &botLogs{}, msg: 10}
 	cfg := Config{Chat: botChat, Thread: botThread, Admins: map[int64]bool{botOwner.ID: true}, Username: botName, BotID: botSelfID}
 	api := &API{URL: h.hub.srv.URL, Token: testToken, HTTP: h.hub.srv.Client()}
 	tg := &TG{Token: testBotToken, Base: h.tg.srv.URL, HTTP: h.tg.srv.Client()}
+	// The client's waits (flood gate, 429 retry) run on the fake clock too.
+	tg.Now, tg.Sleep = clk.Now, clk.Sleep
 	h.b = New(cfg, api, tg, clk.Now)
 	h.b.after = clk.AfterFunc
 	h.b.onPanic = func(where string, r any) { t.Errorf("unexpected panic in %s: %v", where, r) }
@@ -459,7 +498,8 @@ func (h *botH) settle() {
 		if !running && !pending && h.b.tasks.Load() == 0 {
 			return
 		}
-		if ready {
+		// A call waiting out a 429 needs the clock to move, and skips no state.
+		if ready || h.clk.sleepers.Load() > 0 {
 			h.clk.Advance(time.Second)
 		}
 		time.Sleep(time.Millisecond)
@@ -1282,7 +1322,7 @@ func TestRateLimitedReply(t *testing.T) {
 }
 
 func TestDeleteRightsNoticeOnce(t *testing.T) {
-	for _, desc := range []string{"Bad Request: not enough rights to delete a message", "Bad Request: message can't be deleted"} {
+	for _, desc := range []string{"Bad Request: not enough rights to delete a message", "Bad Request: not enough rights to delete messages"} {
 		t.Run(desc, func(t *testing.T) {
 			h := newBotH(t)
 			h.tg.setFail(func(method string, _ map[string]any) (int, string) {
@@ -1316,6 +1356,35 @@ func TestDeleteRightsNoticeOnce(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestOldMessageNoRightsNotice: a message Telegram will not let anyone
+// delete (older than 48 hours) says nothing about the bot's rights: the
+// picker comes, without the notice and without saying it was deleted.
+func TestOldMessageNoRightsNotice(t *testing.T) {
+	h := newBotH(t)
+	h.tg.setFail(func(method string, _ map[string]any) (int, string) {
+		if method == "deleteMessage" {
+			return tgFail(400, "Bad Request: message can't be deleted")
+		}
+		return 0, ""
+	})
+	old := h.topicMsg(botBob, vlessR, nil)
+	m := h.say(botAlice, testBot, old)
+	got := h.tg.all()
+	botWant(t, got, "deleteMessage", "sendRichMessage")
+	botWantSent(t, got[1], m.ID, pickerTitle)
+	if strings.Contains(botHTML(got[1]), pickerDeleted) {
+		t.Error("the picker says the message was deleted")
+	}
+	for _, c := range got {
+		if strings.Contains(botHTML(c), "🔐") {
+			t.Fatal("the delete-rights notice was shown for an old message")
+		}
+	}
+	if !strings.Contains(h.logs.String(), "outcome=not_deletable") {
+		t.Errorf("no not_deletable outcome in the logs:\n%s", h.logs.String())
 	}
 }
 
@@ -1793,7 +1862,6 @@ func TestFinalEditRetried(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			shortRetryUnit(t)
 			h := newBotH(t)
 			var mu sync.Mutex
 			failed := 0
@@ -2009,4 +2077,108 @@ func TestRunPanicFreesSlot(t *testing.T) {
 	if checks() != 2 {
 		t.Errorf("%d runs, want 2", checks())
 	}
+}
+
+// ---- final review ----
+
+// TestFloodWaitHonoured: Telegram answers 429 (retry_after 2) to a running
+// card's edit and to its retry while more lines arrive. Nothing goes to the
+// chat before each retry_after is over; the editor holds the newest state
+// itself instead of queueing it into the client's wait; the result still
+// shows.
+func TestFloodWaitHonoured(t *testing.T) {
+	h := newBotH(t)
+	step, stop := make(chan int), make(chan struct{})
+	t.Cleanup(func() { close(stop) })
+	h.hub.set(func(hub *botHub) {
+		hub.checks = func(w http.ResponseWriter, _ *http.Request, got []string) {
+			botWrite(w, botHeader(got))
+			for {
+				select {
+				case i, ok := <-step:
+					if !ok {
+						botWrite(w, botDone)
+						return
+					}
+					botWrite(w, botUp(got[i], 10+i))
+				case <-stop:
+					return
+				}
+			}
+		}
+	})
+	var mu sync.Mutex
+	var refused []time.Time
+	nRefused := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(refused)
+	}
+	card := h.pickerFor(botAlice, testBot+" "+vlessR)
+	running := 0 // edits of the running card (no buttons)
+	h.tg.setFail(func(method string, body map[string]any) (int, string) {
+		mu.Lock()
+		defer mu.Unlock()
+		if method == "editMessageText" && fmt.Sprint(body["reply_markup"]) == "map[inline_keyboard:[]]" {
+			// The first (the answer to «Проверить») goes; the next two are refused.
+			if running++; running == 2 || running == 3 {
+				refused = append(refused, h.clk.Now())
+				return 429, `{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 2","parameters":{"retry_after":2}}`
+			}
+		}
+		return 0, ""
+	})
+	h.press(botAlice, card, "p:pk1:all")
+	n := h.tg.count()
+	h.press(botAlice, card, "p:pk1:go")
+
+	// The first answer is refused; the client waits 2 s to retry, and the
+	// next line comes meanwhile.
+	step <- 0
+	h.waitFor("one line in the waiting state", func() bool { return strings.Count(h.pending("pk1"), " мс") == 1 })
+	h.clk.Advance(editEvery)
+	h.waitFor("the first 429 and the client's wait", func() bool { return nRefused() == 1 && h.clk.sleepers.Load() == 1 })
+	step <- 1
+	h.waitFor("two lines in the waiting state", func() bool { return strings.Count(h.pending("pk1"), " мс") == 2 })
+	h.clk.Advance(2 * time.Second) // the retry: refused again
+	h.waitFor("the second 429", func() bool { return nRefused() == 2 })
+	// The editor knows the chat is on hold: the newest state waits with it,
+	// not in a call stuck in the client.
+	h.waitFor("the editor to hold the state", func() bool {
+		h.b.mu.Lock()
+		s := h.b.sessions["pk1"]
+		h.b.mu.Unlock()
+		s.ed.mu.Lock()
+		defer s.ed.mu.Unlock()
+		return !s.ed.busy || h.clk.sleepers.Load() > 0
+	})
+	if h.clk.sleepers.Load() > 0 {
+		t.Fatal("the newest state went into the client's flood wait instead of waiting in the editor")
+	}
+	if got := strings.Count(h.pending("pk1"), " мс"); got != 2 {
+		t.Fatalf("held state shows %d answers, want 2", got)
+	}
+	step <- 2
+	close(step)
+	h.settle()
+
+	got := h.tg.since(n)
+	var deadline time.Time
+	r := 0
+	for i, c := range got {
+		if c.Method == "answerCallbackQuery" {
+			continue // press answers are outside the gate
+		}
+		if c.At.Before(deadline) {
+			t.Errorf("call %d (%s) at +%v, before the retry_after ended at +%v", i, c.Method, c.At.Sub(botStart), deadline.Sub(botStart))
+		}
+		mu.Lock()
+		if r < len(refused) && c.At.Equal(refused[r]) && botKB(c) == "" {
+			deadline = refused[r].Add(2 * time.Second)
+			r++
+		}
+		mu.Unlock()
+	}
+	last := got[len(got)-1]
+	botWantEdit(t, last, card, botResultKB, "✅ Доступно со всех 3 точек")
 }

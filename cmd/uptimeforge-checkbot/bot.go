@@ -347,6 +347,9 @@ func (b *Bot) deleteSecret(ctx context.Context, lg *slog.Logger, m *Message) boo
 	switch {
 	case err == nil:
 		return true
+	case errors.Is(err, ErrNotDeletable):
+		// Too old to delete: no one could, rights would not help.
+		lg.Warn("checkbot: message with a key can't be deleted", "outcome", "not_deletable")
 	case errors.Is(err, ErrNoRights):
 		lg.Warn("checkbot: may not delete the message with a key", "outcome", "no_delete_rights")
 		b.mu.Lock()
