@@ -446,6 +446,8 @@ func newBotH(t *testing.T) *botH {
 	h.b.onPanic = func(where string, r any) { t.Errorf("unexpected panic in %s: %v", where, r) }
 	var ids atomic.Int64
 	h.b.newID = func() string { return "pk" + strconv.Itoa(int(ids.Add(1))) }
+	var refs atomic.Int64
+	h.b.newRef = func() string { return fmt.Sprintf("Rf%06d", refs.Add(1)) }
 	h.b.log = slog.New(slog.NewTextHandler(h.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	t.Cleanup(h.drain)
 	return h

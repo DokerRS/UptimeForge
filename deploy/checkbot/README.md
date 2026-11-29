@@ -28,7 +28,22 @@ Telegram-бот проверяет прокси, ключ, сайт или хо�
 поднимите токену хаба `per_hour` (по умолчанию 60 — это ~10 проверок хоста в
 час) и `concurrent` (≥ 2 на одновременную проверку хоста).
 
+**Inline-режим.** `@бот <ключ>` в любом чате: участник группы видит одну
+карточку «что будет проверено» (без ключа: только протокол и host:port, у
+сайта — хост и путь без логина и токенов). Выбор карточки отправляет короткое
+сообщение `🔎 @бот проверка VLESS · host:443 · #Ab12Cd34`; бот принимает его
+только в своей теме группы или в личке, берёт ключ из памяти (ссылка живёт
+10 минут и только для того, кто её получил) и показывает выбор точек. Ключ в
+чат не попадает, удалять нечего. Не-участникам — пустой ответ с кнопкой
+«🔒 Только для участников чата». Telegram обрезает inline-запрос до 256
+символов: ключ, который упирается в этот предел (без `#имени` после него),
+бот не берёт и просит прислать его в личку.
+
 ### Настройка
+
+0. **Inline-режим** (по желанию): в BotFather `/setinline` → выберите бота →
+   плейсхолдер, например `ключ, прокси, сайт или IP`. `/setinlinefeedback`
+   не нужен.
 
 1. **BotFather**: `/newbot`, получите токен. Режим приватности
    (`/setprivacy`) можно оставить **включённым**: бот видит упоминания и ответы
@@ -110,7 +125,23 @@ the help card. Nothing is deleted there. Everyone else gets "🔒 Бот дос�
 two at a time: raise the hub token's `per_hour` (60 by default, about ten host
 checks an hour) and `concurrent` (≥ 2 per host check at once).
 
+**Inline mode.** `@bot <key>` in any chat: a group member sees one result
+saying what will be checked (never the key: the protocol and host:port, for a
+site its host and path without logins or tokens). Choosing it posts a short
+message `🔎 @bot проверка VLESS · host:443 · #Ab12Cd34`; the bot acts on it
+only in its topic or in the person's private chat, takes the key from memory
+(a reference lives 10 minutes and only for whoever got it) and shows the
+point picker. The key never reaches the chat, so there is nothing to delete.
+Non-members get no results and a "🔒 Только для участников чата" button.
+Telegram cuts inline queries at 256 characters: a key that runs into that
+limit (no `#remark` after it) is not
+taken, and the result asks to send it in a private chat instead.
+
 ### Setup
+
+0. **Inline mode** (optional): BotFather `/setinline` → pick the bot → a
+   placeholder such as `ключ, прокси, сайт или IP`. `/setinlinefeedback` is
+   not needed.
 
 1. **BotFather**: `/newbot` and keep the token. Privacy mode can stay **ON**:
    the bot sees mentions and replies to its own messages.

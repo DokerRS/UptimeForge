@@ -110,9 +110,10 @@ type Bot struct {
 	clock func() time.Time
 
 	// Seams for tests: timers (auto-delete, paced edits), picker ids, logs.
-	after func(time.Duration, func())
-	newID func() string
-	log   *slog.Logger
+	after  func(time.Duration, func())
+	newID  func() string
+	newRef func() string // inline references
+	log    *slog.Logger
 	// onPanic, if set, hears every recovered panic (tests).
 	onPanic func(where string, r any)
 
@@ -124,6 +125,8 @@ type Bot struct {
 	rightsAt time.Time     // when the bot's delete right was last asked (zero: never)
 	rightsOK bool          // ... and the answer
 	members  map[int64]membership
+	refs     map[string]inlineRef // inline mode: what a posted reference stands for
+	refOrder []string             // ... oldest first
 
 	seq      atomic.Uint64  // orders the states of the cards (editor.push)
 	work     sync.WaitGroup // handlers and runs
@@ -143,6 +146,8 @@ func New(cfg Config, api *API, tg *TG, clock func() time.Time) *Bot {
 	b := &Bot{
 		cfg: cfg, api: api, tg: tg, clock: clock,
 		newID:    randomID,
+		newRef:   randomRef,
+		refs:     make(map[string]inlineRef),
 		log:      slog.Default(),
 		sessions: make(map[string]*session),
 		running:  make(map[int64]int),
@@ -218,6 +223,9 @@ func (b *Bot) Handle(ctx context.Context, u Update) {
 	case u.Message != nil && b.wanted(u.Message):
 		m := u.Message
 		b.spawn(func() { b.onMessage(ctx, u.ID, m) })
+	case u.Inline != nil:
+		q := u.Inline
+		b.spawn(func() { b.onInline(ctx, u.ID, q) })
 	}
 }
 
@@ -249,8 +257,11 @@ func (b *Bot) wanted(m *Message) bool {
 		return false
 	}
 	text, ents := content(m)
-	return b.mentioned(text, ents) || b.repliesToBot(m)
+	return b.mentioned(text, ents) || b.repliesToBot(m) || viaSelf(b, m)
 }
+
+// viaSelf: the message was posted through the bot's inline mode.
+func viaSelf(b *Bot, m *Message) bool { return m.ViaBot != nil && b.isSelf(m.ViaBot) }
 
 // member reports whether uid may use the bot in a private chat: an admin of
 // the bot, or someone in the group now. Answers are cached for memberTTL;
@@ -384,11 +395,28 @@ func (b *Bot) onMessage(ctx context.Context, upd int, m *Message) {
 	}
 	text, ents := content(m)
 	src := m // the message with the target
-	t, ok := Extract(text, ents)
-	if !ok && m.ReplyTo != nil && !b.isSelf(m.ReplyTo.From) {
-		rt, re := content(m.ReplyTo)
-		if t, ok = Extract(rt, re); ok {
-			src = m.ReplyTo
+	var t Target
+	ok, inline := false, false
+	if ref, has := b.refIn(m, text); has {
+		// Posted from inline mode: the target was kept when the query was
+		// answered, and the key never appeared in the chat.
+		if t, ok = b.takeRef(ref, author.ID); !ok {
+			lg.Info("checkbot: inline reference unknown", "outcome", "ref_unknown")
+			b.fail(ctx, lg, ErrNotUnderstood, 0, to)
+			return
+		}
+		inline = true
+	} else if viaSelf(b, m) {
+		// The inline hint or refusal, posted: the bot's own text.
+		lg.Debug("inline message without a reference, ignored")
+		return
+	} else {
+		t, ok = Extract(text, ents)
+		if !ok && m.ReplyTo != nil && !b.isSelf(m.ReplyTo.From) {
+			rt, re := content(m.ReplyTo)
+			if t, ok = Extract(rt, re); ok {
+				src = m.ReplyTo
+			}
 		}
 	}
 	if !ok {
@@ -410,7 +438,7 @@ func (b *Bot) onMessage(ctx context.Context, upd int, m *Message) {
 	// say so.
 	deleted, tried := false, false
 	hide := func() {
-		if tried || pl.dm {
+		if tried || pl.dm || inline {
 			return
 		}
 		tried = true
