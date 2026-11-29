@@ -45,11 +45,11 @@ curl -s -H "Authorization: Bearer $TOKEN" $HUB/api/v1/public/locations
 ```json
 {
   "locations": [
-    {"id": "p_Qk3x9mB2vT7aLw1Z", "kind": "checker", "country": "RU", "asn": "AS12389",
-     "isp": "Rostelecom", "region": "Moscow", "secrets": true, "online": true,
-     "via": {"country": "ES", "asn": "AS57169", "org": "h2nexus", "isp": "h2nexus", "at": "2026-11-28T09:12:44Z"}},
-    {"id": "p_f0Lr2YcN8uQd4HsE", "kind": "checker", "country": "DE", "asn": "AS24940",
-     "isp": "Hetzner", "secrets": false, "online": true}
+    {"id": "p_Qk3x9mB2vT7aLw1Z", "kind": "checker", "country": "ru", "asn": "as12389",
+     "isp": "rostelecom", "region": "Moscow", "secrets": true, "online": true,
+     "via": {"country": "es", "asn": "as57169", "org": "H2NEXUS LTD", "isp": "h2nexus", "at": "2026-11-28T09:12:44Z"}},
+    {"id": "p_f0Lr2YcN8uQd4HsE", "kind": "checker", "country": "de", "asn": "as24940",
+     "isp": "hetzner-online", "secrets": false, "online": true}
   ]
 }
 ```
@@ -58,7 +58,7 @@ curl -s -H "Authorization: Bearer $TOKEN" $HUB/api/v1/public/locations
 | --- | --- |
 | `id` | The location id to pass to `/checks`. Opaque and stable; it does not reveal the agent. |
 | `kind` | `checker` (a checker agent) or `hub` (the hub's own probe, `checkers+hub` tokens only). |
-| `country`, `asn`, `isp`, `region` | Where the point is. `region` is optional. |
+| `country`, `asn`, `isp`, `region` | Where the point is, as labels: lower case (`ru`, `as12389`, `rostelecom`; `isp` is the operator's name shortened). `region` is optional and written by the owner. |
 | `via` | Present when the agent's router sends its foreign traffic through a VPN: the network that foreign services see (country, ASN, org, ISP and the time it was seen in `at`), without any address. `country`/`asn`/`isp` above are the agent's home network. In the UI this reads "Rostelecom, abroad via h2nexus". |
 | `secrets` | The point may run checks that carry secrets. Only trusted checkers and the hub do. |
 | `online` | The point is connected now. Offline points are listed but are skipped by `"all"`. |
@@ -102,7 +102,7 @@ The answer is `200` with `Content-Type: application/x-ndjson`: one JSON object p
 ```
 {"check":{"type":"http","display":"https://example.com/"},"locations":["p_Qk3x9mB2vT7aLw1Z","p_f0Lr2YcN8uQd4HsE"]}
 {"location":"p_f0Lr2YcN8uQd4HsE","status":"up","ms":87,"reason":""}
-{"location":"p_Qk3x9mB2vT7aLw1Z","status":"down","reason":"timeout","detail":"Get \"https://example.com/\": context deadline exceeded"}
+{"location":"p_Qk3x9mB2vT7aLw1Z","status":"down","reason":"timeout","detail":"context deadline exceeded"}
 {"done":true}
 ```
 
@@ -111,8 +111,8 @@ The answer is `200` with `Content-Type: application/x-ndjson`: one JSON object p
    - `location`: the id.
    - `status`: `up` or `down`.
    - `ms`: latency in milliseconds; absent when there is none.
-   - `reason`: a short outcome, empty for a plain success ("timeout", "refused", "tls", ...). When the point gave no answer it is `offline`, `timeout` or `unavailable`.
-   - `detail`: optional, a short error text (at most 120 characters). The target's secrets and the checker's own address are removed from it.
+   - `reason`: a short outcome, empty for a plain success ("timeout", "refused", "tls", ...). When the point gave no answer it is `offline`, `timeout`, `unavailable` or `busy` (see [Limits](#limits)).
+   - `detail`: optional, a short error text (at most 120 characters), without the URL the check fetched. The target's secrets, the checker's own address and its DNS resolver are removed from it.
 3. **`{"done":true}`** ends a run. If the stream ends without it, the run was cut short.
 
 Every listed location gets exactly one line.
@@ -129,6 +129,11 @@ Retry-After: 2
 
 - `concurrent`: runs of this token going at once. `Retry-After` is 2.
 - `per_hour`: runs started in the last hour. `Retry-After` is the time until the oldest of them leaves the hour.
+- Unknown tokens: ten wrong `uf_` tokens from one address within a minute and every token from that address is answered `429` (`Retry-After: 60`) for the rest of the minute.
+
+Each point also takes at most two public runs at once (from all tokens together; `public_api.point_runs` in the hub's config can lower it to one), so the owner's own checks keep the rest of its slots. A run that finds a point at its limit is not sent there: that point's line is `{"status":"down","reason":"busy"}`, and the rest of the run goes on.
+
+A run whose client stops reading is ended: each line must be taken within 30 seconds.
 
 The limits are checked after the body, the target's form and the locations are validated, but **before** the target's address is checked (see [Refused targets](#refused-targets)). So a run refused for its address still takes one `per_hour` slot while it is refused, and a client over its limit gets `429` rather than `400` for such a target. The counters are kept in the hub's memory; a hub restart forgets the hour.
 
@@ -138,7 +143,9 @@ A target that would make a check point connect somewhere private is `400`:
 
 - Addresses are checked **after DNS resolution**, and every answer must be public. Refused: private (RFC 1918, `fc00::/7`), loopback, link-local, CGNAT (`100.64.0.0/10`), unspecified, multicast and other special ranges. Hosts spelled as legacy numbers (`2130706433`, `0x7f.1`) and non-ASCII names are refused as well.
 - A name that does not resolve is refused the same way. All of these answer one message, `target is not a public address or could not be resolved`, so the API tells nothing about names it cannot see from outside, and no answer repeats the target.
-- Redirects are followed only to public addresses. Checker agents confirm this again when they connect.
+- A point's own addresses count as private for it: its public address (as the hub and "what is my address" services see it) and the addresses and networks of its machine (its LAN, its IPv6 prefix). So are the hub's own addresses (its interfaces and where its `public_url` resolves) and every network in the hub's `public_api.deny` list (see [Hub settings](#hub-settings)). A target on any of these, for any of the chosen points, is refused like a private one.
+- Redirects are not followed: an `http(s)` check reports the redirect itself as its answer. A `3xx` counts as `up`, like any status from 200 to 399, and the line does not say where it pointed.
+- Checker agents (and the hub's own point) check every address again at the moment they connect, so a DNS answer that changes after the check above (DNS rebinding) cannot lead inside either.
 
 ### Refused types
 
@@ -161,6 +168,21 @@ A check **carries secrets** when it needs one: a VPN link or outbound config, an
 ## Which agents can run public checks
 
 A public run is confined: the checker refuses to connect to non-public addresses at the moment it dials, so a DNS rebinding answer or a redirect cannot lead inside. This needs an agent that has the confinement. A point whose agent is too old for it is not asked to run the check and answers `{"status":"down","reason":"unavailable"}`. Update the agents to get answers from them.
+
+## Hub settings
+
+The owner can tune public runs in the hub's `config.yaml` (not in the UI):
+
+```yaml
+public_api:
+  deny:            # networks no public run may reach, from any point
+    - 185.71.64.0/22
+    - 203.0.113.10 # a bare address is one host
+  point_runs: 2    # public runs one point takes at once: 1 or 2 (default 2)
+```
+
+- `deny` takes CIDRs and bare addresses. List the networks of your own servers, and the hub's public address if the hub runs behind NAT or in a container (its interfaces do not show it then). The list goes to the points with every public run, so a checker's owner can see it.
+- `point_runs` is at most 2: an agent runs at most 4 checks on demand at once, and half stay for the owner's own runs.
 
 ## Errors
 
