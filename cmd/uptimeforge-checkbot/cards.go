@@ -447,6 +447,10 @@ func groups(locs []Location) [][2]int {
 // maxButton caps a point button's text; Telegram cuts longer ones anyway.
 const maxButton = 30
 
+// maxPlace caps the place in a point's button ("🇷🇺 Иркутск"): with the
+// operator a button stays under maxPlace+3+maxButton characters.
+const maxPlace = 24
+
 // buttonLabels names the points of one group; two points of one operator
 // are told apart by ASN, and by a number when that is the same too. The
 // name is shortened so the tag always fits in maxButton.
@@ -493,14 +497,11 @@ func pickerKeyboard(p *Picker) *Keyboard {
 			}
 			continue
 		}
-		rows = append(rows, []Button{{Text: groupLabel(locs[0]), Data: cbData(p.ID, cbHeading)}})
-		labels := buttonLabels(locs)
-		for j := 0; j < len(locs); j += 2 {
-			row := []Button{toggle(g[0]+j, labels[j])}
-			if j+1 < len(locs) {
-				row = append(row, toggle(g[0]+j+1, labels[j+1]))
-			}
-			rows = append(rows, row)
+		// One full-width button per point, "🇷🇺 Иркутск · Ростелеком": the
+		// place and the operator read as one line, no heading rows.
+		place := truncate(groupLabel(locs[0]), maxPlace)
+		for j, label := range buttonLabels(locs) {
+			rows = append(rows, []Button{toggle(g[0]+j, place+" · "+label)})
 		}
 	}
 	goLabel := "▶️ Выберите точки"

@@ -58,8 +58,8 @@ func botLocs() []Location {
 // cannot). Of them the picker offers the online ones: МТС, Ростелеком, hub.
 var botEligible = []string{"p_rt", "p_mts", "p_de", "p_hub"}
 
-const botPickerKB = "🇷🇺 Россия=p:pk1:n\n" +
-	"МТС=p:pk1:t:0 | Ростелеком=p:pk1:t:1\n" +
+const botPickerKB = "🇷🇺 Россия · МТС=p:pk1:t:0\n" +
+	"🇷🇺 Россия · Ростелеком=p:pk1:t:1\n" +
 	"🏠 Хаб=p:pk1:t:2\n" +
 	"☑️ Все=p:pk1:all | ▶️ Выберите точки=p:pk1:go\n" +
 	"✖️ Отмена=p:pk1:x"
@@ -733,16 +733,16 @@ func TestCheckFlow(t *testing.T) {
 	steps := []struct {
 		data, toast, kb string
 	}{
-		{"p:pk1:t:1", "", "🇷🇺 Россия=p:pk1:n\nМТС=p:pk1:t:0 | ✅ Ростелеком=p:pk1:t:1\n🏠 Хаб=p:pk1:t:2\n" +
+		{"p:pk1:t:1", "", "🇷🇺 Россия · МТС=p:pk1:t:0\n✅ 🇷🇺 Россия · Ростелеком=p:pk1:t:1\n🏠 Хаб=p:pk1:t:2\n" +
 			"☑️ Все=p:pk1:all | ▶️ Проверить · 1=p:pk1:go\n✖️ Отмена=p:pk1:x"},
-		{"p:pk1:all", "", "🇷🇺 Россия=p:pk1:n\n✅ МТС=p:pk1:t:0 | ✅ Ростелеком=p:pk1:t:1\n✅ 🏠 Хаб=p:pk1:t:2\n" +
+		{"p:pk1:all", "", "✅ 🇷🇺 Россия · МТС=p:pk1:t:0\n✅ 🇷🇺 Россия · Ростелеком=p:pk1:t:1\n✅ 🏠 Хаб=p:pk1:t:2\n" +
 			"☑️ Все=p:pk1:all | ▶️ Проверить · 3=p:pk1:go\n✖️ Отмена=p:pk1:x"},
 		{"p:pk1:all", "", botPickerKB}, // all picked: "Все" clears
 		{"p:pk1:go", toastPickFirst, ""},
 		{"p:pk1:n", "", ""}, // the heading does nothing
-		{"p:pk1:t:0", "", "🇷🇺 Россия=p:pk1:n\n✅ МТС=p:pk1:t:0 | Ростелеком=p:pk1:t:1\n🏠 Хаб=p:pk1:t:2\n" +
+		{"p:pk1:t:0", "", "✅ 🇷🇺 Россия · МТС=p:pk1:t:0\n🇷🇺 Россия · Ростелеком=p:pk1:t:1\n🏠 Хаб=p:pk1:t:2\n" +
 			"☑️ Все=p:pk1:all | ▶️ Проверить · 1=p:pk1:go\n✖️ Отмена=p:pk1:x"},
-		{"p:pk1:t:2", "", "🇷🇺 Россия=p:pk1:n\n✅ МТС=p:pk1:t:0 | Ростелеком=p:pk1:t:1\n✅ 🏠 Хаб=p:pk1:t:2\n" +
+		{"p:pk1:t:2", "", "✅ 🇷🇺 Россия · МТС=p:pk1:t:0\n🇷🇺 Россия · Ростелеком=p:pk1:t:1\n✅ 🏠 Хаб=p:pk1:t:2\n" +
 			"☑️ Все=p:pk1:all | ▶️ Проверить · 2=p:pk1:go\n✖️ Отмена=p:pk1:x"},
 	}
 	for _, s := range steps {
@@ -841,7 +841,7 @@ func TestMoreReopensPicker(t *testing.T) {
 	got := h.tg.since(n)
 	botWant(t, got, "answerCallbackQuery", "editMessageText")
 	// The picks are kept; the offline point is gone.
-	botWantEdit(t, got[1], card, "🇷🇺 Россия=p:pk1:n\n✅ МТС=p:pk1:t:0\n✅ 🏠 Хаб=p:pk1:t:1\n"+
+	botWantEdit(t, got[1], card, "✅ 🇷🇺 Россия · МТС=p:pk1:t:0\n✅ 🏠 Хаб=p:pk1:t:1\n"+
 		"☑️ Все=p:pk1:all | ▶️ Проверить · 2=p:pk1:go\n✖️ Отмена=p:pk1:x", pickerTitle)
 
 	// It is a picker again: toggles and a new run work.
@@ -993,7 +993,7 @@ func TestReplyWithMention(t *testing.T) {
 	if strings.Contains(botHTML(got[0]), pickerDeleted) {
 		t.Error("the picker says a message was deleted")
 	}
-	if kb := botKB(got[0]); !strings.Contains(kb, "Ростелеком=p:pk2:t:0 | Северен-Телеком=p:pk2:t:1") {
+	if kb := botKB(got[0]); !strings.Contains(kb, "🇷🇺 Россия · Ростелеком=p:pk2:t:0\n🇷🇺 Россия · Северен-Телеком=p:pk2:t:1") {
 		t.Errorf("site picker keyboard:\n%s", kb)
 	}
 
@@ -1320,7 +1320,7 @@ func TestRateLimitedReply(t *testing.T) {
 	// The key's message is gone: the reply answers the card.
 	botWantSent(t, got[2], card, "⏳ Слишком часто. Попробуйте через 7 с")
 	// The picker comes back as it was.
-	botWantEdit(t, got[3], card, "🇷🇺 Россия=p:pk1:n\n✅ МТС=p:pk1:t:0 | Ростелеком=p:pk1:t:1\n🏠 Хаб=p:pk1:t:2\n"+
+	botWantEdit(t, got[3], card, "✅ 🇷🇺 Россия · МТС=p:pk1:t:0\n🇷🇺 Россия · Ростелеком=p:pk1:t:1\n🏠 Хаб=p:pk1:t:2\n"+
 		"☑️ Все=p:pk1:all | ▶️ Проверить · 1=p:pk1:go\n✖️ Отмена=p:pk1:x", pickerTitle)
 
 	// The user is not stuck as "running": the next try goes.
@@ -1870,7 +1870,7 @@ func TestHandleDoesNotBlock(t *testing.T) {
 		t.Fatalf("the press was not answered at once: %v", botMethods(got))
 	}
 	h.waitFor("the toggle's edit", func() bool { return len(h.tg.since(n)) == 2 })
-	botWantEdit(t, h.tg.since(n)[1], card, "🇷🇺 Россия=p:pk1:n\n✅ МТС=p:pk1:t:0 | Ростелеком=p:pk1:t:1\n🏠 Хаб=p:pk1:t:2\n"+
+	botWantEdit(t, h.tg.since(n)[1], card, "✅ 🇷🇺 Россия · МТС=p:pk1:t:0\n🇷🇺 Россия · Ростелеком=p:pk1:t:1\n🏠 Хаб=p:pk1:t:2\n"+
 		"☑️ Все=p:pk1:all | ▶️ Проверить · 1=p:pk1:go\n✖️ Отмена=p:pk1:x")
 	if len(h.hub.all()) != 3 {
 		t.Fatalf("hub calls %v before detect was released", h.hub.paths())
