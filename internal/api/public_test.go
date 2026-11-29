@@ -1106,3 +1106,62 @@ func TestAPITokenOnAdminRouteDoesNotThrottle(t *testing.T) {
 		t.Fatalf("the admin token after uf_ bearers: %d", resp.StatusCode)
 	}
 }
+
+// A handshake that fails is tried again, up to three times in all: a cut on
+// one try is not the verdict. An answer that came up is not repeated, and a
+// port check is tried once.
+func TestPublicHandshakeRetried(t *testing.T) {
+	w := newPubWorld(t)
+	trusted, plain, _, _ := w.ids(t)
+	tok := apiToken(t, w.a, app.APIToken{})
+	var tries atomic.Int32
+	w.plain.set(func(proto.Run) *checks.Result {
+		if tries.Add(1) < 3 {
+			return &checks.Result{Status: checks.Down, Reason: "timeout", Error: "i/o timeout", At: time.Now()}
+		}
+		return &checks.Result{Status: checks.Up, LatencyMS: 40, At: time.Now()}
+	})
+	run := func(target string) map[string]string {
+		t.Helper()
+		resp := pubReq(t, context.Background(), w.srv.URL, "Bearer "+tok, "POST", "/api/v1/public/checks",
+			map[string]any{"target": target, "locations": "all"})
+		defer resp.Body.Close()
+		lines := readLines(t, resp.Body)
+		if len(lines) != 4 || string(lines[3]["done"]) != "true" {
+			t.Fatalf("%s: lines %v", target, lines)
+		}
+		got := map[string]string{}
+		for _, m := range lines[1:3] {
+			var loc, st string
+			json.Unmarshal(m["location"], &loc)
+			json.Unmarshal(m["status"], &st)
+			got[loc] = st
+		}
+		return got
+	}
+
+	got := run("tls://public.example")
+	if got[plain] != "up" || got[trusted] != "up" {
+		t.Fatalf("third try came up: %v", got)
+	}
+	if n, m := w.plain.runs.Load(), w.trusted.runs.Load(); n != 3 || m != 1 {
+		t.Fatalf("runs: failing point %d (want 3), up point %d (want 1)", n, m)
+	}
+
+	w.plain.runs.Store(0)
+	w.plain.set(answer(checks.Down, "tls", "remote error: tls: handshake failure", 0))
+	if got := run("tls://public.example"); got[plain] != "down" {
+		t.Fatalf("down on every try: %v", got)
+	}
+	if n := w.plain.runs.Load(); n != 3 {
+		t.Fatalf("failing point ran %d times, want 3", n)
+	}
+
+	w.plain.runs.Store(0)
+	if got := run("public.example:443"); got[plain] != "down" {
+		t.Fatalf("port: %v", got)
+	}
+	if n := w.plain.runs.Load(); n != 1 {
+		t.Fatalf("a port check ran %d times, want 1", n)
+	}
+}
