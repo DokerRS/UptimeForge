@@ -1,0 +1,33 @@
+== rich ==
+<h3>⚠️ Доступно с 2 из 5 точек</h3>
+<table bordered striped compact>
+<tr><th>Точка</th><th>Оператор</th><th>Результат</th></tr>
+<tr><td>🇩🇪 Германия</td><td>Hetzner Online<br><i>AS24940</i></td><td>✅ 31 мс</td></tr>
+<tr><td>🇷🇺 Россия</td><td>Ростелеком<br><i>AS12389</i></td><td>✅ 184 мс</td></tr>
+<tr><td>🇷🇺 Россия</td><td>МТС<br><i>AS8359</i></td><td>❌ соединение отклонено</td></tr>
+<tr><td>🇷🇺 Россия</td><td>Северен-Телеком<br><i>AS35000</i></td><td>⚠️ точка занята</td></tr>
+<tr><td>🇷🇺 Россия</td><td>Дом.ру<br><i>AS9049 · за рубеж через 🇪🇸</i></td><td>❌ таймаут</td></tr>
+<tr><td>🏠 Хаб</td><td>Hetzner Online<br><i>AS24940</i></td><td>❌ <code>weird_thing</code></td></tr>
+</table>
+<footer>🎯 VLESS · Reality · TCP · <code>1.2.3.4:443</code> · 29.11 12:41 МСК</footer>
+
+== plain ==
+<b>⚠️ Доступно с 2 из 5 точек</b>
+
+<b>🇩🇪 Германия</b>
+✅ Hetzner Online — 31 мс · <i>AS24940</i>
+
+<b>🇷🇺 Россия</b>
+✅ Ростелеком — 184 мс · <i>AS12389</i>
+❌ МТС — соединение отклонено · <i>AS8359</i>
+⚠️ Северен-Телеком — точка занята · <i>AS35000</i>
+❌ Дом.ру — таймаут · <i>AS9049 · за рубеж через 🇪🇸</i>
+
+<b>🏠 Хаб</b>
+❌ Hetzner Online — <code>weird_thing</code> · <i>AS24940</i>
+
+🎯 VLESS · Reality · TCP · <code>1.2.3.4:443</code>
+<i>29.11 12:41 МСК</i>
+
+== keyboard ==
+[🔁 Ещё раз | p:k7Qm2xV9:again] [📍 Другие точки | p:k7Qm2xV9:more]

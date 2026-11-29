@@ -1,0 +1,24 @@
+== rich ==
+<h3>🤔 Не понял, что проверить</h3>
+<p>Упомяните меня и пришлите, что проверить:</p>
+<table bordered compact>
+<tr><td>🔑</td><td>Ключ VLESS / VMess / Trojan / Shadowsocks</td></tr>
+<tr><td>✈️</td><td>Прокси Telegram: tg://proxy… или t.me/proxy…</td></tr>
+<tr><td>🌐</td><td>Сайт: https://…</td></tr>
+<tr><td>🔌</td><td>Адрес и порт: 1.2.3.4:443</td></tr>
+</table>
+<blockquote>Можно ответить на сообщение с ключом и упомянуть меня.</blockquote>
+
+== plain ==
+<b>🤔 Не понял, что проверить</b>
+
+Упомяните меня и пришлите, что проверить:
+🔑 Ключ VLESS / VMess / Trojan / Shadowsocks
+✈️ Прокси Telegram: tg://proxy… или t.me/proxy…
+🌐 Сайт: https://…
+🔌 Адрес и порт: 1.2.3.4:443
+
+<blockquote>Можно ответить на сообщение с ключом и упомянуть меня.</blockquote>
+
+== keyboard ==
+(none)

@@ -1,0 +1,19 @@
+== rich ==
+<h3>✅ Доступно с 1 точки</h3>
+<table bordered striped compact>
+<tr><th>Точка</th><th>Оператор</th><th>Результат</th></tr>
+<tr><td>🇷🇺 Санкт-Петербург</td><td>МегаФон<br><i>AS31213</i></td><td>✅ 57 мс</td></tr>
+</table>
+<footer>🎯 Сайт · <code>example.com/status</code> · 29.11 12:41 МСК</footer>
+
+== plain ==
+<b>✅ Доступно с 1 точки</b>
+
+<b>🇷🇺 Санкт-Петербург</b>
+✅ МегаФон — 57 мс · <i>AS31213</i>
+
+🎯 Сайт · <code>example.com/status</code>
+<i>29.11 12:41 МСК</i>
+
+== keyboard ==
+[🔁 Ещё раз | p:k7Qm2xV9:again] [📍 Другие точки | p:k7Qm2xV9:more]
