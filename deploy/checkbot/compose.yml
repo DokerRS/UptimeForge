@@ -1,0 +1,30 @@
+# Run from this directory:  docker compose up -d --build
+services:
+  checkbot:
+    build:
+      context: ../..
+      dockerfile: deploy/checkbot/Dockerfile
+    image: uptimeforge-checkbot:local
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    env_file: .env
+    environment:
+      TG_BOT_TOKEN_FILE: /run/secrets/tg_token
+      UF_API_TOKEN_FILE: /run/secrets/api_token
+    secrets:
+      - tg_token
+      - api_token
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+secrets:
+  tg_token:
+    file: ./secrets/tg_token
+  api_token:
+    file: ./secrets/api_token
