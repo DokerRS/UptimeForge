@@ -22,6 +22,25 @@ case "${UF_JOIN:-}" in *[!A-Za-z0-9_-]*) echo "UF_JOIN is not an invite code" >&
 STATE_DIR=/var/lib/uptimeforge-agent
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
 
+# Ping checks open ICMP "ping sockets" as the agent's own user. A host that
+# keeps them off ("1 0", the kernel's default) answers every ping
+# "unavailable", so they are switched on for all groups, now and at boot.
+# A range someone set on purpose is left alone.
+allow_ping() {
+  range="${UF_PING_RANGE:-/proc/sys/net/ipv4/ping_group_range}"
+  [ -r "$range" ] || return 0
+  read -r lo hi < "$range" || return 0
+  [ "$lo" -le "$hi" ] 2>/dev/null && return 0
+  conf="${UF_SYSCTL_D:-/etc/sysctl.d}/99-uptimeforge-ping.conf"
+  if printf 'net.ipv4.ping_group_range = 0 2147483647\n' > "$conf" 2>/dev/null &&
+    sysctl -q -w net.ipv4.ping_group_range="0 2147483647" >/dev/null 2>&1; then
+    echo "ping checks: ICMP ping sockets allowed ($conf)"
+  else
+    echo "ping checks will answer \"unavailable\": could not set net.ipv4.ping_group_range" >&2
+  fi
+}
+allow_ping
+
 case "$UF_HUB" in
   http://*)
     echo "" >&2
