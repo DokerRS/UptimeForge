@@ -1,9 +1,15 @@
 package main
 
 import (
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func envMap(m map[string]string) func(string) string {
@@ -22,7 +28,7 @@ func fileMap(m map[string]string) func(string) ([]byte, error) {
 func goodEnv() map[string]string {
 	return map[string]string{
 		"TG_BOT_TOKEN": "tok-secret", "TG_CHAT_ID": "-1003820944879",
-		"UF_API_URL": "http://hub:8080", "UF_API_TOKEN": "api-secret",
+		"UF_API_URL": "http://hub:8080", "UF_API_TOKEN": "api-secret", "TG_THREAD_ID": "5",
 	}
 }
 
@@ -32,7 +38,7 @@ func TestConfigFromEnv(t *testing.T) {
 		t.Fatal(err)
 	}
 	if c.TGToken != "tok-secret" || c.APIToken != "api-secret" || c.Chat != -1003820944879 ||
-		c.Thread != 0 || c.TZName != "Europe/Moscow" || len(c.Admins) != 0 || c.APIURL != "http://hub:8080" {
+		c.Thread != 5 || c.TZName != "Europe/Moscow" || len(c.Admins) != 0 || c.APIURL != "http://hub:8080" {
 		t.Fatalf("defaults: %+v", c)
 	}
 
@@ -76,6 +82,8 @@ func TestConfigFromEnvErrors(t *testing.T) {
 		{"no api token", "UF_API_TOKEN", nil, nil, "UF_API_TOKEN"},
 		{"bad chat", "", map[string]string{"TG_CHAT_ID": "abc-secret"}, nil, "TG_CHAT_ID"},
 		{"bad thread", "", map[string]string{"TG_THREAD_ID": "x-secret"}, nil, "TG_THREAD_ID"},
+		{"no thread", "TG_THREAD_ID", nil, nil, "TG_THREAD_ID"},
+		{"zero thread", "", map[string]string{"TG_THREAD_ID": "0"}, nil, "TG_THREAD_ID"},
 		{"bad admins", "", map[string]string{"TG_ADMIN_IDS": "1,x-secret"}, nil, "TG_ADMIN_IDS"},
 		{"missing file", "TG_BOT_TOKEN", map[string]string{"TG_BOT_TOKEN_FILE": "/nope"}, nil, "TG_BOT_TOKEN_FILE"},
 		{"empty file", "UF_API_TOKEN", map[string]string{"UF_API_TOKEN_FILE": "/e"}, map[string]string{"/e": " \n"}, "UF_API_TOKEN_FILE"},
@@ -99,5 +107,75 @@ func TestConfigFromEnvErrors(t *testing.T) {
 				t.Errorf("%s: error leaks a value: %q", tc.name, err)
 			}
 		}
+	}
+}
+
+func TestPollLoopSurvivesPanic(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var offsets []int
+	var handled []int
+	batches := [][]Update{{{ID: 10}, {ID: 11}}, {{ID: 12}}}
+	updates := func(ctx context.Context, off int) ([]Update, error) {
+		offsets = append(offsets, off)
+		if len(batches) == 0 {
+			cancel()
+			return nil, ctx.Err()
+		}
+		b := batches[0]
+		batches = batches[1:]
+		return b, nil
+	}
+	handle := func(u Update) {
+		handled = append(handled, u.ID)
+		if u.ID == 10 {
+			panic("poison")
+		}
+	}
+	lg := slog.New(slog.NewTextHandler(io.Discard, nil))
+	pollLoop(ctx, lg, updates, handle, time.Millisecond)
+	if fmt.Sprint(handled) != "[10 11 12]" {
+		t.Fatalf("handled %v", handled)
+	}
+	if fmt.Sprint(offsets) != "[0 12 13]" {
+		t.Fatalf("offsets %v", offsets)
+	}
+}
+
+func TestSweepLoopSurvivesPanic(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	var n atomic.Int32
+	done := make(chan struct{})
+	lg := slog.New(slog.NewTextHandler(io.Discard, nil))
+	go func() {
+		defer close(done)
+		sweepLoop(ctx, lg, time.Millisecond, func(time.Time) {
+			if n.Add(1) == 1 {
+				panic("boom")
+			}
+			if n.Load() >= 3 {
+				cancel()
+			}
+		})
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("sweeper did not continue after a panic")
+	}
+	if n.Load() < 3 {
+		t.Fatalf("sweeps: %d", n.Load())
+	}
+}
+
+func TestGuardKeepsValueOutOfLog(t *testing.T) {
+	var buf strings.Builder
+	lg := slog.New(slog.NewTextHandler(&buf, nil))
+	func() {
+		defer guard(lg, "x")
+		panic("MESSAGE-TEXT-vless://key")
+	}()
+	if !strings.Contains(buf.String(), "panic") || strings.Contains(buf.String(), "MESSAGE-TEXT") {
+		t.Fatalf("log: %s", buf.String())
 	}
 }

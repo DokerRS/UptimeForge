@@ -19,18 +19,18 @@ Telegram-бот проверяет прокси, ключ или сайт с н�
 3. **Токен хаба** с правами `checkers+hub` (точки: чекеры и сам хаб).
 4. Анонимные администраторы группы **игнорируются**: Telegram присылает их
    сообщения от имени `GroupAnonymousBot`. Пишите от своего имени.
-5. `TG_CHAT_ID` и `TG_THREAD_ID` берутся из ссылки на сообщение в теме
+5. `TG_THREAD_ID` обязателен (больше 0): бот работает только в одной теме. `TG_CHAT_ID` и `TG_THREAD_ID` берутся из ссылки на сообщение в теме
    (`t.me/c/<chat>/<thread>/…`: chat id = `-100<chat>`).
 
 ### Запуск
 
 ```sh
 cd deploy/checkbot
+# команды install - от root (sudo)
 cp .env.example .env            # заполните chat/thread/UF_API_URL
-mkdir -p secrets
-printf '%s' '<токен бота>'  > secrets/tg_token
-printf '%s' '<токен хаба>'  > secrets/api_token
-chmod 600 secrets/*
+install -d -m 700 -o 65532 -g 65532 secrets   # the container runs as uid 65532
+printf '%s' '<токен бота>' | install -m 400 -o 65532 -g 65532 /dev/stdin secrets/tg_token
+printf '%s' '<токен хаба>' | install -m 400 -o 65532 -g 65532 /dev/stdin secrets/api_token
 docker compose up -d --build
 ```
 
@@ -59,17 +59,16 @@ MTProxy secrets) are deleted.
 3. Create a hub API token with points `checkers+hub`.
 4. Anonymous group admins are **ignored** (they post as `GroupAnonymousBot`).
 5. `TG_CHAT_ID` is `-100<chat>` from a message link `t.me/c/<chat>/<thread>/...`;
-   `TG_THREAD_ID` is the topic id.
+   `TG_THREAD_ID` is the topic id and is required (> 0): the bot works in one topic only. Run the `install` commands as root: the container runs as uid 65532 and cannot read files owned by others.
 
 ### Run
 
 ```sh
 cd deploy/checkbot
 cp .env.example .env            # chat/thread/UF_API_URL
-mkdir -p secrets
-printf '%s' '<bot token>' > secrets/tg_token
-printf '%s' '<hub token>' > secrets/api_token
-chmod 600 secrets/*
+install -d -m 700 -o 65532 -g 65532 secrets   # the container runs as uid 65532
+printf '%s' '<bot token>' | install -m 400 -o 65532 -g 65532 /dev/stdin secrets/tg_token
+printf '%s' '<hub token>' | install -m 400 -o 65532 -g 65532 /dev/stdin secrets/api_token
 docker compose up -d --build
 ```
 

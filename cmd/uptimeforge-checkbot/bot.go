@@ -5,9 +5,11 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math"
 	"net/url"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -96,7 +98,12 @@ func New(cfg Config, api *API, tg *TG, clock func() time.Time) *Bot {
 	}
 	return &Bot{
 		cfg: cfg, api: api, tg: tg, clock: clock,
-		after:    func(d time.Duration, f func()) { time.AfterFunc(d, f) },
+		after: func(d time.Duration, f func()) {
+			time.AfterFunc(d, func() {
+				defer guard(slog.Default(), "timer")
+				f()
+			})
+		},
 		newID:    randomID,
 		log:      slog.Default(),
 		sessions: make(map[string]*session),
@@ -116,6 +123,15 @@ func randomID() string {
 // the ctx given to Handle is cancelled.
 func (b *Bot) Wait() { b.work.Wait() }
 
+// guard is deferred at the top of every goroutine and loop step: a panic is
+// logged (the value's type and the stack, never the value, which could carry
+// message text) and swallowed, so one poison update cannot crash the process.
+func guard(lg *slog.Logger, where string) {
+	if r := recover(); r != nil {
+		lg.Error("panic", "where", where, "type", fmt.Sprintf("%T", r), "stack", string(debug.Stack()))
+	}
+}
+
 // spawn runs f as a handler: counted in tasks and covered by Wait.
 func (b *Bot) spawn(f func()) {
 	b.work.Add(1)
@@ -123,6 +139,7 @@ func (b *Bot) spawn(f func()) {
 	go func() {
 		defer b.work.Done()
 		defer b.tasks.Add(-1)
+		defer guard(b.log, "handler")
 		f()
 	}()
 }
@@ -487,7 +504,10 @@ func (b *Bot) onPress(ctx context.Context, upd int, cb *Callback) {
 		b.spawn(func() { s.ed.push(pr.seq, true, pr.card, pr.kb) })
 	case pr.run != nil:
 		b.work.Add(1)
-		go b.run(ctx, lg, s, pr.run)
+		go func() {
+			defer guard(b.log, "run")
+			b.run(ctx, lg, s, pr.run)
+		}()
 	case pr.reopen:
 		b.spawn(func() { b.reopen(ctx, lg, s) })
 	case pr.cancel:

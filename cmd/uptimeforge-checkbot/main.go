@@ -75,13 +75,15 @@ func configFromEnv(getenv func(string) string, readFile func(string) ([]byte, er
 	if c.Chat, err = strconv.ParseInt(chat, 10, 64); err != nil {
 		return c, errors.New("TG_CHAT_ID is not a number")
 	}
-	if th := strings.TrimSpace(getenv("TG_THREAD_ID")); th != "" {
-		n, err := strconv.Atoi(th)
-		if err != nil || n < 0 {
-			return c, errors.New("TG_THREAD_ID is not a number")
-		}
-		c.Thread = n
+	th := strings.TrimSpace(getenv("TG_THREAD_ID"))
+	if th == "" {
+		return c, errors.New("TG_THREAD_ID is not set (the bot works in one topic)")
 	}
+	n, err := strconv.Atoi(th)
+	if err != nil || n <= 0 {
+		return c, errors.New("TG_THREAD_ID must be a positive topic id")
+	}
+	c.Thread = n
 	c.Admins = map[int64]bool{}
 	for _, s := range strings.Split(getenv("TG_ADMIN_IDS"), ",") {
 		if s = strings.TrimSpace(s); s == "" {
@@ -176,49 +178,71 @@ func main() {
 		Username: me.Username, BotID: me.ID, Zone: zone,
 	}, api, tg, time.Now)
 
+	sweepDone := make(chan struct{})
 	go func() {
-		t := time.NewTicker(sweepEvery)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case now := <-t.C:
-				b.Sweep(now)
-			}
-		}
+		defer close(sweepDone)
+		sweepLoop(ctx, lg, sweepEvery, b.Sweep)
 	}()
 
-	offset := 0
-	wait := backoffMin
-	for ctx.Err() == nil {
-		ups, err := tg.Updates(ctx, offset)
-		if err != nil {
-			if ctx.Err() != nil {
-				break
-			}
-			lg.Warn("getUpdates failed", "err", err.Error(), "retry_in", wait.String())
-			if !sleepCtx(ctx, wait) {
-				break
-			}
-			wait = nextBackoff(wait)
-			continue
-		}
-		wait = backoffMin
-		for _, u := range ups {
-			if u.ID >= offset {
-				offset = u.ID + 1
-			}
-			b.Handle(ctx, u)
-		}
-	}
+	pollLoop(ctx, lg, tg.Updates, func(u Update) { b.Handle(ctx, u) }, backoffMin)
 
 	lg.Info("stopping")
+	<-sweepDone // the sweeper stops before the handlers are awaited
 	done := make(chan struct{})
 	go func() { b.Wait(); close(done) }()
 	select {
 	case <-done:
 	case <-time.After(shutdownWait):
 		lg.Warn("work still running after the shutdown wait")
+	}
+}
+
+// sweepLoop calls sweep every d until ctx ends; a panic in one sweep is
+// logged and the next tick still runs.
+func sweepLoop(ctx context.Context, lg *slog.Logger, d time.Duration, sweep func(time.Time)) {
+	t := time.NewTicker(d)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-t.C:
+			func() {
+				defer guard(lg, "sweep")
+				sweep(now)
+			}()
+		}
+	}
+}
+
+// pollLoop long-polls until ctx ends. The offset moves past an update before
+// it is handled, so one that panics is not delivered again; the panic is
+// logged and the loop goes on with the next update.
+func pollLoop(ctx context.Context, lg *slog.Logger, updates func(context.Context, int) ([]Update, error), handle func(Update), minWait time.Duration) {
+	offset := 0
+	wait := minWait
+	for ctx.Err() == nil {
+		ups, err := updates(ctx, offset)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			lg.Warn("getUpdates failed", "err", err.Error(), "retry_in", wait.String())
+			if !sleepCtx(ctx, wait) {
+				return
+			}
+			wait = nextBackoff(wait)
+			continue
+		}
+		wait = minWait
+		for _, u := range ups {
+			if u.ID >= offset {
+				offset = u.ID + 1
+			}
+			func() {
+				defer guard(lg, "handle")
+				handle(u)
+			}()
+		}
 	}
 }
