@@ -12,24 +12,24 @@ const L = {
     title: 'Публикация через ретранслятор',
     desc: 'Хаб сам отправляет подписанные снимки страниц на публичный ретранслятор: на роутере ничего открывать не нужно.',
     enabled: 'Включено', url: 'Адрес ретранслятора', url_hint: 'https://status.example.com', secret: 'Секрет', secret_hint: 'Тот же, что у ретранслятора, не короче 32 байт',
-    secret_kept: 'Сохранён. Оставьте пустым, чтобы не менять', pages: 'Страницы', pages_hint: 'Пусто — все страницы', pages_ph: 'Все страницы',
+    secret_kept: 'Сохранён. Оставьте пустым, чтобы не менять', secret_reenter: 'Адрес изменён: введите секрет заново', pages: 'Страницы', pages_hint: 'Пусто — все страницы', pages_ph: 'Все страницы',
     interval: 'Как часто отправлять', test: 'Проверить', test_dirty: 'Сначала сохраните изменения', test_ok: 'Отправлено',
     note: 'Если выключить публикацию или сменить адрес, страницы останутся на прежнем ретрансляторе и со временем пометятся устаревшими. Интервал должен быть не больше 2 минут, а UF_STATUS_STALE на ретрансляторе — больше интервала плюс 2 минуты.',
     page: 'Страница', last_ok: 'Последняя отправка', last_err: 'Ошибка', never: 'ещё не отправлялась', round_err: 'Круг отправки',
     removing: 'удаляется', off_state: 'Публикация выключена', none: 'Страниц для отправки нет',
-    net: 'сеть', build: 'сборка страницы', http: 'HTTP {0}', h401: 'подпись/секрет', h403: 'адрес хаба не разрешён', h409: 'повтор (не новее)',
+    http: 'HTTP {0}', h401: 'подпись/секрет', h403: 'адрес хаба не разрешён', h409: 'повтор (не новее)',
     h413: 'слишком большая', h507: 'лимит страниц', h408: 'временно', h429: 'временно', h503: 'временно',
   },
   en: {
     title: 'Publish through a relay',
     desc: 'The hub pushes signed snapshots of its status pages to a public relay: nothing has to be opened on your router.',
     enabled: 'Enabled', url: 'Relay address', url_hint: 'https://status.example.com', secret: 'Secret', secret_hint: 'The same as on the relay, at least 32 bytes',
-    secret_kept: 'Saved. Leave empty to keep it', pages: 'Pages', pages_hint: 'Empty: all pages', pages_ph: 'All pages',
+    secret_kept: 'Saved. Leave empty to keep it', secret_reenter: 'The address changed: enter the secret again', pages: 'Pages', pages_hint: 'Empty: all pages', pages_ph: 'All pages',
     interval: 'Push every', test: 'Test', test_dirty: 'Save the changes first', test_ok: 'Pushed',
     note: "Turning the relay off or changing its address leaves the pages on the old relay, and they will show as stale. The interval must stay at 2 minutes or less, and the relay's UF_STATUS_STALE must stay above the interval plus 2 minutes.",
     page: 'Page', last_ok: 'Last push', last_err: 'Error', never: 'not pushed yet', round_err: 'Push round',
     removing: 'removing', off_state: 'Publishing is off', none: 'No pages to push',
-    net: 'network', build: 'building the page', http: 'HTTP {0}', h401: 'signature/secret', h403: 'hub address not allowed', h409: 'replay (not newer)',
+    http: 'HTTP {0}', h401: 'signature/secret', h403: 'hub address not allowed', h409: 'replay (not newer)',
     h413: 'too large', h507: 'page limit', h408: 'temporary', h429: 'temporary', h503: 'temporary',
   },
 };
@@ -39,11 +39,9 @@ const WORDED = [401, 403, 408, 409, 413, 429, 503, 507];
 
 type T = (k: string, ...a: (string | number)[]) => string;
 
-/** statusWord names the last answer: -1 network, -2 page build, otherwise the HTTP code with its meaning. */
+/** statusWord names the relay's last HTTP answer; network and build failures have none (status 0) and show last_error only. */
 function statusWord(t: T, code?: number) {
-  if (code == null || code === 0) return '';
-  if (code === -1) return t('net');
-  if (code === -2) return t('build');
+  if (code == null || code <= 0) return '';
   return WORDED.includes(code) ? `${code} · ${t(`h${code}`)}` : t('http', code);
 }
 
@@ -150,6 +148,7 @@ export function StatusRelayCard() {
                 description={t('secret_hint')}
                 placeholder={r.secret === MASK ? t('secret_kept') : ''}
                 value={r.secret === MASK ? '' : r.secret}
+                error={!m && r.secret === MASK && r.url !== saved?.url ? t('secret_reenter') : undefined}
                 disabled={m}
                 onChange={(e) => { const v = e.currentTarget.value.trim(); setR((x) => { x.secret = v || (secretSaved ? MASK : ''); }); }}
                 autoComplete="off"
