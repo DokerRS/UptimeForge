@@ -142,17 +142,29 @@ const publicQuickTimeout = 5 * time.Second
 
 // publicVerdict is how a public run reads a result. A handshake (tls) asks
 // whether TLS gets through, so one that completed is up whatever the
-// certificate says; a cut, a timeout or a server that does not speak TLS
-// stays down. Other checks are as they came.
+// certificate says, with a fixed note when it did not verify (it may be a
+// middlebox's); a cut, a timeout or a server that does not speak TLS stays
+// down. A point that may not send ICMP says so in fixed words, not with its
+// deployment hint. Other results are as they came.
 func publicVerdict(spec *checks.Spec, r checks.Result) checks.Result {
-	if spec.Type != "tls" || r.Status != checks.Down {
+	if r.Status != checks.Down {
 		return r
 	}
-	if r.Reason == "cert_expiring" || strings.Contains(r.Error, "x509:") || strings.Contains(r.Error, "failed to verify certificate") {
+	switch {
+	case spec.Type == "tls" && r.Reason == "cert_expiring":
 		r.Status, r.Reason, r.Error = checks.Up, "", ""
+	case spec.Type == "tls" && r.Reason == "tls" && (strings.Contains(r.Error, "x509:") || strings.Contains(r.Error, "failed to verify certificate")):
+		r.Status, r.Reason, r.Error = checks.Up, "", errCertNotVerified
+	case spec.Type == "ping" && r.Reason == "unavailable":
+		r.Error = "this point cannot send ICMP"
 	}
 	return r
 }
+
+// errCertNotVerified notes a handshake that completed with a certificate
+// that did not verify: TLS got through, but the certificate may be a
+// middlebox's rather than the server's.
+const errCertNotVerified = "handshake completed, certificate not verified"
 
 // publicDisplay names a check without its secrets: the protocol and endpoint
 // of a VPN link or an MTProxy, the target of anything else with any login

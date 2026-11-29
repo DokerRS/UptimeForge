@@ -16,6 +16,7 @@ import (
 	"github.com/wh3r3ar3you/uptimeforge/internal/checks"
 	"github.com/wh3r3ar3you/uptimeforge/internal/hub"
 	"github.com/wh3r3ar3you/uptimeforge/internal/xray"
+	"golang.org/x/net/idna"
 )
 
 type runRequest struct {
@@ -91,9 +92,15 @@ var hostLabelRe = regexp.MustCompile(`^(?i)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 // hostOnly reads s as a bare host: an IP (IPv6 maybe in brackets) or a domain
 // of at least two labels. It returns the host without brackets.
 func hostOnly(s string) (string, bool) {
-	s = strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")
+	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
+		s = s[1 : len(s)-1]
+	}
 	if a, err := netip.ParseAddr(s); err == nil && a.Zone() == "" {
 		return a.String(), true
+	}
+	// A Unicode name (пример.рф) goes as its punycode.
+	if a, err := idna.Lookup.ToASCII(s); err == nil {
+		s = a
 	}
 	labels := strings.Split(strings.TrimSuffix(s, "."), ".")
 	if len(labels) < 2 || len(s) > 253 {
