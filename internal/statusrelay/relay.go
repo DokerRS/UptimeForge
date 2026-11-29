@@ -14,10 +14,18 @@
 // So the hub must not sign two requests for one slug within the same second,
 // and when the hub's clock steps back its pushes are refused for at most the
 // size of the step.
+//
+// Pushes may be limited to known sources with Config.PushFrom (the hub's
+// public IP, say): any other source is refused with 403 before its body is
+// read, before it takes a read slot and before it counts against the
+// failure limit, so nobody outside can use up what the hub needs. With
+// TrustProxy the source is the last X-Forwarded-For hop, which is only
+// trustworthy when the relay is reachable through the proxy alone.
 package statusrelay
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -85,7 +93,11 @@ type Config struct {
 	// X-Forwarded-For hop (set by the operator's reverse proxy) instead of
 	// the connection's peer.
 	TrustProxy bool
-	Logger     *slog.Logger // nil = slog.Default()
+	// PushFrom, when not empty, is where pushes may come from (the client
+	// IP as above): any other source gets 403 before anything else is
+	// done for it. Reads are open to all.
+	PushFrom []netip.Prefix
+	Logger   *slog.Logger // nil = slog.Default()
 }
 
 // Relay keeps the pushed pages and serves them.
@@ -117,7 +129,10 @@ type Relay struct {
 
 	wmu     sync.Mutex // one data file write at a time
 	nwrites atomic.Int64
-	renders atomic.Int64
+	// writeFile saves the data file (writeAtomic; tests make it fail).
+	writeFile  func(name string, b []byte) error
+	saveFailed bool // under wmu: the last save failed (log once per spell)
+	renders    atomic.Int64
 }
 
 // page is immutable once stored, but for its rendered answers.
@@ -167,6 +182,14 @@ func New(cfg Config, clock func() time.Time) (*Relay, error) {
 	if cfg.Default != "" && !slugRe.MatchString(cfg.Default) {
 		return nil, errors.New("statusrelay: the default page is not a valid slug")
 	}
+	allow := make([]netip.Prefix, 0, len(cfg.PushFrom))
+	for _, p := range cfg.PushFrom {
+		if !p.IsValid() {
+			return nil, errors.New("statusrelay: an invalid address in the push allowlist")
+		}
+		allow = append(allow, p.Masked())
+	}
+	cfg.PushFrom = allow
 	if clock == nil {
 		clock = time.Now
 	}
@@ -181,6 +204,7 @@ func New(cfg Config, clock func() time.Time) (*Relay, error) {
 		readTimeout:        readTimeout,
 		limitedReadTimeout: limitedTimeout,
 		slotWait:           slotWait,
+		writeFile:          writeAtomic,
 		pages:              map[string]*page{},
 		tombs:              map[string]int64{},
 	}
@@ -282,10 +306,15 @@ func (r *Relay) changed() {
 		return
 	}
 	r.dirty = true
+	r.schedule(max(time.Until(r.lastWrite.Add(writeEvery)), 0))
+}
+
+// schedule arranges a flush in d unless one is pending. Called with r.mu
+// held.
+func (r *Relay) schedule(d time.Duration) {
 	if r.timer != nil || r.closed {
 		return
 	}
-	d := max(time.Until(r.lastWrite.Add(writeEvery)), 0)
 	r.timer = time.AfterFunc(d, func() {
 		r.mu.Lock()
 		r.timer = nil
@@ -323,15 +352,24 @@ func (r *Relay) flush() error {
 	}
 	b, err := json.Marshal(f)
 	if err == nil {
-		err = writeAtomic(r.cfg.DataFile, b)
+		err = r.writeFile(r.cfg.DataFile, b)
 	}
 	if err != nil {
-		// Tried again on the next change and on Close.
+		// Tried again in a second (a reader may hold the file on
+		// Windows, a disk may be full for a while), and on Close.
 		r.mu.Lock()
 		r.dirty = true
+		r.schedule(writeEvery)
 		r.mu.Unlock()
-		r.log.Error("status relay: cannot save the pages", "err", err)
+		if !r.saveFailed {
+			r.saveFailed = true
+			r.log.Error("status relay: cannot save the pages, trying again every second", "err", err)
+		}
 		return err
+	}
+	if r.saveFailed {
+		r.saveFailed = false
+		r.log.Info("status relay: pages saved again")
 	}
 	r.nwrites.Add(1)
 	return nil
@@ -451,8 +489,14 @@ func (r *Relay) warn(msg string, args ...any) {
 // attacker (the operator's proxy, or a spoofed X-Forwarded-For).
 func (r *Relay) push(w http.ResponseWriter, req *http.Request) {
 	slug := req.PathValue("slug")
-	ip := r.clientIP(req)
+	addr, ip := r.client(req)
 	now := r.clock()
+	if !r.pushAllowed(addr) {
+		r.warn("status relay: push refused, the source is not allowed", "ip", ip, "method", req.Method)
+		w.Header().Set("Connection", "close")
+		writeError(w, http.StatusForbidden, "pushes are not accepted from this address")
+		return
+	}
 
 	fail := func(status int, msg string) {
 		// Do not wait for the rest of an unread body: the server would
@@ -494,7 +538,7 @@ func (r *Relay) push(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	_, limited := r.lim.limited(ip, now)
-	release, status, msg := r.acquire(ip, limited)
+	release, status, msg := r.acquire(req.Context(), ip, limited)
 	if status != 0 {
 		r.warn("status relay: push refused", "ip", ip, "method", req.Method, "slug", slug, "reason", msg)
 		w.Header().Set("Connection", "close")
@@ -512,11 +556,9 @@ func (r *Relay) push(w http.ResponseWriter, req *http.Request) {
 	}
 	body, status, msg := r.readVerified(w, req, sec, slug, sig, timeout)
 	if status != 0 {
-		if status == http.StatusBadRequest {
-			writeError(w, status, msg) // a broken connection, not a forgery
-		} else {
-			fail(status, msg)
-		}
+		// A broken body counts too: else a slow sender that hangs up just
+		// before the deadline would never be limited.
+		fail(status, msg)
 		return
 	}
 
@@ -577,9 +619,9 @@ func (r *Relay) push(w http.ResponseWriter, req *http.Request) {
 // (perIPInFlight, limitedInFlight when over the failure limit; 429 at once
 // when used up), then a global one (waiting up to slotWait; 503 after). So
 // one client with slow bodies holds at most its share, and a short burst
-// waits instead of failing. A non-zero status is the refusal; it is not
+// waits instead of failing (not past the request's end). A non-zero status is the refusal; it is not
 // counted as a failure.
-func (r *Relay) acquire(ip string, limited bool) (release func(), status int, msg string) {
+func (r *Relay) acquire(ctx context.Context, ip string, limited bool) (release func(), status int, msg string) {
 	share := perIPInFlight
 	if limited {
 		share = limitedInFlight
@@ -608,6 +650,9 @@ func (r *Relay) acquire(ip string, limited bool) (release func(), status int, ms
 		case <-t.C:
 			leave()
 			return nil, http.StatusServiceUnavailable, "busy, try again"
+		case <-ctx.Done():
+			leave()
+			return nil, http.StatusServiceUnavailable, "the client went away"
 		}
 	}
 	return func() { <-r.reads; leave() }, 0, ""
@@ -768,9 +813,26 @@ func (r *Relay) serveUI(w http.ResponseWriter, req *http.Request, ui fs.FS) {
 	http.ServeFileFS(w, req, ui, name)
 }
 
-// clientIP is the key of the failure limit. IPv6 clients are grouped by /64:
-// one host usually holds the whole prefix.
-func (r *Relay) clientIP(req *http.Request) string {
+// pushAllowed tells whether a push from a may go on.
+func (r *Relay) pushAllowed(a netip.Addr) bool {
+	if len(r.cfg.PushFrom) == 0 {
+		return true
+	}
+	if !a.IsValid() {
+		return false
+	}
+	for _, p := range r.cfg.PushFrom {
+		if p.Contains(a) {
+			return true
+		}
+	}
+	return false
+}
+
+// client is the client's address (invalid when it cannot be parsed) and its
+// key in the limits. IPv6 clients are grouped by /64 in the key: one host
+// usually holds the whole prefix.
+func (r *Relay) client(req *http.Request) (netip.Addr, string) {
 	host := req.RemoteAddr
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
@@ -785,15 +847,15 @@ func (r *Relay) clientIP(req *http.Request) string {
 	}
 	a, err := netip.ParseAddr(host)
 	if err != nil {
-		return host
+		return netip.Addr{}, host
 	}
-	a = a.Unmap()
+	a = a.Unmap().WithZone("")
 	if a.Is6() {
 		if pfx, err := a.Prefix(64); err == nil {
-			return pfx.String()
+			return a, pfx.String()
 		}
 	}
-	return a.String()
+	return a, a.String()
 }
 
 // limiter counts failed pushes per IP in fixed one-minute windows. It

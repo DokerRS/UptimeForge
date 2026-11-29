@@ -3,16 +3,19 @@ package statusrelay
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -1164,5 +1167,196 @@ func TestUnknownAPIIsJSON404(t *testing.T) {
 			json.Unmarshal(w.Body.Bytes(), &m) != nil || m["error"] == "" {
 			t.Errorf("%s: %d %q %q", p, w.Code, w.Header().Get("Content-Type"), w.Body.String())
 		}
+	}
+}
+
+func TestBrokenBodyCountsAsFailure(t *testing.T) {
+	e := newEnv(t, Config{TrustProxy: true})
+	srv := httptest.NewServer(e.h)
+	t.Cleanup(srv.Close)
+	addr := srv.Listener.Addr().String()
+	now := e.clock.Now()
+	const ip = "203.0.113.20"
+	for i := 0; i < failLimit; i++ {
+		c := slowPush(t, addr, ip, now)
+		waitFor(t, func() bool { return e.relay.inFlight() == 1 })
+		c.(*net.TCPConn).CloseWrite() // the body ends early
+		if code := answer(c, 3*time.Second); code != http.StatusBadRequest {
+			t.Fatalf("broken body %d: %d, want 400", i, code)
+		}
+		if n := e.relay.lim.count(ip, now); n != i+1 {
+			t.Fatalf("failures after %d broken bodies: %d", i+1, n)
+		}
+		waitFor(t, func() bool { return e.relay.inFlight() == 0 })
+	}
+	c := slowPush(t, addr, ip, now)
+	waitFor(t, func() bool { return e.relay.inFlight() == 1 })
+	c.(*net.TCPConn).CloseWrite()
+	if code := answer(c, 3*time.Second); code != http.StatusTooManyRequests {
+		t.Fatalf("broken body past the limit: %d, want 429", code)
+	}
+}
+
+func TestLimitedClientHasOneSlot(t *testing.T) {
+	e := newEnv(t, Config{TrustProxy: true})
+	e.relay.limitedReadTimeout = 3 * time.Second
+	now := e.clock.Now()
+	for i := 0; i < failLimit; i++ {
+		e.relay.lim.record("203.0.113.30", now)
+	}
+	srv := httptest.NewServer(e.h)
+	t.Cleanup(srv.Close)
+	addr := srv.Listener.Addr().String()
+	slowPush(t, addr, "203.0.113.30", now)
+	waitFor(t, func() bool { return e.relay.inFlight() == 1 })
+	second := slowPush(t, addr, "203.0.113.30", now)
+	start := time.Now()
+	if code := answer(second, time.Second); code != http.StatusTooManyRequests || time.Since(start) > time.Second {
+		t.Fatalf("second push of a limited client: %d after %v, want 429 at once", code, time.Since(start))
+	}
+}
+
+func TestPushFromAllowlist(t *testing.T) {
+	allow := []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("2001:db8::1/128")}
+	e := newEnv(t, Config{PushFrom: allow})
+	now := e.clock.Now()
+
+	// Outside: 403 at once, the body (which would block) is never read,
+	// and nothing is counted or held.
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	req := httptest.NewRequest(http.MethodPut, "/api/relay/status/main", pr)
+	req.RemoteAddr = "203.0.113.1:1"
+	req.Header.Set("X-UF-Time", strconv.FormatInt(now.Unix(), 10))
+	req.Header.Set("X-UF-Signature", strings.Repeat("0", 64))
+	done := make(chan int, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		e.h.ServeHTTP(w, req)
+		done <- w.Code
+	}()
+	select {
+	case code := <-done:
+		if code != http.StatusForbidden {
+			t.Fatalf("outside push: %d, want 403", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("outside push read the body")
+	}
+	if n := e.relay.lim.count("203.0.113.1", now); n != 0 || e.relay.inFlight() != 0 {
+		t.Fatalf("outside push counted %d, %d in flight", n, e.relay.inFlight())
+	}
+	// Even a valid signature from outside is refused.
+	if w := e.push(http.MethodPut, "main", []byte(pageBody), now, func(r *http.Request) { r.RemoteAddr = "203.0.113.1:1" }); w.Code != http.StatusForbidden {
+		t.Fatalf("signed outside push: %d, want 403", w.Code)
+	}
+	// Inside, v4 and v6: the normal path.
+	if w := e.push(http.MethodPut, "main", []byte(pageBody), now, func(r *http.Request) { r.RemoteAddr = "198.51.100.7:1" }); w.Code != http.StatusNoContent {
+		t.Fatalf("inside push: %d", w.Code)
+	}
+	if w := e.push(http.MethodPut, "main", []byte(pageBody), now.Add(time.Second), func(r *http.Request) { r.RemoteAddr = "[2001:db8::1]:1" }); w.Code != http.StatusNoContent {
+		t.Fatalf("inside v6 push: %d", w.Code)
+	}
+	if w := e.push(http.MethodPut, "main", []byte(pageBody), now.Add(2*time.Second), func(r *http.Request) { r.RemoteAddr = "[2001:db8::2]:1" }); w.Code != http.StatusForbidden {
+		t.Fatalf("v6 neighbour push: %d, want 403", w.Code)
+	}
+	if w := e.push(http.MethodPut, "main", []byte(pageBody), now.Add(2*time.Second), func(r *http.Request) { r.Header.Set("X-UF-Signature", "00"); r.RemoteAddr = "198.51.100.7:1" }); w.Code != http.StatusUnauthorized {
+		t.Fatalf("bad inside push: %d, want 401", w.Code)
+	}
+	// Reads are not restricted.
+	e.page("main")
+}
+
+func TestSlowOutsidersCannotTouchAnInsidePush(t *testing.T) {
+	e := newEnv(t, Config{TrustProxy: true, PushFrom: []netip.Prefix{netip.MustParsePrefix("198.51.100.1/32")}})
+	srv := httptest.NewServer(e.h)
+	t.Cleanup(srv.Close)
+	addr := srv.Listener.Addr().String()
+	now := e.clock.Now()
+	var conns []net.Conn
+	for i := 0; i < 2*maxReads; i++ {
+		conns = append(conns, slowPush(t, addr, "203.0.113."+strconv.Itoa(i+1), now))
+	}
+	for i, c := range conns {
+		if code := answer(c, time.Second); code != http.StatusForbidden {
+			t.Fatalf("outsider %d: %d, want 403", i, code)
+		}
+	}
+	if n := e.relay.inFlight(); n != 0 || len(e.relay.reads) != 0 {
+		t.Fatalf("outsiders hold %d per-client and %d global slots", n, len(e.relay.reads))
+	}
+	body := []byte(pageBody)
+	req, _ := http.NewRequest(http.MethodPut, srv.URL+"/api/relay/status/main", bytes.NewReader(body))
+	req.Header.Set("X-Forwarded-For", "198.51.100.1")
+	req.Header.Set("X-UF-Time", strconv.FormatInt(now.Unix(), 10))
+	req.Header.Set("X-UF-Signature", Sign(testSecret, now, http.MethodPut, "main", body))
+	resp, err := (&http.Client{Timeout: 2 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("inside push: %d", resp.StatusCode)
+	}
+}
+
+func TestSlotWaitEndsWithTheRequest(t *testing.T) {
+	e := newEnv(t, Config{})
+	e.relay.slotWait = 10 * time.Second
+	for i := 0; i < maxReads; i++ {
+		e.relay.reads <- struct{}{} // every slot taken
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodPut, "/api/relay/status/main", strings.NewReader(pageBody)).WithContext(ctx)
+	now := e.clock.Now()
+	req.Header.Set("X-UF-Time", strconv.FormatInt(now.Unix(), 10))
+	req.Header.Set("X-UF-Signature", Sign(testSecret, now, http.MethodPut, "main", []byte(pageBody)))
+	done := make(chan struct{})
+	go func() {
+		e.h.ServeHTTP(httptest.NewRecorder(), req)
+		close(done)
+	}()
+	waitFor(t, func() bool { return e.relay.inFlight() == 1 })
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the push kept waiting for a slot after the client left")
+	}
+	if n := e.relay.inFlight(); n != 0 {
+		t.Fatalf("%d per-client slots left taken", n)
+	}
+	for i := 0; i < maxReads; i++ {
+		<-e.relay.reads
+	}
+}
+
+func TestNewRejectsBadPushFrom(t *testing.T) {
+	if _, err := New(Config{Secret: testSecret, PushFrom: []netip.Prefix{{}}}, newClock().Now); err == nil {
+		t.Fatal("an invalid prefix accepted")
+	}
+}
+
+func TestFailedSaveIsRetried(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "relay.json")
+	e := newEnv(t, Config{DataFile: file})
+	var calls atomic.Int64
+	e.relay.writeFile = func(name string, b []byte) error {
+		if calls.Add(1) <= 2 {
+			return errors.New("the disk is busy")
+		}
+		return writeAtomic(name, b)
+	}
+	e.push(http.MethodPut, "main", []byte(pageBody), e.clock.Now(), nil)
+	// No further change: the relay tries again on its own.
+	waitFor(t, func() bool {
+		b, err := os.ReadFile(file)
+		return err == nil && bytes.Contains(b, []byte("Shadowq"))
+	})
+	if n := strings.Count(e.logs.String(), "cannot save the pages"); n != 1 {
+		t.Fatalf("%d save errors logged for one failing spell, want 1", n)
+	}
+	if !strings.Contains(e.logs.String(), "pages saved again") {
+		t.Fatal("the recovery is not logged")
 	}
 }
