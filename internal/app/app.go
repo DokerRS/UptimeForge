@@ -35,12 +35,13 @@ type Options struct {
 
 // Section names for settings that a config file can pin.
 const (
-	SectionGeneral   = "general"
-	SectionAlerts    = "alerts"
-	SectionHeartbeat = "heartbeat"
-	SectionTelegram  = "telegram"
-	SectionWebhook   = "webhook"
-	SectionRemnawave = "remnawave"
+	SectionGeneral     = "general"
+	SectionAlerts      = "alerts"
+	SectionHeartbeat   = "heartbeat"
+	SectionTelegram    = "telegram"
+	SectionWebhook     = "webhook"
+	SectionRemnawave   = "remnawave"
+	SectionStatusRelay = "status_relay"
 )
 
 type App struct {
@@ -71,6 +72,7 @@ type App struct {
 	geoNeed   chan struct{} // wakes keepGeo: something wants a lookup
 
 	apiTokens apiTokenState
+	relay     relayRun // the status relay pusher
 
 	inviteMu sync.Mutex // one invite change at a time: a code is spent once
 }
@@ -94,6 +96,7 @@ func New(opt Options, log *slog.Logger) (*App, error) {
 	}
 	a := &App{Opt: opt, Log: log, Store: st, rec: newRecorder(), geo: &geoip.DB{Dir: filepath.Join(opt.DataDir, "geoip"), LookupOnly: true},
 		geoNeed: make(chan struct{}, 1)}
+	a.relay.wake = make(chan struct{}, 1)
 	a.managed.probes, a.managed.checks, a.managed.sections = map[string]bool{}, map[string]bool{}, map[string]bool{}
 
 	if opt.ConfigPath != "" {
@@ -152,11 +155,12 @@ func (a *App) markManaged() {
 	set := map[string]bool{
 		SectionGeneral: f.Timezone != "" || f.Lang != "" || f.RegionLabel != "" || f.OfflineGrace != 0 ||
 			f.Defaults != (hub.Defaults{}) || f.Baseline != nil || f.PublicURL != "" || f.AgentUpdate != "",
-		SectionAlerts:    f.Alerts.QuietHours != "" || f.Alerts.RemindEvery != nil || f.Alerts.Host != nil,
-		SectionHeartbeat: f.Heartbeat.URL != "",
-		SectionTelegram:  f.Telegram != nil,
-		SectionWebhook:   f.Webhook != nil,
-		SectionRemnawave: f.Remnawave != nil,
+		SectionAlerts:      f.Alerts.QuietHours != "" || f.Alerts.RemindEvery != nil || f.Alerts.Host != nil,
+		SectionHeartbeat:   f.Heartbeat.URL != "",
+		SectionTelegram:    f.Telegram != nil,
+		SectionWebhook:     f.Webhook != nil,
+		SectionRemnawave:   f.Remnawave != nil,
+		SectionStatusRelay: f.StatusRelay != nil,
 	}
 	for k, v := range set {
 		if v {
@@ -248,6 +252,9 @@ func (a *App) compose(ctx context.Context, ov *override) (*hub.Config, error) {
 		if f.Remnawave != nil {
 			c.Remnawave = f.Remnawave
 		}
+		if f.StatusRelay != nil {
+			c.StatusRelay = f.StatusRelay
+		}
 		c.Probes = append(c.Probes, f.Probes...)
 		c.Checks = append(c.Checks, f.Checks...)
 	}
@@ -336,13 +343,14 @@ func (a *App) Run(ctx context.Context) error {
 	a.mu.Unlock()
 
 	var wg sync.WaitGroup
-	wg.Add(6)
+	wg.Add(7)
 	go func() { defer wg.Done(); a.rec.run(ctx, a.Store, a.Log) }()
 	go func() { defer wg.Done(); a.keepGeo(ctx, sleepCtx) }()
 	go func() { defer wg.Done(); a.pollRemnawave(ctx) }()
 	go func() { defer wg.Done(); a.pollAbuse(ctx) }()
 	go func() { defer wg.Done(); a.pollTrials(ctx) }()
 	go func() { defer wg.Done(); a.reportLoop(ctx) }()
+	go func() { defer wg.Done(); a.pollStatusRelay(ctx) }()
 	err := a.Hub.Run(ctx)
 	wg.Wait()
 	a.Store.Close()

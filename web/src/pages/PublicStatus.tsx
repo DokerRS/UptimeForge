@@ -1,7 +1,7 @@
-import { Box, Card, Center, Collapse, Divider, Group, SegmentedControl, Skeleton, Stack, Text, Title, UnstyledButton } from '@mantine/core';
+import { Alert, Box, Card, Center, Collapse, Divider, Group, SegmentedControl, Skeleton, Stack, Text, Title, UnstyledButton } from '@mantine/core';
 import { useColorScheme, useMediaQuery } from '@mantine/hooks';
 import {
-  IconAlertTriangleFilled, IconChevronDown, IconCircleCheckFilled, IconCircleXFilled, IconHelpCircleFilled, IconWorldOff,
+  IconAlertTriangleFilled, IconChevronDown, IconCircleCheckFilled, IconCircleXFilled, IconClockExclamation, IconHelpCircleFilled, IconWorldOff,
 } from '@tabler/icons-react';
 import { useQuery } from '@tanstack/react-query';
 import dayjs from 'dayjs';
@@ -20,6 +20,7 @@ interface PublicLocation { flag: string; country: string; name?: string; status:
 interface PublicPage {
   title: string; description?: string; status: State; updated: string;
   groups?: { name: string; items: PublicItem[] | null }[] | null;
+  relay?: { received: string; stale: boolean };
   kind?: 'locations'; mode?: 'country' | 'node' | 'country_expand'; locations?: PublicLocation[];
 }
 
@@ -27,22 +28,24 @@ const L = {
   ru: {
     all_ok: 'Все системы работают', degraded_all: 'Частичные неполадки', outage_all: 'Серьёзный сбой', unknown_all: 'Состояние неизвестно',
     operational: 'Работает', degraded: 'Частичный сбой', outage: 'Не работает', unknown: 'Нет данных',
-    updated: 'Обновлено {0}', not_found: 'Страница не найдена', not_found_hint: 'Проверьте адрес — возможно, страницу удалили или переименовали.',
+    updated: 'Обновлено {0}', stale: 'Данные от {0} — источник временно не отвечает', not_found: 'Страница не найдена', not_found_hint: 'Проверьте адрес — возможно, страницу удалили или переименовали.',
     error: 'Не удалось загрузить статус', powered: 'Работает на', empty: 'Здесь пока ничего не отслеживается',
     other: 'Другое',
     banner_ok: 'Все сервисы доступны и работают штатно.',
     banner_degraded: 'Часть сервисов работает с перебоями — подробности ниже.',
     banner_outage: 'Некоторые сервисы недоступны — подробности ниже.',
+    banner_stale: 'Последнее известное состояние: свежие данные пока не поступают.',
   },
   en: {
     all_ok: 'All systems operational', degraded_all: 'Partial outage', outage_all: 'Major outage', unknown_all: 'Status unknown',
     operational: 'Operational', degraded: 'Degraded', outage: 'Outage', unknown: 'No data',
-    updated: 'Updated {0}', not_found: 'Page not found', not_found_hint: 'Check the address — the page may have been removed or renamed.',
+    updated: 'Updated {0}', stale: 'Data from {0} — the source is not answering', not_found: 'Page not found', not_found_hint: 'Check the address — the page may have been removed or renamed.',
     error: 'Could not load the status', powered: 'Powered by', empty: 'Nothing is tracked here yet',
     other: 'Other',
     banner_ok: 'Every service is available and working normally.',
     banner_degraded: 'Some services are having trouble — details below.',
     banner_outage: 'Some services are unavailable — details below.',
+    banner_stale: 'The last known state: fresh data is not coming in yet.',
   },
 };
 
@@ -243,8 +246,12 @@ export default function PublicStatus() {
     );
   }
 
-  const overall = look(p.status);
-  const OverallIcon = overall.icon;
+  const stale = !!p.relay?.stale;
+  // A stale page keeps its last known statuses, but its overall box is muted:
+  // it must not claim "all systems operational" in green for data that stopped coming.
+  const live = look(p.status);
+  const overall = stale ? { ...live, color: colors.unknown, ink: '#fff' } : live;
+  const OverallIcon = stale ? IconClockExclamation : overall.icon;
   const headline = { operational: t('all_ok'), degraded: t('degraded_all'), outage: t('outage_all'), unknown: t('unknown_all') }[p.status] ?? t('unknown_all');
   const groups = (p.groups ?? []).filter((g) => g.items?.length);
 
@@ -254,6 +261,12 @@ export default function PublicStatus() {
         <Title order={1} fz={{ base: 26, sm: 32 }} fw={750} style={{ letterSpacing: '-0.01em' }}>{p.title}</Title>
         {p.description && <Text c="dimmed" size="md" style={{ whiteSpace: 'pre-line' }}>{p.description}</Text>}
       </Stack>
+
+      {stale && p.relay && (
+        <Alert color="gray" variant="light" radius="lg" icon={<IconClockExclamation size={20} />} role="status">
+          {t('stale', dayjs(p.relay.received).format('DD.MM.YYYY HH:mm'))}
+        </Alert>
+      )}
 
       <Box
         p={{ base: 'md', sm: 'lg' }}
@@ -267,7 +280,7 @@ export default function PublicStatus() {
           <Stack gap={2} style={{ minWidth: 0 }}>
             <Text fw={700} fz={{ base: 18, sm: 22 }} lh={1.25} c={overall.ink}>{headline}</Text>
             <Text size="sm" c={overall.ink} style={{ opacity: 0.85 }}>
-              {p.status === 'operational' ? t('banner_ok') : p.status === 'degraded' ? t('banner_degraded') : p.status === 'outage' ? t('banner_outage') : ''}
+              {stale ? t('banner_stale') : p.status === 'operational' ? t('banner_ok') : p.status === 'degraded' ? t('banner_degraded') : p.status === 'outage' ? t('banner_outage') : ''}
             </Text>
           </Stack>
         </Group>
@@ -313,7 +326,7 @@ export default function PublicStatus() {
       )}
 
       <Stack gap={0}>
-        <Text size="sm" c="dimmed" ta="right">{t('updated', dayjs(p.updated).format('DD.MM.YYYY HH:mm'))}</Text>
+        <Text size="sm" c="dimmed" ta="right">{t('updated', dayjs(p.relay?.received ?? p.updated).format('DD.MM.YYYY HH:mm'))}</Text>
         <Divider mt="md" />
         <Footer />
       </Stack>

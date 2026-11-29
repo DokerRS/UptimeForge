@@ -1,0 +1,22 @@
+# Caddy in front of the UptimeForge status relay (compose.yml publishes it
+# on 127.0.0.1:8080 only). Replace status.example.com with your domain and
+# 203.0.113.10 with the public address the hub's pushes leave from (the same
+# value as UF_STATUS_PUSH_FROM). Put the DNS record straight at this host:
+# no CDN in front, or remote_ip below would be the CDN's.
+status.example.com {
+	# Pushes only from the hub; everyone else gets 403 here, before the
+	# relay sees them.
+	@relay_outside {
+		path /api/relay/*
+		not remote_ip 203.0.113.10
+	}
+	respond @relay_outside 403 {
+		close
+	}
+
+	encode zstd gzip
+	# Caddy sets X-Forwarded-For to the peer it sees (it does not pass on a
+	# client's own header unless trusted_proxies says so): the relay takes
+	# the client from it.
+	reverse_proxy 127.0.0.1:8080
+}

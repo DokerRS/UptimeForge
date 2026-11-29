@@ -73,6 +73,9 @@ func New(a *app.App, opt Options) *Server {
 		// all, and to whom.
 		a.Hub.SetAgentFiles(newAgentFiles(opt.AgentDir))
 	}
+	// The status relay pushes what the public route answers, from the same
+	// builder and cache.
+	a.SetStatusBuilder(s.statusBody)
 	s.announceSetup()
 	return s
 }
@@ -168,6 +171,9 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/v1/status-pages", view(s.listStatusPages))
 	mux.Handle("PUT /api/v1/status-pages/{slug}", admin(s.putStatusPage))
 	mux.Handle("DELETE /api/v1/status-pages/{slug}", admin(s.deleteStatusPage))
+	// The status relay pusher: its state and a push of every page now.
+	mux.Handle("GET /api/v1/status-relay/state", admin(s.statusRelayState))
+	mux.Handle("POST /api/v1/status-relay/test", admin(s.statusRelayTest))
 	mux.HandleFunc("GET /api/public/status/{slug}", s.publicStatus)
 	mux.HandleFunc("GET /api/push/{token}", s.push)
 	mux.HandleFunc("POST /api/push/{token}", s.push)

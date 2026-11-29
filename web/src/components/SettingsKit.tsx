@@ -22,7 +22,7 @@ const L = {
 /** The hub masks secrets with this value; sending it back keeps the stored secret. */
 export const MASK = '••••••••';
 
-const SECRET_SECTIONS = ['telegram', 'webhook', 'remnawave'] as const;
+const SECRET_SECTIONS = ['telegram', 'webhook', 'remnawave', 'status_relay'] as const;
 
 function clean(cfg: HubConfig, managed: Record<string, boolean>): HubConfig {
   const c: HubConfig = structuredClone(cfg);

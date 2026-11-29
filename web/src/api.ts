@@ -200,7 +200,19 @@ export interface HubConfig {
   templates?: Record<string, Record<string, string>>;
   telegram?: { token: string; chat_id: number; topics?: Record<string, number>; routes?: Record<string, TelegramRoute>; rules?: TelegramRule[]; api_url?: string; proxy?: string; admins?: number[] } | null;
   webhook?: { url: string; headers?: Record<string, string>; secret?: string } | null;
+  status_relay?: StatusRelayConfig | null;
   remnawave?: { url: string; token: string; headers?: Record<string, string> ; drop?: { off?: boolean; percent?: number; min_users?: number; window?: string }; prune?: boolean; abuse?: AbuseRule; trials?: TrialsRule } | null;
+}
+
+/** status_relay: where the hub pushes its status pages (secret masked by the hub). */
+export interface StatusRelayConfig { url: string; secret: string; pages?: string[]; interval?: string }
+export interface StatusRelayPage {
+  slug: string; state?: string; removing?: boolean; last_ok?: string; last_try?: string; last_status?: number; last_error?: string;
+}
+export interface StatusRelayState {
+  configured: boolean; url?: string; pages: string[]; interval?: string; last_round?: string; error?: string;
+  /** error_code: known_unreadable, no_builder, pages_unreadable (a newer hub may add more: fall back to error). */
+  error_code?: string; results: StatusRelayPage[] | null;
 }
 
 export interface Settings { config: HubConfig; managed: Record<string, boolean> }
@@ -571,6 +583,11 @@ export interface ApiTokenCreated { token: string; item: ApiToken }
 export const useApiTokens = () => useQuery({ queryKey: ['api-tokens'], queryFn: () => api<{ items: ApiToken[] }>('GET', '/api/v1/api-tokens') });
 export const useUsers = () => useQuery({ queryKey: ['users'], queryFn: () => api<User[]>('GET', '/api/v1/users') });
 export const useStatusPages = () => useQuery({ queryKey: ['status-pages'], queryFn: () => api<StatusPage[]>('GET', '/api/v1/status-pages') });
+
+export const STATUS_RELAY_STATE_KEY = ['status-relay-state'];
+export const useStatusRelayState = (enabled = true) =>
+  useQuery({ enabled, queryKey: STATUS_RELAY_STATE_KEY, queryFn: () => api<StatusRelayState>('GET', '/api/v1/status-relay/state'), refetchInterval: 10_000 });
+export const testStatusRelay = () => api<StatusRelayState>('POST', '/api/v1/status-relay/test');
 
 /** useApiMutation runs a write and refreshes everything that may have changed. */
 export function useApiMutation<TBody, TOut = unknown>(method: string, path: (b: TBody) => string, body?: (b: TBody) => unknown) {

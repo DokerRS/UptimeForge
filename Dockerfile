@@ -17,7 +17,8 @@ ARG TARGETOS TARGETARCH
 ENV CGO_ENABLED=0
 RUN LDFLAGS="-s -w -X github.com/wh3r3ar3you/uptimeforge/internal/version.Version=${VERSION}" && \
     GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags "$LDFLAGS" -o /out/uptimeforge-hub ./cmd/uptimeforge-hub && \
-    GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags "$LDFLAGS" -o /out/uptimeforge-agent ./cmd/uptimeforge-agent
+    GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags "$LDFLAGS" -o /out/uptimeforge-agent ./cmd/uptimeforge-agent && \
+    GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags "$LDFLAGS" -o /out/uptimeforge-status ./cmd/uptimeforge-status
 
 # The agent binaries the hub image serves for installers and self-update. Not
 # per target platform: pinned to the build platform, and the same for the
@@ -85,3 +86,17 @@ USER uptimeforge
 VOLUME /state
 # The launcher runs the agent as its child and swaps in the hub's signed updates.
 ENTRYPOINT ["uptimeforge-agent", "launch"]
+
+# The status relay: a public host the hub pushes its status pages to, so the
+# hub itself stays unreachable (deploy/status-relay). Keeps the pages in
+# /data/status.json.
+FROM base AS status
+LABEL org.opencontainers.image.title="UptimeForge status relay" \
+      org.opencontainers.image.description="Serves UptimeForge status pages pushed by a hub that is not reachable from outside"
+COPY --from=build /out/uptimeforge-status /usr/local/bin/
+ENV UF_STATUS_DATA=/data/status.json UF_STATUS_LISTEN=:8080
+USER uptimeforge
+VOLUME /data
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s CMD wget -qO- "http://127.0.0.1:${UF_STATUS_LISTEN##*:}/healthz" || exit 1
+ENTRYPOINT ["uptimeforge-status"]

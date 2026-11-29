@@ -18,6 +18,16 @@ builds:
     goos: [linux]
     goarch: [amd64, arm64]
 
+  # The status relay: a public host the hub pushes its status pages to.
+  - id: status
+    main: ./cmd/uptimeforge-status
+    binary: uptimeforge-status
+    env: [CGO_ENABLED=0]
+    flags: [-trimpath]
+    ldflags: ["-s -w -X github.com/wh3r3ar3you/uptimeforge/internal/version.Version={{ .Version }}"]
+    goos: [linux]
+    goarch: [amd64, arm64]
+
   # Agents run anywhere a probe may live: servers, routers (Keenetic/OpenWrt), desktops.
   - id: agent
     main: ./cmd/uptimeforge-agent
@@ -52,6 +62,11 @@ archives:
   # archive per binary, so every platform holds the same set.
   - id: packaged-hub
     ids: [hub]
+    formats: [tar.gz]
+    name_template: "{{ .Binary }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files: [LICENSE, README.md, THIRD_PARTY_LICENSES.csv]
+  - id: packaged-status
+    ids: [status]
     formats: [tar.gz]
     name_template: "{{ .Binary }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
     files: [LICENSE, README.md, THIRD_PARTY_LICENSES.csv]
