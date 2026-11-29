@@ -147,6 +147,7 @@ func (h *Hub) assignmentFor(p *probe) proto.Assign {
 	a := proto.Assign{Probe: p.cfg.ID, Via: p.via, Concurrency: p.cfg.Concurrency, Checks: []checks.Spec{}}
 	if p.cfg.Checker() {
 		a.Metrics = new(bool) // a checker's host is not ours to watch
+		a.LocalIP = true      // its home network is what it is labelled by
 	}
 	for _, id := range h.checkOrder {
 		ch := h.checks[id]

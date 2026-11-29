@@ -63,7 +63,15 @@ export interface ProbeStatus {
   network?: NetworkView;
 }
 
-export interface NetworkView { ip?: string; country?: string; asn?: string; org?: string; isp?: string; at: string }
+export interface NetworkView {
+  ip?: string; country?: string; asn?: string; org?: string; isp?: string; at: string;
+  /** The address is what the agent reported (the hub saw a private one, or a domestic service's answer). */
+  reported?: boolean;
+  /** Where a checker's foreign traffic leaves from when its router sends it through a VPN. */
+  via?: NetworkView;
+  /** The home network the agent reported, unverified: shown, never used for labels. */
+  hint?: NetworkView;
+}
 
 export interface Spec {
   id: string; type: string; interval?: string; timeout?: string;
@@ -555,6 +563,12 @@ export const useRemnawaveUsers = (q: string, enabled = true) =>
   });
 export const useInvites = (enabled = true) =>
   useQuery({ enabled, queryKey: ['invites'], queryFn: () => api<{ invites: Invite[] | null }>('GET', '/api/v1/checkers/invites'), refetchInterval: 30_000 });
+export interface ApiToken {
+  id: string; name: string; points: 'checkers' | 'checkers+hub'; concurrent: number; per_hour: number;
+  secrets: boolean; created: string; last_used?: string;
+}
+export interface ApiTokenCreated { token: string; item: ApiToken }
+export const useApiTokens = () => useQuery({ queryKey: ['api-tokens'], queryFn: () => api<{ items: ApiToken[] }>('GET', '/api/v1/api-tokens') });
 export const useUsers = () => useQuery({ queryKey: ['users'], queryFn: () => api<User[]>('GET', '/api/v1/users') });
 export const useStatusPages = () => useQuery({ queryKey: ['status-pages'], queryFn: () => api<StatusPage[]>('GET', '/api/v1/status-pages') });
 

@@ -29,10 +29,14 @@ func userFrom(ctx context.Context) store.User {
 // minAdminToken is the shortest UF_ADMIN_TOKEN the hub starts with.
 const minAdminToken = 32
 
-// CheckAdminToken refuses an admin token short enough to guess.
+// CheckAdminToken refuses an admin token short enough to guess, and one in
+// the shape of an API token (uf_…), which is never taken for the admin.
 func CheckAdminToken(tok string) error {
 	if tok != "" && len(tok) < minAdminToken {
 		return fmt.Errorf("UF_ADMIN_TOKEN is %d characters, too short to be safe: use at least %d (openssl rand -hex 32)", len(tok), minAdminToken)
+	}
+	if strings.HasPrefix(tok, apiTokenPrefix) {
+		return fmt.Errorf("UF_ADMIN_TOKEN must not start with %q: that is how API tokens start (openssl rand -hex 32)", apiTokenPrefix)
 	}
 	return nil
 }
@@ -46,8 +50,15 @@ var (
 // authenticate resolves the admin bearer token (scripts) or the session
 // cookie. A request carrying a bearer token is judged by it alone; wrong
 // ones count per address, and past the limit even the right one waits.
+// An API token (uf_…) is never the admin token, whatever UF_ADMIN_TOKEN is
+// (the hub refuses to start with one in that shape), and it does not count
+// as a wrong one: a client pointed at the wrong route is no guess at the
+// admin token, and a misconfigured bot must not lock the admin out.
 func (s *Server) authenticate(r *http.Request) (store.User, error) {
 	if tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && tok != "" {
+		if strings.HasPrefix(tok, apiTokenPrefix) {
+			return store.User{}, errBadBearer
+		}
 		key := limitKey(s.clientIP(r))
 		if s.bearerLimit.blocked(key) {
 			return store.User{}, errThrottled

@@ -43,7 +43,14 @@ func checkXray(ctx context.Context, s *Spec, env *Env) Result {
 			return fail("config", fmt.Errorf("probe via: %w", err))
 		}
 	}
-	inst, err := xray.Start(target, via, "")
+	var inst *xray.Instance
+	var err error
+	if env.guard != nil {
+		// A public run: xray's own dials are judged like the checker's.
+		inst, err = xray.StartGuarded(target, env.guard.Allow)
+	} else {
+		inst, err = xray.Start(target, via, "")
+	}
 	if err != nil {
 		return fail("config", err)
 	}

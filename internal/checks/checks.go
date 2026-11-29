@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -209,6 +210,16 @@ type Env struct {
 	Seq int
 	// Escalated is set after a failed heavy run: keep running heavy until it passes.
 	Escalated bool
+	// Public marks a run for the public Checks API: it may connect to public
+	// addresses only (see publicdial.go).
+	Public bool
+	// Deny is what a public run on this probe must not reach beyond the
+	// machine's own interfaces, which are added at every run: the probe's
+	// public addresses as services and the hub see them, the operator's
+	// deny list (see InternalFor).
+	Deny []netip.Prefix
+
+	guard *dialGuard // set by Run on public runs
 }
 
 // Checker runs one check. It fills Status/Reason/Error and measurements; Run
@@ -302,6 +313,10 @@ func Run(ctx context.Context, s *Spec, env *Env) (r Result) {
 	if env.Dial == nil {
 		env.Dial = (&net.Dialer{}).DialContext
 	}
+	if env.Public {
+		e := *env // the caller's dialer stays as it was
+		env = &e
+	}
 	start := time.Now()
 	defer func() {
 		if p := recover(); p != nil {
@@ -321,11 +336,21 @@ func Run(ctx context.Context, s *Spec, env *Env) (r Result) {
 	if !ok {
 		return Result{Status: Down, Reason: "config", Error: "unknown check type " + s.Type}
 	}
+	if env.Public {
+		if r, ok := publicGate(s, env); !ok {
+			return r
+		}
+	}
 	if env.ViaErr != nil && !isLocal(s.Type) {
 		return Result{Status: Down, Reason: "via", Error: env.ViaErr.Error()}
 	}
 	r = c(ctx, s, env)
 	matchKeyword(s, &r)
+	if env.guard != nil && env.guard.refused.Load() {
+		// Whatever the checker made of it, the run tried to leave the
+		// public internet; what it measured on the way is dropped.
+		r = Result{Status: Down, Reason: "refused", Error: errNotPublicDial.Error(), LatencyMS: r.LatencyMS}
+	}
 	return r
 }
 

@@ -14,11 +14,14 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -609,5 +612,169 @@ func TestHelloPublicIP(t *testing.T) {
 		if hello.PublicIP != tc.want {
 			t.Errorf("urls %v: hello public ip = %q, want %q", tc.urls, hello.PublicIP, tc.want)
 		}
+	}
+}
+
+// publicRunOn sends a run to the agent and returns its answer.
+func publicRunOn(t *testing.T, a *Agent, spec checks.Spec, public bool) checks.Result {
+	t.Helper()
+	a.startRun(context.Background(), proto.Run{ID: "r", Spec: spec, Public: public})
+	select {
+	case msg := <-a.out:
+		var env proto.Envelope
+		var rr proto.RunResult
+		if json.Unmarshal(msg, &env) != nil || env.Type != proto.TypeRunResult || json.Unmarshal(env.Data, &rr) != nil {
+			t.Fatalf("not a run result: %s", msg)
+		}
+		return rr.Result
+	case <-time.After(15 * time.Second):
+		t.Fatal("no answer to the run")
+	}
+	return checks.Result{}
+}
+
+// countingListener accepts TCP connections on loopback and counts them.
+func countingListener(t *testing.T) (addr string, hits *atomic.Int32) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	hits = new(atomic.Int32)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			hits.Add(1)
+			c.Close()
+		}
+	}()
+	return ln.Addr().String(), hits
+}
+
+func runAgent(t *testing.T) *Agent {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	a := New(ctx, Config{MetricsInterval: -1}, slog.New(slog.DiscardHandler))
+	a.out = make(chan []byte, 64)
+	return a
+}
+
+// waitHits waits for the listener's accept goroutine to count a connection.
+func waitHits(t *testing.T, hits *atomic.Int32) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for hits.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// settle gives a connection that was wrongly made time to be counted before
+// a test asserts there was none.
+func settle() { time.Sleep(200 * time.Millisecond) }
+
+// A public run (the Checks API) may not reach the network around the
+// checker: a name that resolves to loopback when dialed is refused, and
+// nothing connects.
+func TestAgentRefusesPrivateDialOnPublicRun(t *testing.T) {
+	addr, hits := countingListener(t)
+	_, port, _ := net.SplitHostPort(addr)
+	a := runAgent(t)
+	res := publicRunOn(t, a, checks.Spec{ID: "p", Type: "tcp", TCP: &checks.TCPParams{Address: "localhost:" + port}}, true)
+	if res.Status != checks.Down || res.Reason != "refused" {
+		t.Fatalf("public run to loopback: %+v", res)
+	}
+	settle()
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("the public run connected %d times", n)
+	}
+}
+
+// The owner's own runs (the UI tools) still reach anything.
+func TestAgentPrivateDialOnAdminRun(t *testing.T) {
+	addr, hits := countingListener(t)
+	_, port, _ := net.SplitHostPort(addr)
+	a := runAgent(t)
+	res := publicRunOn(t, a, checks.Spec{ID: "p", Type: "tcp", TCP: &checks.TCPParams{Address: "localhost:" + port}}, false)
+	waitHits(t, hits)
+	if res.Status != checks.Up || hits.Load() == 0 {
+		t.Fatalf("admin run to loopback: %+v, %d connections", res, hits.Load())
+	}
+}
+
+// The hello says the agent enforces public runs, so the hub may send them.
+func TestHelloAdvertisesPublicDial(t *testing.T) {
+	hub := newUpdateHub(t, nil, "")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	a := New(ctx, Config{HubURL: hub.srv.URL, Token: "t", MetricsInterval: -1, StateDir: t.TempDir()}, slog.New(slog.DiscardHandler))
+	go a.Run(ctx)
+	select {
+	case hello := <-hub.hello:
+		if !slices.Contains(hello.Caps, proto.CapPublicDial) {
+			t.Fatalf("hello caps %v", hello.Caps)
+		}
+	case <-ctx.Done():
+		t.Fatal("no hello")
+	}
+}
+
+// A public run is held to what the hub sent (the deny list, the address the
+// hub sees the agent at) and to the agent's own public addresses, local and
+// global, as its "what is my address" services answered: a split checker's
+// VPN exit is the owner's node seen from inside the tunnel. A malformed
+// entry is skipped, not fatal. Admin runs are held to none of it.
+func TestAgentPublicRunDeny(t *testing.T) {
+	a := runAgent(t)
+	a.pub.mu.Lock()
+	a.pub.local, a.pub.global = []string{"95.24.1.2"}, []string{"185.1.1.1"}
+	a.pub.mu.Unlock()
+	run := func(addr string, deny []string) checks.Result {
+		t.Helper()
+		a.startRun(context.Background(), proto.Run{ID: "r", Public: true, Deny: deny,
+			Spec: checks.Spec{ID: "p", Type: "tcp", Timeout: checks.Duration(2 * time.Second), TCP: &checks.TCPParams{Address: addr}}})
+		select {
+		case msg := <-a.out:
+			var env proto.Envelope
+			var rr proto.RunResult
+			if json.Unmarshal(msg, &env) != nil || json.Unmarshal(env.Data, &rr) != nil {
+				t.Fatalf("not a run result: %s", msg)
+			}
+			return rr.Result
+		case <-time.After(15 * time.Second):
+			t.Fatal("no answer to the run")
+		}
+		return checks.Result{}
+	}
+	for _, tc := range []struct {
+		addr string
+		deny []string
+	}{
+		{"185.71.65.9:443", []string{"bogus", "185.71.64.0/22"}},
+		{"46.4.4.4:22", []string{"46.4.4.4/32"}},
+		{"95.24.1.2:22", nil},
+		{"185.1.1.1:443", nil},
+	} {
+		if res := run(tc.addr, tc.deny); res.Status != checks.Down || res.Reason != "refused" {
+			t.Errorf("public run to %s with deny %v: %+v", tc.addr, tc.deny, res)
+		}
+	}
+}
+
+// publicDeny is what the agent adds to the hub's list.
+func TestAgentPublicDenyList(t *testing.T) {
+	a := runAgent(t)
+	a.pub.mu.Lock()
+	a.pub.local, a.pub.global = []string{"95.24.1.2"}, []string{"2a01:4f8::1", "185.1.1.1"}
+	a.pub.mu.Unlock()
+	got := a.publicDeny([]string{"185.71.64.0/22", "nope", "10.0.0.0/8"})
+	want := []netip.Prefix{netip.MustParsePrefix("185.71.64.0/22"), netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("95.24.1.2/32"), netip.MustParsePrefix("2a01:4f8::1/128"), netip.MustParsePrefix("185.1.1.1/32")}
+	if !slices.Equal(got, want) {
+		t.Fatalf("deny %v, want %v", got, want)
 	}
 }

@@ -11,6 +11,7 @@ import (
 
 	"github.com/wh3r3ar3you/uptimeforge/internal/geoip"
 	"github.com/wh3r3ar3you/uptimeforge/internal/hub"
+	"github.com/wh3r3ar3you/uptimeforge/internal/proto"
 	"github.com/wh3r3ar3you/uptimeforge/internal/store"
 	"github.com/wh3r3ar3you/uptimeforge/internal/xray"
 )
@@ -53,7 +54,7 @@ func (a *App) keepGeo(ctx context.Context, wait func(context.Context, time.Durat
 			return
 		}
 		for id, ip := range a.Hub.UnknownNetworks() {
-			a.agentAddr(id, ip)
+			a.agentAddr(id, ip, a.Hub.PublicIPs(id))
 		}
 		next := geoRefresh
 		if err != nil {
@@ -100,31 +101,100 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 // path, hands the result to the hub and saves the labels a checker got from
 // it with the probe, so they are there after a restart. Without a database
 // (or for a private address) the hub still learns the address.
-func (a *App) agentAddr(probeID string, ip netip.Addr) {
+func (a *App) agentAddr(probeID string, ip netip.Addr, others []proto.PublicIP) {
 	a.mu.Lock()
 	parent := a.ctx
 	a.mu.Unlock()
 	if parent == nil {
 		parent = context.Background()
 	}
-	if ip.IsGlobalUnicast() && !ip.IsPrivate() {
+	if publicAddr(ip) || reportedAddr(others, proto.PublicIPLocal).IsValid() {
 		a.wantGeo()
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(parent, networkLookupTimeout)
-		defer cancel()
-		n, err := a.geo.Network(ctx, ip)
+	go a.lookupAgent(parent, probeID, ip, others)
+}
+
+// lookupAgent is agentAddr's lookup. A checker that reported a domestic
+// answer goes to SetSplitNetwork, which decides what its labels follow; its
+// via is the global answer on another network than the domestic one, the
+// one the hub sees it connect from first.
+func (a *App) lookupAgent(parent context.Context, probeID string, ip netip.Addr, others []proto.PublicIP) {
+	ctx, cancel := context.WithTimeout(parent, networkLookupTimeout)
+	defer cancel()
+	look := func(addr netip.Addr) geoip.Network {
+		n, err := a.geo.Network(ctx, addr)
 		if err != nil {
-			if ip.IsGlobalUnicast() && !ip.IsPrivate() {
+			if publicAddr(addr) {
 				a.Log.Warn("agent network lookup failed", "probe", probeID, "err", err)
 			}
-			n = geoip.Network{IP: ip}
+			return geoip.Network{IP: addr}
 		}
-		a.Hub.SetNetwork(probeID, n)
-		if err := a.saveNetworkLabels(ctx, probeID); err != nil && parent.Err() == nil {
-			a.Log.Warn("save the labels of an agent's network", "probe", probeID, "err", err)
+		return n
+	}
+	seen := look(ip)
+	local := reportedAddr(others, proto.PublicIPLocal)
+	if local.IsValid() && a.isChecker(probeID) {
+		ln := look(local)
+		var via geoip.Network
+		globals := reportedAddrs(others, proto.PublicIPGlobal)
+		if len(globals) == 0 {
+			globals = []netip.Addr{ip} // only the address the hub sees
 		}
-	}()
+		for _, g := range globals {
+			gn := seen
+			if g != ip {
+				gn = look(g)
+			}
+			if hub.TwoNetworks(ln, gn) && (!via.IP.IsValid() || g == ip) {
+				via = gn
+			}
+		}
+		a.Hub.SetSplitNetwork(probeID, seen, ln, via)
+	} else {
+		a.Hub.SetNetwork(probeID, seen)
+	}
+	if err := a.saveNetworkLabels(ctx, probeID); err != nil && parent.Err() == nil {
+		a.Log.Warn("save the labels of an agent's network", "probe", probeID, "err", err)
+	}
+}
+
+// reportedAddrs is the distinct public addresses of group among an agent's
+// answers, in order.
+func reportedAddrs(others []proto.PublicIP, group string) []netip.Addr {
+	var out []netip.Addr
+	for _, r := range others {
+		if a, err := netip.ParseAddr(r.IP); err == nil && r.Group == group && publicAddr(a.Unmap()) && !slices.Contains(out, a.Unmap()) {
+			out = append(out, a.Unmap())
+		}
+	}
+	return out
+}
+
+// reportedAddr is the first public address of group among an agent's
+// answers, or the zero Addr.
+func reportedAddr(others []proto.PublicIP, group string) netip.Addr {
+	if as := reportedAddrs(others, group); len(as) > 0 {
+		return as[0]
+	}
+	return netip.Addr{}
+}
+
+// publicAddr is an address worth looking up: not private, loopback or
+// link-local.
+func publicAddr(ip netip.Addr) bool {
+	return ip.IsGlobalUnicast() && !ip.IsPrivate()
+}
+
+// isChecker says the probe is a checker: only checkers report domestic
+// answers that matter (our servers are matched to panel nodes by the address
+// they connect from).
+func (a *App) isChecker(probeID string) bool {
+	for _, p := range a.Hub.Config().Probes {
+		if p.ID == probeID {
+			return p.Checker()
+		}
+	}
+	return false
 }
 
 // saveNetworkLabels copies the network labels the hub gave a checker into its

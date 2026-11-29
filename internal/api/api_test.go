@@ -837,7 +837,7 @@ func TestAgentClientIPBehindProxy(t *testing.T) {
 			}
 			defer a.Store.Close()
 			got := make(chan string, 1)
-			a.Hub.OnAgentAddr = func(probe string, ip netip.Addr) { got <- probe + " " + ip.String() }
+			a.Hub.OnAgentAddr = func(probe string, ip netip.Addr, _ []proto.PublicIP) { got <- probe + " " + ip.String() }
 			token, err := a.SaveProbe(context.Background(), hub.ProbeConfig{ID: "home", Role: hub.RoleChecker}, true)
 			if err != nil {
 				t.Fatal(err)
@@ -896,6 +896,31 @@ func TestViewerDoesNotSeeAgentIP(t *testing.T) {
 	}
 	if n, _ := network(admin, "/api/v1/overview"); n == nil || n.IP != "203.0.113.7" {
 		t.Errorf("admin overview: network %+v", n)
+	}
+
+	// A checker that routes abroad: its VPN exit's address and the home
+	// address it reported are hidden too (untrusted: the home is a hint;
+	// trusted: the exit is via).
+	rtk := geoip.Network{IP: netip.MustParseAddr("192.0.2.70"), Country: "ru", ASN: "as12389", Org: "Rostelecom"}
+	h2 := geoip.Network{IP: netip.MustParseAddr("198.51.100.9"), Country: "es", ASN: "as215540", Org: "H2nexus"}
+	for _, trusted := range []bool{false, true} {
+		if code := admin.do("PUT", "/api/v1/probes/home", map[string]any{"id": "home", "role": "checker", "trusted": trusted}, nil); code != 200 {
+			t.Fatalf("trusted=%v: %d", trusted, code)
+		}
+		a.Hub.SetSplitNetwork("home", h2, rtk, h2)
+		for _, path := range []string{"/api/v1/overview", "/api/v1/probes", "/api/v1/checks"} {
+			n, raw := network(viewer, path)
+			if n == nil || !trusted && n.Hint == nil || trusted && n.Via == nil {
+				t.Errorf("viewer %s trusted=%v: network %+v", path, trusted, n)
+			}
+			if strings.Contains(raw, "198.51.100.9") || strings.Contains(raw, "192.0.2.70") {
+				t.Errorf("viewer reads an address of the split agent from %s (trusted=%v)", path, trusted)
+			}
+		}
+		n, _ := network(admin, "/api/v1/probes")
+		if n == nil || !trusted && (n.Hint == nil || n.Hint.IP != "192.0.2.70") || trusted && (n.Via == nil || n.Via.IP != "198.51.100.9") {
+			t.Errorf("admin probes trusted=%v: network %+v", trusted, n)
+		}
 	}
 }
 

@@ -3292,6 +3292,342 @@ func TestNetworkLabelsKeptAcrossApply(t *testing.T) {
 	}
 }
 
+// rtkNet and h2Net are one checker's two faces: its home ISP, as a domestic
+// service sees it, and the VPN exit its router sends foreign traffic through.
+func rtkNet() geoip.Network {
+	return geoip.Network{IP: netip.MustParseAddr("203.0.113.7"), Country: "ru", ASN: "as12389", Org: "Rostelecom"}
+}
+
+func h2Net() geoip.Network {
+	return geoip.Network{IP: netip.MustParseAddr("198.51.100.9"), Country: "es", ASN: "as215540", Org: "H2nexus"}
+}
+
+// splitConnected is a checker connected from the VPN exit that reported both
+// addresses, as attach leaves it before the lookup.
+func splitConnected(h *Hub, id string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	p := h.probes[id]
+	p.online, p.addr = true, h2Net().IP
+	p.network = &NetworkView{IP: p.addr.String(), At: time.Now()}
+	p.hello.PublicIPs = []proto.PublicIP{{IP: "203.0.113.7", Group: proto.PublicIPLocal}, {IP: "198.51.100.9", Group: proto.PublicIPGlobal}}
+}
+
+func probeLabels(h *Hub, id string) map[string]string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return maps.Clone(h.probes[id].cfg.Labels)
+}
+
+func probeView(h *Hub, id string) *NetworkView {
+	for _, p := range h.Snapshot().Probes {
+		if p.ID == id {
+			return p.Network
+		}
+	}
+	return nil
+}
+
+// A trusted checker whose router sends foreign traffic through a VPN is
+// labelled by its home network, which is what the country's sites see; the
+// foreign exit is shown as via. It is reassigned like any checker whose
+// labels change.
+func TestSplitNetworkLabelsByLocal(t *testing.T) {
+	h := checkerHub(t, true, tcpCheck("rt", "isp=rostelecom"), tcpCheck("spain", "country=es"))
+	splitConnected(h, "chk")
+	h.SetSplitNetwork("chk", h2Net(), rtkNet(), h2Net())
+
+	if l := probeLabels(h, "chk"); l["country"] != "ru" || l["asn"] != "as12389" || l["isp"] != "rostelecom" {
+		t.Fatalf("labels %v, want the home network's", l)
+	}
+	if got := assignedIDs(h, "chk"); !slices.Equal(got, []string{"rt"}) {
+		t.Fatalf("assigned %v, want [rt]", got)
+	}
+	n := probeView(h, "chk")
+	if n == nil || n.IP != "203.0.113.7" || n.Country != "ru" || n.ISP != "rostelecom" || !n.Reported || n.Hint != nil {
+		t.Fatalf("network view %+v", n)
+	}
+	if v := n.Via; v == nil || v.IP != "198.51.100.9" || v.Country != "es" || v.ASN != "as215540" || v.ISP != "h2nexus" || v.Reported || v.Via != nil {
+		t.Fatalf("via %+v", n.Via)
+	}
+
+	// A lookup for addresses the agent no longer reports is ignored.
+	h.mu.Lock()
+	h.probes["chk"].hello.PublicIPs = []proto.PublicIP{{IP: "198.51.100.9", Group: proto.PublicIPGlobal}}
+	h.mu.Unlock()
+	other := geoip.Network{IP: netip.MustParseAddr("192.0.2.80"), Country: "kz", ASN: "as9198", Org: "Kazakhtelecom"}
+	h.SetSplitNetwork("chk", h2Net(), other, h2Net())
+	if l := probeLabels(h, "chk"); l["country"] != "ru" {
+		t.Fatalf("a split with an address the agent never reported relabelled it: %v", l)
+	}
+}
+
+// Labels follow the domestic answer alone: what the global services say may
+// change via, never the labels. A dual-stack line whose IPv6 goes direct
+// answers the global services from home one time and from the VPN the next
+// (Happy Eyeballs): the checker keeps its labels and what it measured.
+func TestSplitViaFlapKeepsLabels(t *testing.T) {
+	h := checkerHub(t, true, tcpCheck("rt", "isp=rostelecom"))
+	splitConnected(h, "chk")
+	h.SetSplitNetwork("chk", h2Net(), rtkNet(), h2Net())
+	h.mu.Lock()
+	h.probes["chk"].online, h.probes["chk"].since = true, time.Now().Add(-time.Hour)
+	h.mu.Unlock()
+	h.Ingest("chk", []checks.Result{res("rt", true)})
+	home6 := geoip.Network{IP: netip.MustParseAddr("2001:db8::7"), Country: "ru", ASN: "as12389", Org: "Rostelecom"}
+	for i, via := range []geoip.Network{{}, h2Net(), {}, h2Net()} {
+		seen := home6
+		if via.IP.IsValid() {
+			seen = h2Net()
+		}
+		h.mu.Lock()
+		p := h.probes["chk"]
+		p.addr = seen.IP
+		p.hello.PublicIPs = []proto.PublicIP{{IP: "203.0.113.7", Group: proto.PublicIPLocal},
+			{IP: "2001:db8::7", Group: proto.PublicIPGlobal}, {IP: "198.51.100.9", Group: proto.PublicIPGlobal}}
+		h.mu.Unlock()
+		h.SetSplitNetwork("chk", seen, rtkNet(), via)
+		if l := probeLabels(h, "chk"); l["country"] != "ru" || l["isp"] != "rostelecom" {
+			t.Fatalf("round %d relabelled: %v", i, l)
+		}
+		if n := probeView(h, "chk"); (n.Via != nil) != via.IP.IsValid() {
+			t.Fatalf("round %d: via %+v", i, n.Via)
+		}
+		h.mu.Lock()
+		_, kept := h.checks["rt"].state["chk"]
+		h.mu.Unlock()
+		if !kept {
+			t.Fatalf("round %d dropped what the checker measured", i)
+		}
+	}
+}
+
+// A trusted checker's verified home network sticks: a later report without
+// a domestic answer (its domestic service failed after a restart) or one the
+// hub cannot tie to the connection keeps the home labels and what the
+// checker measured; only the view (via) follows the address the hub sees.
+// Untrusting the checker ends it.
+func TestVerifiedHomeSticks(t *testing.T) {
+	h := checkerHub(t, true, tcpCheck("rt", "isp=rostelecom"))
+	splitConnected(h, "chk")
+	h.SetSplitNetwork("chk", h2Net(), rtkNet(), h2Net())
+	h.mu.Lock()
+	h.probes["chk"].online, h.probes["chk"].since = true, time.Now().Add(-time.Hour)
+	h.mu.Unlock()
+	h.Ingest("chk", []checks.Result{res("rt", true)})
+	kept := func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		_, ok := h.checks["rt"].state["chk"]
+		return ok
+	}
+
+	// Reconnected from elsewhere, the hello without a domestic answer.
+	kz := geoip.Network{IP: netip.MustParseAddr("192.0.2.80"), Country: "kz", ASN: "as9198", Org: "Kazakhtelecom"}
+	h.mu.Lock()
+	p := h.probes["chk"]
+	p.addr, p.network = kz.IP, &NetworkView{IP: kz.IP.String(), At: time.Now()} // as attach leaves it
+	p.hello.PublicIPs = []proto.PublicIP{{IP: "192.0.2.80", Group: proto.PublicIPGlobal}}
+	h.mu.Unlock()
+	h.SetNetwork("chk", kz)
+	if l := probeLabels(h, "chk"); l["country"] != "ru" || l["isp"] != "rostelecom" || !kept() {
+		t.Fatalf("a report without a domestic answer relabelled the checker: %v kept=%v", l, kept())
+	}
+	if n := probeView(h, "chk"); n == nil || n.Country != "ru" || n.Via == nil || n.Via.Country != "kz" {
+		t.Fatalf("view %+v", n)
+	}
+
+	// An untied report (its global answer is not where the hub sees it
+	// connect from) keeps the home too, and shows its domestic answer.
+	beeline := geoip.Network{IP: netip.MustParseAddr("192.0.2.90"), Country: "ru", ASN: "as3216", Org: "Beeline"}
+	h.mu.Lock()
+	p.hello.PublicIPs = []proto.PublicIP{{IP: "192.0.2.90", Group: proto.PublicIPLocal}, {IP: "198.51.100.9", Group: proto.PublicIPGlobal}}
+	h.mu.Unlock()
+	h.SetSplitNetwork("chk", kz, beeline, h2Net())
+	if l := probeLabels(h, "chk"); l["country"] != "ru" || l["isp"] != "rostelecom" || !kept() {
+		t.Fatalf("an untied report relabelled the checker: %v", l)
+	}
+	if n := probeView(h, "chk"); n == nil || n.ISP != "rostelecom" || n.Hint == nil || n.Hint.ISP != "beeline" {
+		t.Fatalf("view after an untied report %+v", n)
+	}
+
+	// No longer trusted: labelled by what the hub sees again.
+	h.mu.Lock()
+	cfg := h.cfg.Clone()
+	h.mu.Unlock()
+	cfg.Probes[0].Trusted = false
+	if err := h.Apply(cfg); err != nil {
+		t.Fatal(err)
+	}
+	h.SetNetwork("chk", kz)
+	if l := probeLabels(h, "chk"); l["country"] != "kz" {
+		t.Fatalf("an untrusted checker kept a home it cannot prove: %v", l)
+	}
+}
+
+// A volunteer reports its domestic answer itself: an untrusted checker could
+// pick its own labels by lying. Its home network is only shown as a hint;
+// the labels come from where the hub sees it, and nothing is reassigned.
+func TestUntrustedSplitIsAHint(t *testing.T) {
+	h := checkerHub(t, false, tcpCheck("rt", "isp=rostelecom"))
+	splitConnected(h, "chk")
+	h.SetSplitNetwork("chk", h2Net(), rtkNet(), h2Net())
+	if l := probeLabels(h, "chk"); l["country"] != "es" || l["isp"] != "h2nexus" {
+		t.Fatalf("labels %v, want the network the hub sees", l)
+	}
+	if got := assignedIDs(h, "chk"); len(got) != 0 {
+		t.Fatalf("assigned %v by a network the agent claims", got)
+	}
+	n := probeView(h, "chk")
+	if n == nil || n.Country != "es" || n.Via != nil || n.Hint == nil || n.Hint.Country != "ru" || n.Hint.ISP != "rostelecom" || !n.Hint.Reported {
+		t.Fatalf("network %+v", n)
+	}
+}
+
+// Even a trusted checker is relabelled only when the hub can tie its report
+// to the connection: one of its global answers is the public address the hub
+// sees it connect from.
+func TestTrustedSplitNeedsMatchingAddress(t *testing.T) {
+	h := checkerHub(t, true)
+	splitConnected(h, "chk")
+	seen := geoip.Network{IP: netip.MustParseAddr("192.0.2.80"), Country: "kz", ASN: "as9198", Org: "Kazakhtelecom"}
+	h.mu.Lock()
+	h.probes["chk"].addr = seen.IP // the connection comes from elsewhere
+	h.mu.Unlock()
+	h.SetSplitNetwork("chk", seen, rtkNet(), h2Net())
+	if l := probeLabels(h, "chk"); l["country"] != "kz" {
+		t.Fatalf("labels %v, want the connection's network", l)
+	}
+	if n := probeView(h, "chk"); n.Hint == nil || n.Hint.Country != "ru" || n.Via != nil {
+		t.Fatalf("network %+v", n)
+	}
+
+	// Behind NAT the hub sees no public address: nothing to tie to, the
+	// trusted report stands.
+	h.mu.Lock()
+	h.probes["chk"].addr, h.probes["chk"].addrClaimed = h2Net().IP, true
+	h.mu.Unlock()
+	h.SetSplitNetwork("chk", h2Net(), rtkNet(), h2Net())
+	if l := probeLabels(h, "chk"); l["country"] != "ru" {
+		t.Fatalf("behind NAT: labels %v", l)
+	}
+}
+
+// A label the admin set by hand stays whatever the split says.
+func TestLockedLabelsWinOverSplit(t *testing.T) {
+	cfg := &Config{DataDir: t.TempDir(), Baseline: []checks.Spec{},
+		Probes: []ProbeConfig{{ID: "chk", Token: "token-chk-0123456789", Role: RoleChecker, Trusted: true,
+			Labels: map[string]string{"country": "ge", "isp": "magti"}, LabelsLocked: []string{"country", "isp"}}}}
+	h, err := New(cfg, quietLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	splitConnected(h, "chk")
+	h.SetSplitNetwork("chk", h2Net(), rtkNet(), h2Net())
+	if l := probeLabels(h, "chk"); l["country"] != "ge" || l["isp"] != "magti" || l["asn"] != "as12389" {
+		t.Fatalf("labels %v: locked ones must stay, the rest from the home network", l)
+	}
+	if n := probeView(h, "chk"); n.Via == nil || n.Via.Country != "es" {
+		t.Fatalf("via %+v", n.Via)
+	}
+}
+
+// Our own servers are matched to panel nodes by the address they connect
+// from: they are never split, nor given a hint, nor asked for domestic
+// answers.
+func TestServerAgentNotSplit(t *testing.T) {
+	h := checkerHub(t, true)
+	splitConnected(h, "srv")
+	h.SetSplitNetwork("srv", h2Net(), rtkNet(), h2Net())
+	n := probeView(h, "srv")
+	if l := probeLabels(h, "srv"); n == nil || n.Via != nil || n.Hint != nil || n.IP != "198.51.100.9" || n.Country != "es" || l["country"] != "" {
+		t.Fatalf("server agent split: %+v %v", n, l)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.assignmentFor(h.probes["chk"]).LocalIP || h.assignmentFor(h.probes["srv"]).LocalIP {
+		t.Fatal("only checkers are asked for their domestic answers")
+	}
+}
+
+// The public API shows a checker's foreign exit, but not its address.
+func TestLocationsCarryVia(t *testing.T) {
+	h := locHub(t)
+	connectFake(h, "chk-vasya")
+	splitConnected(h, "chk-vasya")
+	h.SetSplitNetwork("chk-vasya", h2Net(), rtkNet(), h2Net())
+	var got *Location
+	for _, l := range h.Locations([]byte("0123456789abcdef0123456789abcdef"), false) {
+		if l.Country == "ru" && l.ASN == "as12389" && l.Secrets {
+			got = &l
+		}
+	}
+	if got == nil {
+		t.Fatal("the split checker is not listed by its home network")
+	}
+	if v := got.Via; v == nil || v.Country != "es" || v.ASN != "as215540" || v.ISP != "h2nexus" || v.IP != "" || v.Reported {
+		t.Fatalf("location via %+v", got.Via)
+	}
+	b, _ := json.Marshal(got)
+	if strings.Contains(string(b), "198.51.100.9") || strings.Contains(string(b), "203.0.113.7") {
+		t.Fatalf("location gives away an address: %s", b)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.probes["chk-vasya"].network.Via.IP == "" {
+		t.Fatal("Locations cleared the hub's own view")
+	}
+}
+
+// An agent that learns it is a checker sends its domestic answers after the
+// hello: the hub keeps at most MaxPublicIPs of them (as from a hello) and
+// looks the agent up again. Answers over an older connection are ignored.
+func TestPublicAddrsMessage(t *testing.T) {
+	h := checkerHub(t, true)
+	type call struct {
+		ip     netip.Addr
+		others []proto.PublicIP
+	}
+	got := make(chan call, 4)
+	h.OnAgentAddr = func(id string, ip netip.Addr, others []proto.PublicIP) { got <- call{ip, others} }
+	ac := &agentConn{assign: make(chan []byte, 1), out: make(chan []byte, 16)}
+	h.mu.Lock()
+	p := h.probes["chk"]
+	p.conn, p.addr = ac, h2Net().IP
+	h.mu.Unlock()
+	var many []proto.PublicIP
+	for i := range 12 {
+		many = append(many, proto.PublicIP{IP: fmt.Sprintf("192.0.2.%d", i+1), Group: proto.PublicIPLocal})
+	}
+	h.publicAddrs("chk", ac, many)
+	select {
+	case c := <-got:
+		if c.ip != h2Net().IP || len(c.others) != proto.MaxPublicIPs || c.others[0].IP != "192.0.2.1" {
+			t.Fatalf("lookup %v %+v", c.ip, c.others)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no lookup after public_addrs")
+	}
+	if n := len(h.PublicIPs("chk")); n != proto.MaxPublicIPs {
+		t.Fatalf("kept %d answers", n)
+	}
+	h.publicAddrs("chk", ac, many[:1]) // a second message on one connection
+	select {
+	case c := <-got:
+		t.Fatalf("a second public_addrs on one connection was looked up: %+v", c)
+	case <-time.After(100 * time.Millisecond):
+	}
+	h.publicAddrs("chk", &agentConn{}, many[:1]) // an older connection
+	select {
+	case c := <-got:
+		t.Fatalf("a stale connection's answers were looked up: %+v", c)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if len(capPublicIPs(many)) != proto.MaxPublicIPs || len(capPublicIPs(many[:3])) != 3 {
+		t.Fatal("capPublicIPs")
+	}
+}
+
 // "Check this config from there" may pick any checker, but a config with a
 // secret is not handed to one nobody vouched for: the answer says why, and
 // the agent sees nothing. A trusted checker, or a check without secrets,
@@ -5225,7 +5561,8 @@ func TestAgentPublicAddress(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRollRig(t, rolloutCfg(t, 1, nil))
 			got := make(chan netip.Addr, 1)
-			r.h.OnAgentAddr = func(id string, ip netip.Addr) { got <- ip }
+			others := make(chan []proto.PublicIP, 1)
+			r.h.OnAgentAddr = func(id string, ip netip.Addr, o []proto.PublicIP) { got <- ip; others <- o }
 			var hd http.Handler = r.h.Handler()
 			if tc.conn.IsValid() {
 				inner := hd
@@ -5243,7 +5580,8 @@ func TestAgentPublicAddress(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer c.CloseNow()
-			hello, _ := proto.Encode(proto.TypeHello, proto.Hello{Proto: proto.Version, Version: "0.2.0", PublicIP: tc.reported})
+			reported := []proto.PublicIP{{IP: "192.0.2.80", Group: proto.PublicIPLocal}}
+			hello, _ := proto.Encode(proto.TypeHello, proto.Hello{Proto: proto.Version, Version: "0.2.0", PublicIP: tc.reported, PublicIPs: reported})
 			if err := c.Write(ctx, websocket.MessageText, hello); err != nil {
 				t.Fatal(err)
 			}
@@ -5251,6 +5589,9 @@ func TestAgentPublicAddress(t *testing.T) {
 			case ip := <-got:
 				if ip != tc.want {
 					t.Fatalf("looked up %v, want %v", ip, tc.want)
+				}
+				if o := <-others; !slices.Equal(o, reported) {
+					t.Fatalf("every reported answer goes to the lookup: %+v", o)
 				}
 			case <-time.After(5 * time.Second):
 				t.Fatal("the hub never looked the agent's address up")
@@ -5308,5 +5649,521 @@ func TestRemnawaveTrialsValidation(t *testing.T) {
 	err := base(&trials.Rule{Interval: checks.Duration(30 * time.Second)}).normalize()
 	if err == nil || !strings.Contains(err.Error(), "remnawave.trials.interval") {
 		t.Fatalf("interval 30s: %v", err)
+	}
+}
+
+// locHub has every kind of probe a location list must tell apart: the hub's
+// own, a server of ours, a proxy probe, and three checkers (one trusted and
+// connected, one untrusted and connected, one offline).
+func locHub(t *testing.T) *Hub {
+	t.Helper()
+	cfg := &Config{DataDir: t.TempDir(), Baseline: []checks.Spec{},
+		Probes: []ProbeConfig{
+			{ID: "hub-own", Name: "Hub Itself", Local: true, Labels: map[string]string{"country": "nl", "asn": "as60781", "isp": "leaseweb"}},
+			{ID: "srv-secret", Name: "Secret Server", Token: "token-srv-0123456789", Probing: true, Labels: map[string]string{"country": "de"}},
+			{ID: "px-proxy", Name: "Proxy Point", Via: "socks5://127.0.0.1:1080", Labels: map[string]string{"country": "fi"}},
+			{ID: "chk-vasya", Name: "Vasya Home", Token: "token-chk-0123456789", Role: RoleChecker, Trusted: true,
+				Labels: map[string]string{"country": "ru", "asn": "as12389", "isp": "rostelecom", "region": "Москва"}},
+			{ID: "chk-petya", Name: "Petya Flat", Token: "token-pet-0123456789", Role: RoleChecker,
+				Labels: map[string]string{"country": "ru", "asn": "as8359", "isp": "mts"}},
+			{ID: "chk-anna", Name: "Anna Dacha", Token: "token-ann-0123456789", Role: RoleChecker,
+				Labels: map[string]string{"country": "kz", "asn": "as9198", "isp": "kazakhtelecom"}},
+		}}
+	h, err := New(cfg, quietLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+// connectFake gives a probe a fake agent connection, of an agent that
+// enforces public runs, and returns what the hub sends to it.
+func connectFake(h *Hub, id string) chan []byte {
+	return connectFakeHello(h, id, proto.Hello{Proto: proto.Version, Caps: []string{proto.CapPublicDial}})
+}
+
+func connectFakeHello(h *Hub, id string, hello proto.Hello) chan []byte {
+	out := make(chan []byte, 16)
+	h.mu.Lock()
+	h.probes[id].conn = &agentConn{assign: make(chan []byte, 1), out: out}
+	h.probes[id].hello = hello
+	h.mu.Unlock()
+	return out
+}
+
+// answerRun plays the agent: it takes the run request the hub sent and
+// answers it with status.
+func answerRun(t *testing.T, h *Hub, out chan []byte, status checks.Status) {
+	t.Helper()
+	var msg []byte
+	select {
+	case msg = <-out:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no run request reached the agent")
+	}
+	var env proto.Envelope
+	var run proto.Run
+	if err := json.Unmarshal(msg, &env); err != nil || env.Type != proto.TypeRun {
+		t.Fatalf("not a run request: %s (%v)", msg, err)
+	}
+	if err := json.Unmarshal(env.Data, &run); err != nil {
+		t.Fatal(err)
+	}
+	h.runResult(proto.RunResult{ID: run.ID, Result: checks.Result{CheckID: run.Spec.ID, Status: status, At: time.Now()}})
+}
+
+// The public API lists check points without telling whose they are: only
+// checkers (and the hub when asked), never our servers or proxy probes, and
+// no probe id or name in what goes out.
+func TestLocationsHideServersAndNames(t *testing.T) {
+	h := locHub(t)
+	connectFake(h, "chk-vasya")
+	connectFake(h, "chk-petya")
+	connectFake(h, "srv-secret")
+	key := []byte("0123456789abcdef0123456789abcdef")
+
+	locs := h.Locations(key, false)
+	type row struct {
+		kind, country, asn, isp, region string
+		secrets, online                 bool
+	}
+	var got []row
+	for _, l := range locs {
+		got = append(got, row{l.Kind, l.Country, l.ASN, l.ISP, l.Region, l.Secrets, l.Online})
+		if !strings.HasPrefix(l.ID, "p_") || len(l.ID) != 18 {
+			t.Fatalf("location id %q: want p_ and 16 characters", l.ID)
+		}
+		if l.Via != nil {
+			t.Fatalf("no checker here routes abroad: %+v", l.Via)
+		}
+	}
+	want := []row{
+		{"checker", "kz", "as9198", "kazakhtelecom", "", false, false},
+		{"checker", "ru", "as8359", "mts", "", false, true},
+		{"checker", "ru", "as12389", "rostelecom", "Москва", true, true},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("checkers only, by country and isp:\n got %+v\nwant %+v", got, want)
+	}
+
+	all := h.Locations(key, true)
+	if len(all) != 4 {
+		t.Fatalf("with the hub: %d locations, want 4: %+v", len(all), all)
+	}
+	var hub *Location
+	for i := range all {
+		if all[i].Kind == "hub" {
+			hub = &all[i]
+		}
+	}
+	if hub == nil || hub.Country != "nl" || hub.ISP != "leaseweb" || !hub.Secrets {
+		t.Fatalf("the hub's own point: %+v", hub)
+	}
+	if all[0].Country != "kz" || all[1].Country != "nl" {
+		t.Fatalf("the hub sorts with the rest by country: %+v", all)
+	}
+
+	b, err := json.Marshal(all)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"hub-own", "Hub Itself", "srv-secret", "Secret Server", "px-proxy", "Proxy Point",
+		"chk-vasya", "Vasya", "chk-petya", "Petya", "chk-anna", "Anna", `"probe"`, `"name"`, `"via"`} {
+		if strings.Contains(string(b), secret) {
+			t.Fatalf("locations JSON gives away %q: %s", secret, b)
+		}
+	}
+
+	// Ids resolve back to the probe, but only for points that are listed.
+	for _, l := range all {
+		if p, ok := h.ProbeOfLocation(key, l.ID); !ok || p == "" {
+			t.Fatalf("listed location %s does not resolve", l.ID)
+		}
+	}
+	if p, ok := h.ProbeOfLocation(key, locationID(key, "chk-vasya")); !ok || p != "chk-vasya" {
+		t.Fatalf("checker resolves to %q %v", p, ok)
+	}
+	if p, ok := h.ProbeOfLocation(key, locationID(key, "hub-own")); !ok || p != "hub-own" {
+		t.Fatalf("hub resolves to %q %v", p, ok)
+	}
+	for _, id := range []string{locationID(key, "srv-secret"), locationID(key, "px-proxy"), "p_nonexistent0000", "", "chk-vasya"} {
+		if p, ok := h.ProbeOfLocation(key, id); ok {
+			t.Fatalf("unlisted id %q resolved to %q", id, p)
+		}
+	}
+}
+
+// A location id is the same as long as the key is, and another key gives
+// another id: a client can keep ids, and they tell nothing about the probe.
+func TestLocationIDsStable(t *testing.T) {
+	h := locHub(t)
+	keyA := []byte("0123456789abcdef0123456789abcdef")
+	keyB := []byte("fedcba9876543210fedcba9876543210")
+	ids := func(key []byte) []string {
+		var out []string
+		for _, l := range h.Locations(key, true) {
+			out = append(out, l.ID)
+		}
+		slices.Sort(out)
+		return out
+	}
+	a1, a2, b := ids(keyA), ids(keyA), ids(keyB)
+	if len(a1) != 4 || !slices.Equal(a1, a2) {
+		t.Fatalf("same key, different ids: %v / %v", a1, a2)
+	}
+	for _, id := range b {
+		if slices.Contains(a1, id) {
+			t.Fatalf("id %s is the same under another key", id)
+		}
+	}
+	if locationID(keyA, "chk-vasya") == locationID(keyA, "chk-petya") {
+		t.Fatal("two probes share an id")
+	}
+}
+
+// A streamed run reports each probe once, as it answers: the offline one at
+// once, then the fast agent before the slow one. The callback is never run
+// concurrently, and a probe that never answers is reported when the context
+// ends.
+func TestRunStreamEachOnce(t *testing.T) {
+	h := locHub(t)
+	vasya := connectFake(h, "chk-vasya")
+	petya := connectFake(h, "chk-petya")
+	plain := checks.Spec{Type: "tcp", TCP: &checks.TCPParams{Address: "10.0.0.1:443"}}
+
+	var mu sync.Mutex
+	var order []string
+	outcomes := map[string]RunOutcome{}
+	var inside atomic.Int32
+	got := make(chan string, 8)
+	each := func(o RunOutcome) {
+		if inside.Add(1) != 1 {
+			t.Error("each was called concurrently")
+		}
+		time.Sleep(5 * time.Millisecond) // widen the window for an overlap
+		mu.Lock()
+		order = append(order, o.Probe)
+		outcomes[o.Probe] = o
+		mu.Unlock()
+		inside.Add(-1)
+		got <- o.Probe
+	}
+	wait := func(want string) {
+		t.Helper()
+		select {
+		case p := <-got:
+			if p != want {
+				t.Fatalf("answer from %s, want %s first", p, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no answer from %s", want)
+		}
+	}
+
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		h.RunStream(context.Background(), plain, []string{"chk-vasya", "chk-anna", "chk-petya", "no-such"}, RunOptions{Public: true}, each)
+	}()
+	wait("chk-anna") // offline: reported straight away
+	answerRun(t, h, petya, checks.Up)
+	wait("chk-petya") // the fast one does not wait for the slow one
+	select {
+	case <-returned:
+		t.Fatal("RunStream returned before every probe answered")
+	default:
+	}
+	answerRun(t, h, vasya, checks.Down)
+	wait("chk-vasya")
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("RunStream did not return after the last answer")
+	}
+	mu.Lock()
+	if !slices.Equal(order, []string{"chk-anna", "chk-petya", "chk-vasya"}) {
+		t.Fatalf("each called for %v", order)
+	}
+	if o := outcomes["chk-anna"]; o.Error != "offline" || o.Result != nil {
+		t.Fatalf("offline checker: %+v", o)
+	}
+	if o := outcomes["chk-petya"]; o.Result == nil || o.Result.Status != checks.Up {
+		t.Fatalf("petya: %+v", o)
+	}
+	if o := outcomes["chk-vasya"]; o.Result == nil || o.Result.Status != checks.Down {
+		t.Fatalf("vasya: %+v", o)
+	}
+	mu.Unlock()
+
+	// An agent that never answers is reported once the context ends.
+	ctx, cancel := context.WithCancel(context.Background())
+	var late []RunOutcome
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.RunStream(ctx, plain, []string{"chk-vasya"}, RunOptions{}, func(o RunOutcome) { late = append(late, o) })
+	}()
+	<-vasya // the request went out; nobody answers it
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("RunStream did not return when the context ended")
+	}
+	if len(late) != 1 || late[0].Probe != "chk-vasya" || late[0].Error == "" || late[0].Result != nil {
+		t.Fatalf("unanswered probe: %+v", late)
+	}
+}
+
+// RunOnce still answers in the order the probes were asked for, whatever
+// order they answer in.
+func TestRunOnceOrderUnchanged(t *testing.T) {
+	h := locHub(t)
+	vasya := connectFake(h, "chk-vasya")
+	petya := connectFake(h, "chk-petya")
+	plain := checks.Spec{Type: "tcp", TCP: &checks.TCPParams{Address: "10.0.0.1:443"}}
+
+	res := make(chan []RunOutcome, 1)
+	go func() {
+		res <- h.RunOnce(context.Background(), plain, []string{"chk-petya", "chk-anna", "no-such", "chk-vasya"})
+	}()
+	answerRun(t, h, vasya, checks.Down) // the last one asked answers first
+	answerRun(t, h, petya, checks.Up)
+	var got []RunOutcome
+	select {
+	case got = <-res:
+	case <-time.After(5 * time.Second):
+		t.Fatal("RunOnce did not return")
+	}
+	var probes []string
+	for _, o := range got {
+		probes = append(probes, o.Probe)
+	}
+	if !slices.Equal(probes, []string{"chk-petya", "chk-anna", "chk-vasya"}) {
+		t.Fatalf("outcomes in order %v", probes)
+	}
+	if got[0].Result == nil || got[0].Result.Status != checks.Up || got[0].Name != "Petya Flat" ||
+		got[1].Error != "offline" || got[2].Result == nil || got[2].Result.Status != checks.Down {
+		t.Fatalf("outcomes: %+v", got)
+	}
+}
+
+// public_api: deny takes CIDRs and bare addresses, point_runs 1 or 2
+// (default 2); anything else is refused at load. It survives Clone.
+func TestPublicAPIConfig(t *testing.T) {
+	c, err := LoadConfig(writeConfig(t, "public_api:\n  deny: [\"185.71.64.0/22\", \"95.24.1.2\", \"2a01:4f8::/32\", \" 81.2.69.7/24 \"]\n  point_runs: 1\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []netip.Prefix{netip.MustParsePrefix("185.71.64.0/22"), netip.MustParsePrefix("95.24.1.2/32"),
+		netip.MustParsePrefix("2a01:4f8::/32"), netip.MustParsePrefix("81.2.69.0/24")}
+	if !slices.Equal(c.PublicAPI.denyNets(), want) || c.PublicAPI.pointRuns() != 1 {
+		t.Fatalf("deny %v, point_runs %d", c.PublicAPI.denyNets(), c.PublicAPI.pointRuns())
+	}
+	if cl := c.Clone(); cl.PublicAPI == nil || !slices.Equal(cl.PublicAPI.denyNets(), want) || cl.PublicAPI.pointRuns() != 1 {
+		t.Fatalf("clone lost public_api: %+v", cl.PublicAPI)
+	}
+	d, err := LoadConfig(writeConfig(t, "lang: en\n"))
+	if err != nil || d.PublicAPI.denyNets() != nil || d.PublicAPI.pointRuns() != DefaultPublicPointRuns {
+		t.Fatalf("defaults: %v %+v", err, d.PublicAPI)
+	}
+	for _, bad := range []string{
+		"public_api:\n  deny: [\"185.71.64.0/33\"]\n",
+		"public_api:\n  deny: [\"panel.example\"]\n",
+		"public_api:\n  deny: [\"fe80::1%eth0\"]\n",
+		"public_api:\n  point_runs: 3\n",
+		"public_api:\n  point_runs: -1\n",
+		"public_api:\n  allow: []\n",
+	} {
+		if _, err := LoadConfig(writeConfig(t, bad)); err == nil || !strings.Contains(err.Error(), "public_api") && !strings.Contains(err.Error(), "allow") {
+			t.Errorf("%q: %v", bad, err)
+		}
+	}
+}
+
+// withPublicAPI gives a running hub a public_api section.
+func withPublicAPI(t *testing.T, h *Hub, pa PublicAPI) {
+	t.Helper()
+	if err := pa.normalize(); err != nil {
+		t.Fatal(err)
+	}
+	h.mu.Lock()
+	c := *h.cfg
+	c.PublicAPI = &pa
+	h.cfg = &c
+	h.mu.Unlock()
+}
+
+// A public run tells the point what it must not reach beyond its own
+// interfaces. Every point gets its own public addresses (where the hub sees
+// it connect from, what its services answered), never another point's. The
+// operator's deny list (likely the owner's servers) goes only to trusted
+// checkers and the hub's own runner: an untrusted checker relies on the
+// API's pre-flight for it. An admin run carries none.
+func TestPublicRunSendsPointDeny(t *testing.T) {
+	h := locHub(t)
+	withPublicAPI(t, h, PublicAPI{Deny: []string{"185.71.64.0/22"}})
+	petya := connectFakeHello(h, "chk-petya", proto.Hello{Proto: proto.Version, Caps: []string{proto.CapPublicDial},
+		PublicIPs: []proto.PublicIP{{IP: "95.24.1.2", Group: proto.PublicIPLocal}, {IP: "185.1.1.1", Group: proto.PublicIPGlobal}}})
+	vasya := connectFake(h, "chk-vasya")
+	h.mu.Lock()
+	h.probes["chk-petya"].addr = netip.MustParseAddr("95.24.1.2")
+	h.probes["chk-vasya"].addr = netip.MustParseAddr("46.4.4.4")
+	h.mu.Unlock()
+	plain := checks.Spec{Type: "tcp", TCP: &checks.TCPParams{Address: "1.2.3.4:443"}}
+	streamAll(cancelled(), h, plain, []string{"chk-petya", "chk-vasya"}, RunOptions{Public: true})
+	run, sent := sentRun(t, petya)
+	if !sent {
+		t.Fatal("no public run sent to the untrusted checker")
+	}
+	slices.Sort(run.Deny)
+	if want := []string{"185.1.1.1/32", "95.24.1.2/32"}; !slices.Equal(run.Deny, want) {
+		t.Fatalf("untrusted checker was sent deny %v, want %v (its own, no deny list)", run.Deny, want)
+	}
+	run, sent = sentRun(t, vasya)
+	if !sent {
+		t.Fatal("no public run sent to the trusted checker")
+	}
+	slices.Sort(run.Deny)
+	if want := []string{"185.71.64.0/22", "46.4.4.4/32"}; !slices.Equal(run.Deny, want) {
+		t.Fatalf("trusted checker was sent deny %v, want %v", run.Deny, want)
+	}
+	streamAll(cancelled(), h, plain, []string{"chk-petya"}, RunOptions{})
+	if run, _ := sentRun(t, petya); run.Public || len(run.Deny) != 0 {
+		t.Fatalf("admin run: public %v, deny %v", run.Public, run.Deny)
+	}
+}
+
+// What the API checks a target against before a run, whichever points it
+// goes to: the deny list, the hub's own addresses, every check point's
+// address as the hub sees it (offline or not chosen alike, so a refusal does
+// not tie a location to an address) and what trusted checkers reported.
+// What an untrusted checker reports (or claims as its address) is only its
+// own business at dial time: it could name any address and block runs to it
+// for everyone.
+func TestPublicDenyPreflight(t *testing.T) {
+	h := locHub(t)
+	withPublicAPI(t, h, PublicAPI{Deny: []string{"185.71.64.0/22"}})
+	connectFakeHello(h, "chk-petya", proto.Hello{Proto: proto.Version, Caps: []string{proto.CapPublicDial},
+		PublicIPs: []proto.PublicIP{{IP: "8.8.8.8", Group: proto.PublicIPGlobal}}})
+	connectFakeHello(h, "chk-vasya", proto.Hello{Proto: proto.Version, Caps: []string{proto.CapPublicDial},
+		PublicIPs: []proto.PublicIP{{IP: "185.1.1.1", Group: proto.PublicIPGlobal}}})
+	h.mu.Lock()
+	h.probes["chk-petya"].addr = netip.MustParseAddr("95.24.1.2")
+	h.probes["chk-vasya"].addr = netip.MustParseAddr("46.4.4.4")
+	h.probes["chk-anna"].addr = netip.MustParseAddr("81.2.69.10") // offline now, seen before
+	h.probes["srv-secret"].addr = netip.MustParseAddr("5.6.7.8")  // not a check point
+	h.mu.Unlock()
+	nets := h.PublicDeny()
+	for _, a := range []string{"185.71.65.1", "95.24.1.2", "46.4.4.4", "185.1.1.1", "81.2.69.10"} {
+		if !checks.InternalFor(netip.MustParseAddr(a), nets) {
+			t.Errorf("%s not refused", a)
+		}
+	}
+	for _, a := range []string{"8.8.8.8", "5.6.7.8"} {
+		if checks.InternalFor(netip.MustParseAddr(a), nets) {
+			t.Errorf("%s is refused for every run", a)
+		}
+	}
+	// An address an untrusted agent claimed (the hub saw a private one) is
+	// its report too; a trusted checker's claim counts.
+	h.mu.Lock()
+	h.probes["chk-petya"].addr, h.probes["chk-petya"].addrClaimed = netip.MustParseAddr("9.9.9.9"), true
+	h.probes["chk-vasya"].addr, h.probes["chk-vasya"].addrClaimed = netip.MustParseAddr("1.0.0.1"), true
+	h.mu.Unlock()
+	nets = h.PublicDeny()
+	if checks.InternalFor(netip.MustParseAddr("9.9.9.9"), nets) || !checks.InternalFor(netip.MustParseAddr("1.0.0.1"), nets) {
+		t.Errorf("claimed addresses: untrusted refused %v, trusted refused %v",
+			checks.InternalFor(netip.MustParseAddr("9.9.9.9"), nets), checks.InternalFor(netip.MustParseAddr("1.0.0.1"), nets))
+	}
+	for _, p := range checks.InterfaceNets() {
+		if !slices.Contains(nets, netip.PrefixFrom(p.Addr(), p.Addr().BitLen())) {
+			t.Errorf("the hub's own address %s is missing", p.Addr())
+		}
+	}
+}
+
+// The hub's own probe holds a public run to the deny list as well.
+func TestPublicRunOnHubRefusesDenied(t *testing.T) {
+	h := runningLocHub(t)
+	withPublicAPI(t, h, PublicAPI{Deny: []string{"93.184.215.0/24"}})
+	spec := checks.Spec{Type: "tcp", Timeout: checks.Duration(5 * time.Second), TCP: &checks.TCPParams{Address: "93.184.215.14:443"}}
+	o := outcomeOf(streamAll(context.Background(), h, spec, []string{"hub-own"}, RunOptions{Public: true}), "hub-own")
+	if o.Result == nil || o.Result.Status != checks.Down || o.Result.Reason != "refused" {
+		t.Fatalf("public run on the hub reached a denied address: %+v (%+v)", o, o.Result)
+	}
+}
+
+// A point takes point_runs public runs at once: more are answered busy
+// without reaching it, while the owner's own runs still go through. A slot
+// frees when its run answers.
+func TestPublicRunsCappedPerPoint(t *testing.T) {
+	h := locHub(t)
+	out := connectFake(h, "chk-petya")
+	plain := checks.Spec{Type: "tcp", TCP: &checks.TCPParams{Address: "1.2.3.4:443"}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var wg sync.WaitGroup
+	for range DefaultPublicPointRuns {
+		wg.Go(func() { streamAll(ctx, h, plain, []string{"chk-petya"}, RunOptions{Public: true}) })
+	}
+	var held []proto.Run
+	for range DefaultPublicPointRuns {
+		select {
+		case msg := <-out:
+			var env proto.Envelope
+			var run proto.Run
+			if json.Unmarshal(msg, &env) != nil || json.Unmarshal(env.Data, &run) != nil || !run.Public {
+				t.Fatalf("not a public run: %s", msg)
+			}
+			held = append(held, run)
+		case <-time.After(5 * time.Second):
+			t.Fatal("a public run within the cap did not reach the agent")
+		}
+	}
+	for range 3 {
+		o := outcomeOf(streamAll(cancelled(), h, plain, []string{"chk-petya"}, RunOptions{Public: true}), "chk-petya")
+		if o.Error != errBusy || o.Result != nil {
+			t.Fatalf("a public run past the cap: %+v", o)
+		}
+	}
+	if run, sent := sentRun(t, out); sent {
+		t.Fatalf("a public run past the cap reached the agent: %+v", run)
+	}
+	streamAll(cancelled(), h, plain, []string{"chk-petya"}, RunOptions{})
+	if run, sent := sentRun(t, out); !sent || run.Public {
+		t.Fatalf("the owner's run: sent %v, public %v", sent, run.Public)
+	}
+	// Another point has slots of its own.
+	other := connectFake(h, "chk-vasya")
+	streamAll(cancelled(), h, plain, []string{"chk-vasya"}, RunOptions{Public: true})
+	if _, sent := sentRun(t, other); !sent {
+		t.Fatal("another point's public run was held to this one's cap")
+	}
+	// One answer frees one slot.
+	h.runResult(proto.RunResult{ID: held[0].ID, Result: checks.Result{CheckID: held[0].Spec.ID, Status: checks.Up, At: time.Now()}})
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		streamAll(cancelled(), h, plain, []string{"chk-petya"}, RunOptions{Public: true})
+		if _, sent := sentRun(t, out); sent {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("an answered run kept its slot")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	wg.Wait()
+	// A run's waiters give their slots back as they end, which may be just
+	// after RunStream returned.
+	left := 0
+	if !eventually(5*time.Second, func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		left = h.publicRuns["chk-petya"]
+		return left == 0
+	}) {
+		t.Fatalf("%d slots still held after every run ended", left)
 	}
 }

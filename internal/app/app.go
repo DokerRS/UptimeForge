@@ -70,6 +70,8 @@ type App struct {
 	geo       geoDB
 	geoNeed   chan struct{} // wakes keepGeo: something wants a lookup
 
+	apiTokens apiTokenState
+
 	inviteMu sync.Mutex // one invite change at a time: a code is spent once
 }
 
@@ -239,6 +241,9 @@ func (a *App) compose(ctx context.Context, ov *override) (*hub.Config, error) {
 		}
 		if f.Webhook != nil {
 			c.Webhook = f.Webhook
+		}
+		if f.PublicAPI != nil {
+			c.PublicAPI = f.PublicAPI // the file is its only source
 		}
 		if f.Remnawave != nil {
 			c.Remnawave = f.Remnawave

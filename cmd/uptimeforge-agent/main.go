@@ -81,7 +81,7 @@ func main() {
 	}
 	cfg := agent.Config{HubURL: *hubURL, Token: *token, MetricsInterval: *metrics, SourceIP: *src, Insecure: *insecure,
 		StateDir: *stateDir, Launcher: os.Getenv("UF_LAUNCHER") == "1", LauncherBuiltin: os.Getenv("UF_LAUNCHER_BUILTIN"),
-		PublicIPURLs: agent.DefaultPublicIPURLs}
+		PublicIPURLs: agent.DefaultPublicIPURLs, LocalIPURLs: agent.LocalIPURLs(os.LookupEnv)}
 	if *metrics == 0 {
 		cfg.MetricsInterval = -1
 	}

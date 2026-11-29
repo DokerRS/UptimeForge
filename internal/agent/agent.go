@@ -14,9 +14,12 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -59,10 +62,15 @@ type Config struct {
 	SourceIP string
 	// Insecure allows a hub reached over plain http/ws beyond loopback.
 	Insecure bool
-	// PublicIPURLs are asked, in turn, for the agent's public address, which
-	// the hello carries (DefaultPublicIPURLs; nil asks none): a hub behind
-	// NAT judges the agent's network by it.
+	// PublicIPURLs are global services asked for the agent's public address,
+	// which the hello carries (DefaultPublicIPURLs; nil asks none): a hub
+	// behind NAT judges the agent's network by it.
 	PublicIPURLs []string
+	// LocalIPURLs are domestic services asked alongside, once the hub says
+	// the agent is a checker (DefaultLocalIPURLs, UF_PUBLIC_IP_LOCAL; nil
+	// asks none): behind a router that sends foreign traffic through a VPN
+	// they see the home network. Our servers never ask them.
+	LocalIPURLs []string
 	// DenyTypes are check types this probe refuses to run, whatever the hub
 	// assigns (e.g. docker, real-browser, system-service).
 	DenyTypes []string
@@ -111,7 +119,15 @@ type Agent struct {
 	srcAt int
 	srcOK string // last address the hub was reached from, for the log
 	pub   publicIP
-	local func() []string
+	// localIP: the hub said this agent is a checker (Assign.LocalIP), so the
+	// domestic services are asked too. helloLocal: the hub has a domestic
+	// answer from this connection (in the hello or a public_addrs); chasing:
+	// chaseLocal is asking for one, every localRetry.
+	localIP    atomic.Bool
+	helloLocal atomic.Bool
+	chasing    atomic.Bool
+	localRetry time.Duration
+	local      func() []string
 
 	updating    atomic.Bool   // an update is being installed (or was, and the restart is due)
 	marked      atomic.Bool   // connected marker written
@@ -128,13 +144,44 @@ func New(ctx context.Context, cfg Config, log *slog.Logger) *Agent {
 	if cfg.MetricsInterval == 0 {
 		cfg.MetricsInterval = 15 * time.Second
 	}
-	a := &Agent{cfg: cfg, log: log, notify: make(chan struct{}, 1), liveSet: make(chan struct{}, 1), out: make(chan []byte, 16), runs: make(chan struct{}, maxRuns), restart: make(chan struct{})}
+	a := &Agent{cfg: cfg, log: log, notify: make(chan struct{}, 1), liveSet: make(chan struct{}, 1), out: make(chan []byte, 16), runs: make(chan struct{}, maxRuns), restart: make(chan struct{}),
+		localRetry: publicIPRetry}
 	a.runner = runner.New(ctx, log, a.enqueue)
 	a.runner.Deny(cfg.DenyTypes)
 	if cfg.MetricsInterval > 0 {
 		a.sys = sysmon.New(cfg.NICs)
 	}
+	if cfg.StateDir != "" && len(cfg.LocalIPURLs) > 0 {
+		if _, err := os.Stat(filepath.Join(cfg.StateDir, checkerMarker)); err == nil {
+			a.localIP.Store(true) // a checker before the restart: its first hello asks them too
+		}
+	}
 	return a
+}
+
+// checkerMarker in the state dir says the hub last called this agent a
+// checker (Assign.LocalIP), so a restart asks the domestic services before
+// the hello: a split checker is not relabelled by its VPN exit and back.
+const checkerMarker = "checker"
+
+// rememberChecker writes or removes checkerMarker, when it changes.
+func (a *Agent) rememberChecker(on bool) {
+	if a.cfg.StateDir == "" {
+		return
+	}
+	path := filepath.Join(a.cfg.StateDir, checkerMarker)
+	_, err := os.Stat(path)
+	switch there := err == nil; {
+	case on && !there:
+		err = os.WriteFile(path, nil, 0o600)
+	case !on && there:
+		err = os.Remove(path)
+	default:
+		err = nil // already so
+	}
+	if err != nil {
+		a.log.Warn("cannot record whether this agent is a checker", "err", err)
+	}
 }
 
 // WSURL normalises a hub address into the agent WebSocket endpoint.
@@ -343,9 +390,12 @@ func (a *Agent) session(ctx context.Context) error {
 	if host == "" {
 		host, _ = os.Hostname()
 	}
+	pub, pubs := a.pub.get(ctx, client, a.cfg.PublicIPURLs, a.localIPURLs())
+	a.helloLocal.Store(hasLocal(pubs))
 	hello, _ := proto.Encode(proto.TypeHello, proto.Hello{
 		Proto: proto.Version, Version: version.Version, Hostname: host, OS: runtime.GOOS, Arch: runtime.GOARCH,
-		Launcher: a.cfg.Launcher, PublicIP: a.pub.get(ctx, client, a.cfg.PublicIPURLs),
+		Launcher: a.cfg.Launcher, PublicIP: pub, PublicIPs: pubs,
+		Caps: []string{proto.CapPublicDial},
 	})
 	if err := conn.Write(ctx, websocket.MessageText, hello); err != nil {
 		return err
@@ -385,6 +435,7 @@ func (a *Agent) sendSysInfo(ctx context.Context, conn *websocket.Conn) error {
 // hub from the session's source address.
 func (a *Agent) readLoop(ctx context.Context, conn *websocket.Conn, client *http.Client) error {
 	sysSent := false
+	markerSynced := false // checkerMarker matches the hub's word on this connection
 	for {
 		_, data, err := conn.Read(ctx)
 		if err != nil {
@@ -418,6 +469,14 @@ func (a *Agent) readLoop(ctx context.Context, conn *websocket.Conn, client *http
 					return err
 				}
 			}
+			want := as.LocalIP && len(a.cfg.LocalIPURLs) > 0
+			if was := a.localIP.Swap(want); was != want || !markerSynced {
+				markerSynced = true
+				a.rememberChecker(want)
+			}
+			if want && !a.helloLocal.Load() {
+				a.chaseLocal(ctx, client) // the hello went out without a domestic answer
+			}
 			a.log.Info("assignment received", "probe", as.Probe, "checks", len(as.Checks))
 		case proto.TypeLive:
 			var l proto.Live
@@ -437,6 +496,57 @@ func (a *Agent) readLoop(ctx context.Context, conn *websocket.Conn, client *http
 			}
 		}
 	}
+}
+
+// localIPURLs is the domestic services to ask: none until the hub says the
+// agent is a checker.
+func (a *Agent) localIPURLs() []string {
+	if !a.localIP.Load() {
+		return nil
+	}
+	return a.cfg.LocalIPURLs
+}
+
+// chaseLocal asks every service again, domestic ones included, every
+// localRetry until a domestic one answers, and then tells the hub what they
+// answered (public_addrs). One chase at a time; it stops when the agent is
+// no longer a checker.
+func (a *Agent) chaseLocal(ctx context.Context, client *http.Client) {
+	if !a.chasing.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer a.chasing.Store(false)
+		for {
+			a.pub.expire()
+			_, all := a.pub.get(ctx, client, a.cfg.PublicIPURLs, a.localIPURLs())
+			if !a.localIP.Load() {
+				return
+			}
+			if hasLocal(all) {
+				msg, err := proto.Encode(proto.TypePublicAddrs, proto.PublicAddrs{IPs: all})
+				if err != nil {
+					return
+				}
+				select {
+				case a.out <- msg:
+					a.helloLocal.Store(true)
+				case <-ctx.Done():
+				}
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(a.localRetry):
+			}
+		}
+	}()
+}
+
+// hasLocal says ips has a domestic answer.
+func hasLocal(ips []proto.PublicIP) bool {
+	return slices.ContainsFunc(ips, func(p proto.PublicIP) bool { return p.Group == proto.PublicIPLocal })
 }
 
 // markConnected tells the launcher this version reached the hub and got
@@ -551,7 +661,8 @@ func DownloadURL(hub, name string) string {
 const maxRuns = 4
 
 // startRun runs a check on demand from the UI and sends its result. Over
-// maxRuns at once the run is refused at once instead of queued.
+// maxRuns at once the run is refused at once instead of queued. A public run
+// is held to publicDeny as well.
 func (a *Agent) startRun(ctx context.Context, run proto.Run) {
 	select {
 	case a.runs <- struct{}{}:
@@ -562,8 +673,33 @@ func (a *Agent) startRun(ctx context.Context, run proto.Run) {
 	}
 	go func() {
 		defer func() { <-a.runs }()
-		a.reply(ctx, run.ID, a.runner.RunOnce(ctx, run.Spec))
+		if run.Public {
+			a.reply(ctx, run.ID, a.runner.RunPublic(ctx, run.Spec, a.publicDeny(run.Deny)))
+			return
+		}
+		a.reply(ctx, run.ID, a.runner.RunOnce(ctx, run.Spec, false))
 	}()
+}
+
+// publicDeny is what a public run must not reach beyond the machine's
+// interfaces: what the hub sent (the address it sees the agent at, the
+// hub's own, its deny list to a trusted checker; an entry that does not
+// parse is skipped) and every public address the agent's services answered,
+// domestic and global.
+func (a *Agent) publicDeny(fromHub []string) []netip.Prefix {
+	var out []netip.Prefix
+	for _, s := range fromHub {
+		if p, err := netip.ParsePrefix(s); err == nil {
+			out = append(out, p.Masked())
+		}
+	}
+	for _, s := range a.pub.known() {
+		if ip, err := netip.ParseAddr(s); err == nil {
+			ip = ip.Unmap()
+			out = append(out, netip.PrefixFrom(ip, ip.BitLen()))
+		}
+	}
+	return out
 }
 
 func (a *Agent) reply(ctx context.Context, id string, res checks.Result) {

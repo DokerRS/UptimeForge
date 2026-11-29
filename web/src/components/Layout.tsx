@@ -4,7 +4,7 @@ import {
 import { useDisclosure } from '@mantine/hooks';
 import {
   IconActivityHeartbeat, IconAlertTriangle, IconBell, IconTemplate, IconLayoutDashboard, IconPalette,
-  IconSettings, IconShieldCheck, IconShieldLock, IconUsers, IconWorldWww, IconFlask2, IconAffiliate, IconWorldSearch,
+  IconApi, IconSettings, IconShieldCheck, IconShieldLock, IconUsers, IconWorldWww, IconFlask2, IconAffiliate, IconWorldSearch,
 } from '@tabler/icons-react';
 import { useEffect, useId, type ComponentType, type ReactNode } from 'react';
 import { NavLink as RouterLink, useLocation } from 'react-router';
@@ -18,14 +18,14 @@ const L = {
   ru: {
     overview: 'Обзор', home: 'Главная', monitoring: 'Мониторинг', checks: 'Проверки', probes: 'Серверы и пробы', checkers: 'Агенты проверок', incidents: 'Инциденты',
     tools: 'Инструменты', checker: 'Проверка конфигов', remnawave: 'Remnawave', abuse: 'Антифрод',
-    settings: 'Настройки', status_pages: 'Статус-страницы', users: 'Пользователи', general: 'Общие',
+    settings: 'Настройки', status_pages: 'Статус-страницы', users: 'Пользователи', api: 'API', general: 'Общие',
     theme: 'Внешний вид', alerts: 'Уведомления', rules: 'Правила', templates: 'Шаблоны',
     open_menu: 'Открыть меню', close_menu: 'Закрыть меню',
   },
   en: {
     overview: 'Overview', home: 'Dashboard', monitoring: 'Monitoring', checks: 'Checks', probes: 'Servers & probes', checkers: 'Checker agents', incidents: 'Incidents',
     tools: 'Tools', checker: 'Config checker', remnawave: 'Remnawave', abuse: 'Antifraud',
-    settings: 'Settings', status_pages: 'Status pages', users: 'Users', general: 'General',
+    settings: 'Settings', status_pages: 'Status pages', users: 'Users', api: 'API', general: 'General',
     theme: 'Appearance', alerts: 'Notifications', rules: 'Rules', templates: 'Templates',
     open_menu: 'Open the menu', close_menu: 'Close the menu',
   },
@@ -143,6 +143,7 @@ export function Layout({ children }: { children: ReactNode }) {
               <Item to="/settings/remnawave" icon={IconAffiliate} label={t('remnawave')} onClick={close} />
               <Item to="/settings/status-pages" icon={IconWorldWww} label={t('status_pages')} onClick={close} />
               <Item to="/settings/users" icon={IconUsers} label={t('users')} onClick={close} />
+              <Item to="/settings/api" icon={IconApi} label={t('api')} onClick={close} />
               <Item to="/settings/general" icon={IconSettings} label={t('general')} onClick={close} />
             </>
           )}

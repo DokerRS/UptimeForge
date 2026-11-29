@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/wh3r3ar3you/uptimeforge/internal/checks"
+	"github.com/wh3r3ar3you/uptimeforge/internal/geoip"
 	"github.com/wh3r3ar3you/uptimeforge/internal/model"
 	"github.com/wh3r3ar3you/uptimeforge/internal/proto"
 	"github.com/wh3r3ar3you/uptimeforge/internal/runner"
@@ -75,6 +76,11 @@ type Hub struct {
 	pmu     sync.Mutex
 	pending map[string]chan checks.Result // run-once requests waiting for agents
 
+	// publicRuns counts the public runs each point is taking now (h.mu):
+	// past PublicAPI.PointRuns more are answered busy (see runStream).
+	publicRuns map[string]int
+	urlAddrs   urlAddrs
+
 	// now and liveTicker are the clock of live metrics (live.go); tests
 	// replace them.
 	now        func() time.Time
@@ -88,9 +94,11 @@ type Hub struct {
 	agentFiles AgentFiles
 
 	// OnAgentAddr is told the public address of every agent that connects,
-	// outside the hub lock; the app looks up its network and calls
-	// SetNetwork. Set it before the hub serves agents.
-	OnAgentAddr func(probeID string, ip netip.Addr)
+	// and every address its "what is my address" services answered (others,
+	// by group), outside the hub lock; the app looks up its network and
+	// calls SetNetwork or SetSplitNetwork. Set it before the hub serves
+	// agents.
+	OnAgentAddr func(probeID string, ip netip.Addr, others []proto.PublicIP)
 }
 
 type probe struct {
@@ -111,6 +119,9 @@ type probe struct {
 	addr        netip.Addr            // the agent's public address at its last connect (AgentAddr)
 	addrClaimed bool                  // addr is what the agent reported, the hub saw a private one
 	network     *NetworkView          // what is known about addr (SetNetwork)
+	// home is a trusted checker's verified home network (SetSplitNetwork):
+	// its labels stick to it while reports cannot say otherwise.
+	home *geoip.Network
 
 	// Live metrics (live.go).
 	watchers  map[chan proto.Metrics]struct{}

@@ -23,6 +23,7 @@ const (
 	// on success it restarts into it and reports nothing.
 	TypeUpdate       = "update"        // hub -> agent
 	TypeUpdateResult = "update_result" // agent -> hub, only when an update failed
+	TypePublicAddrs  = "public_addrs"  // agent -> hub, PublicAddrs once the hub asked for the domestic ones
 )
 
 // Update names the release the agent should install.
@@ -71,7 +72,41 @@ type Hello struct {
 	// connection itself comes from a private address (a hub behind NAT or a
 	// proxy that hides the client); an address the hub sees always wins.
 	PublicIP string `json:"public_ip,omitempty"`
+	// PublicIPs is every distinct answer of the agent's "what is my address"
+	// services, by group: a router that sends foreign traffic through a VPN
+	// shows domestic services the home network and global ones the VPN exit.
+	PublicIPs []PublicIP `json:"public_ips,omitempty"`
+	// Caps lists what this agent can do beyond protocol Version (agents
+	// older than the field send none).
+	Caps []string `json:"caps,omitempty"`
 }
+
+// PublicIP is one address a group of public services saw the agent at.
+type PublicIP struct {
+	IP    string `json:"ip"`
+	Group string `json:"group"` // PublicIPLocal or PublicIPGlobal
+}
+
+// Public address groups: domestic services (RU-CENTER and the like, reached
+// the way the agent's country's sites are) and global ones (Cloudflare…).
+const (
+	PublicIPLocal  = "local"
+	PublicIPGlobal = "global"
+)
+
+// MaxPublicIPs is how many answers the hub takes from one agent.
+const MaxPublicIPs = 8
+
+// PublicAddrs is every answer of the agent's "what is my address" services,
+// sent after the hello when the assignment asked for the domestic ones
+// (Assign.LocalIP) and the hello went out without them.
+type PublicAddrs struct {
+	IPs []PublicIP `json:"ips"`
+}
+
+// CapPublicDial: the agent confines a Run with Public set to public
+// addresses at dial time. The hub sends public runs to such agents only.
+const CapPublicDial = "public-dial"
 
 type Assign struct {
 	Probe       string          `json:"probe"`
@@ -81,6 +116,9 @@ type Assign struct {
 	// Metrics false tells the agent to send no host metrics or sysinfo; nil
 	// (older hubs) means send them.
 	Metrics *bool `json:"metrics,omitempty"`
+	// LocalIP asks the agent to ask its domestic "what is my address"
+	// services too: it is a checker. Our servers never ask them.
+	LocalIP bool `json:"local_ip,omitempty"`
 }
 
 type Results struct {
@@ -149,6 +187,14 @@ type HostExt struct {
 type Run struct {
 	ID   string      `json:"id"`
 	Spec checks.Spec `json:"spec"`
+	// Public marks a run for the public Checks API: every connection it makes
+	// must go to a public address (see CapPublicDial).
+	Public bool `json:"public,omitempty"`
+	// Deny is what a public run must not reach beyond the agent's own
+	// interfaces and public addresses (CIDRs): the agent's address as the hub
+	// sees it, where the hub's public URL leads and, for a trusted checker
+	// only, the operator's deny list.
+	Deny []string `json:"deny,omitempty"`
 }
 
 type RunResult struct {

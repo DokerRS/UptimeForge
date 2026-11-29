@@ -123,6 +123,12 @@ func ScrubVia(text string, via json.RawMessage) string {
 	return scrubText(text, secretValues(&Spec{}, via))
 }
 
+// ScrubText strips the secrets of s, and any key=value or URL credentials,
+// from a text bound for someone who must not see them (a public API client).
+func ScrubText(text string, s *Spec) string {
+	return scrubText(text, secretValues(s, nil))
+}
+
 func scrubResult(r *Result, s *Spec, via json.RawMessage) {
 	secrets := secretValues(s, via)
 	r.Error = scrubText(r.Error, secrets)

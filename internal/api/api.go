@@ -3,6 +3,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -24,21 +25,27 @@ type Server struct {
 	agentDir string
 	limiter  *limiter
 
-	setupToken   string
-	setupLimit   *limiter
-	userLimit    *limiter // login attempts per username
-	bearerLimit  *limiter // wrong admin bearer tokens per address
-	joinLimit    *limiter // invite exchanges per address
-	trust        trust    // which proxies' X-Forwarded-* count
-	metricsToken string
-	agentSums    agentSums // sha256 of the agent binaries, for checksums.txt
-	rollout      rolloutControl
+	setupToken    string
+	setupLimit    *limiter
+	userLimit     *limiter // login attempts per username
+	bearerLimit   *limiter // wrong admin bearer tokens per address
+	apiTokenLimit *limiter // unknown API tokens per address
+	joinLimit     *limiter // invite exchanges per address
+	trust         trust    // which proxies' X-Forwarded-* count
+	metricsToken  string
+	agentSums     agentSums // sha256 of the agent binaries, for checksums.txt
+	rollout       rolloutControl
 
 	trafficMu sync.Mutex
 	traffic   map[string]store.Traffic // last 24h per probe, cached for a minute
 	bars      barsCache
 	public    publicCache
 	trafficAt time.Time
+
+	// resolve answers DNS for the public API's target check (see
+	// checks.PublicTarget); tests replace it.
+	resolve   func(ctx context.Context, host string) ([]netip.Addr, error)
+	apiLimits *tokenLimiter // per API token: runs at once and per hour
 }
 
 type Options struct {
@@ -58,8 +65,9 @@ type Options struct {
 
 func New(a *app.App, opt Options) *Server {
 	s := &Server{app: a, log: a.Log, ui: opt.UI, agentDir: opt.AgentDir, limiter: newLimiter(10, time.Minute),
-		setupToken: opt.SetupToken, setupLimit: newLimiter(10, time.Minute), userLimit: newLimiter(10, 5*time.Minute), bearerLimit: newLimiter(10, time.Minute),
-		joinLimit: newLimiter(10, time.Minute), trust: newTrust(opt.TrustedProxies), metricsToken: opt.MetricsToken, rollout: a.Hub}
+		setupToken: opt.SetupToken, setupLimit: newLimiter(10, time.Minute), userLimit: newLimiter(10, 5*time.Minute), bearerLimit: newLimiter(10, time.Minute), apiTokenLimit: newLimiter(10, time.Minute),
+		joinLimit: newLimiter(10, time.Minute), trust: newTrust(opt.TrustedProxies), metricsToken: opt.MetricsToken, rollout: a.Hub,
+		resolve: defaultResolve, apiLimits: newTokenLimiter()}
 	if opt.AgentDir != "" {
 		// What the hub can hand its agents decides whether it rolls out at
 		// all, and to whom.
@@ -140,6 +148,10 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/v1/abuse/{id}", admin(s.abuseUser))
 	mux.Handle("POST /api/v1/abuse/{id}/enable", admin(s.abuseEnable))
 	mux.Handle("POST /api/v1/abuse/{id}/allow", admin(s.abuseAllow))
+	// API tokens open the public Checks API: admins mint and revoke them.
+	mux.Handle("GET /api/v1/api-tokens", admin(s.apiTokenList))
+	mux.Handle("POST /api/v1/api-tokens", admin(s.apiTokenCreate))
+	mux.Handle("DELETE /api/v1/api-tokens/{id}", admin(s.apiTokenRevoke))
 	// Trial cases carry device ids and client addresses: admins only.
 	mux.Handle("GET /api/v1/trials", admin(s.trialList))
 	mux.Handle("GET /api/v1/trials/hwid/{hash}", admin(s.trialHWID))
@@ -163,6 +175,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /install.sh", s.installScript)
 	mux.HandleFunc("GET /join.sh", s.joinScript)
 	mux.HandleFunc("GET /download/{file}", s.download)
+
+	// The public Checks API: API tokens only (see public.go).
+	mux.Handle("GET /api/v1/public/locations", s.apiToken(s.publicAPILocations))
+	mux.Handle("POST /api/v1/public/detect", s.apiToken(s.publicAPIDetect))
+	mux.Handle("POST /api/v1/public/checks", s.apiToken(s.publicAPIChecks))
 
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, errors.New("no such endpoint"))

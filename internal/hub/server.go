@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -52,6 +53,9 @@ type agentConn struct {
 	assign chan []byte // capacity 1: only the newest assignment matters
 	out    chan []byte // other hub -> agent messages
 	cancel context.CancelFunc
+	// addrsTaken: the agent's public_addrs was taken (once per connection).
+	// Guarded by h.mu.
+	addrsTaken bool
 }
 
 func (c *agentConn) send(msg []byte) bool {
@@ -116,6 +120,7 @@ func (h *Hub) handleAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	hello.PublicIPs = capPublicIPs(hello.PublicIPs)
 	ac := &agentConn{conn: conn, assign: make(chan []byte, 1), out: make(chan []byte, 16), cancel: cancel}
 	remote := ClientIP(r)
 	ip, claimed := AgentAddr(remote, hello.PublicIP)
@@ -130,7 +135,7 @@ func (h *Hub) handleAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Info("agent connected", "version", hello.Version, "host", hello.Hostname, "os", hello.OS+"/"+hello.Arch)
 	if h.OnAgentAddr != nil && ip.IsValid() {
-		h.OnAgentAddr(id, ip)
+		h.OnAgentAddr(id, ip, slices.Clone(hello.PublicIPs))
 	}
 
 	go func() {
@@ -206,6 +211,11 @@ func (h *Hub) handleAgent(w http.ResponseWriter, r *http.Request) {
 			var ur proto.UpdateResult
 			if json.Unmarshal(env.Data, &ur) == nil {
 				h.updateResult(id, ur)
+			}
+		case proto.TypePublicAddrs:
+			var pa proto.PublicAddrs
+			if json.Unmarshal(env.Data, &pa) == nil {
+				h.publicAddrs(id, ac, pa.IPs)
 			}
 		}
 	}
