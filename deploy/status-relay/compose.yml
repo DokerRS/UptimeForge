@@ -1,0 +1,61 @@
+# UptimeForge status relay behind a reverse proxy on the same host (Caddy:
+# Caddyfile.example). See README.md. In this folder:
+#
+#   mkdir -p secrets && (umask 077; openssl rand -hex 32 > secrets/status_secret)
+#   sudo chown 65532:65532 secrets/status_secret   # the container's user
+#   echo "UF_STATUS_PUSH_FROM=<the hub's public egress IP>" > .env
+#   docker compose up -d
+services:
+  status:
+    image: intoxxx/uptimeforge-status:latest
+    restart: unless-stopped
+    # Shutdown waits up to 10 s for requests, then saves the pages.
+    stop_grace_period: 15s
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    # Loopback only: the proxy on this host is the one way in. Never publish
+    # 8080 on a public address: X-Forwarded-For would no longer be the
+    # proxy's word.
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      UF_STATUS_SECRET_FILE: /run/secrets/status_secret
+      UF_STATUS_TRUST_PROXY: "true"
+      # A published port reaches the container from its network's gateway,
+      # not from 127.0.0.1: that gateway is the proxy (see networks below).
+      UF_STATUS_TRUSTED_PROXIES: 172.31.250.1
+      # The hub's public egress address (or CIDR, comma-separated). Never
+      # the proxy's own address.
+      UF_STATUS_PUSH_FROM: ${UF_STATUS_PUSH_FROM:?put the hub's public egress IP into .env as UF_STATUS_PUSH_FROM}
+      # The page "/" redirects to; empty: "/" is 404.
+      UF_STATUS_DEFAULT: ${UF_STATUS_DEFAULT:-}
+      UF_STATUS_STALE: ${UF_STATUS_STALE:-3m}
+    secrets:
+      - status_secret
+    volumes:
+      - status-data:/data
+    networks:
+      - status
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+secrets:
+  status_secret:
+    file: ./secrets/status_secret
+
+volumes:
+  status-data:
+
+networks:
+  # A fixed subnet, so the gateway the proxy's connections come from is
+  # known. Change both together if it clashes with another network here.
+  status:
+    ipam:
+      config:
+        - subnet: 172.31.250.0/24
+          gateway: 172.31.250.1
