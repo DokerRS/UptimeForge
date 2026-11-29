@@ -92,12 +92,12 @@ The secret can also come straight from `UF_STATUS_SECRET`; a file is safer
   `UF_STATUS_PUSH_FROM` empty still keeps pages safe (the signature), but
   anyone can then make the hub's pushes wait or fail for a while.
 
+- **IPv6 egress.** If the relay's name has an AAAA record and the hub's host has IPv6, pushes may leave from the hub's IPv6 address, which `UF_STATUS_PUSH_FROM` and the Caddy rule do not list (403). Either publish no AAAA record for the relay's name, or add the hub's IPv6 /64 to `UF_STATUS_PUSH_FROM` and to the Caddy `remote_ip` rule.
+- **Caddy in a container.** The compose file expects Caddy on the host: it reaches the relay at `127.0.0.1:8080`, and the relay sees the proxy as its network's gateway (`10.250.250.1`, set in `UF_STATUS_TRUSTED_PROXIES`). A Caddy in another container connects from a different address: put it on the `status` network, change `UF_STATUS_TRUSTED_PROXIES` to its address and proxy to `status:8080`, and still do not publish 8080 on a public address.
+
 ### Pointing the hub
 
-The hub side (`status_relay` in the hub's config and the "Publish through a
-relay" card in Settings → Status pages) is coming in the same release: the
-relay's URL (`https://status.example.com`), the same secret, the pages to
-publish and the push interval.
+The hub side is in Settings → Status pages → "Publish through a relay" (`status_relay` in the hub's config): the relay's URL (`https://status.example.com`), the same secret, the pages to publish and the push interval. See [docs/status-relay.md](../../docs/status-relay.md).
 
 ### Upgrading and data
 
@@ -195,12 +195,12 @@ hub's next push.
   всё равно защищены подписью, но кто угодно сможет на время задерживать или
   срывать отправки хаба.
 
+- **Исходящий IPv6.** Если у имени ретранслятора есть AAAA-запись, а у хоста хаба IPv6, отправки могут уходить с IPv6-адреса хаба, которого нет в `UF_STATUS_PUSH_FROM` и в правиле Caddy (будет 403). Либо не публикуйте AAAA-запись для имени ретранслятора, либо добавьте IPv6 /64 хаба в `UF_STATUS_PUSH_FROM` и в правило `remote_ip` Caddy.
+- **Caddy в контейнере.** Compose рассчитан на Caddy на хосте: он ходит к ретранслятору на `127.0.0.1:8080`, а ретранслятор видит прокси как шлюз своей сети (`10.250.250.1`, задан в `UF_STATUS_TRUSTED_PROXIES`). Caddy в другом контейнере приходит с другого адреса: подключите его к сети `status`, поменяйте `UF_STATUS_TRUSTED_PROXIES` на его адрес и проксируйте на `status:8080`; порт 8080 по-прежнему нельзя публиковать на публичном адресе.
+
 ### Подключение хаба
 
-Настройка на стороне хаба (`status_relay` в конфиге хаба и карточка
-«Публикация через ретранслятор» в Настройки → Страницы статуса) выходит в
-том же релизе: адрес ретранслятора (`https://status.example.com`), тот же
-секрет, какие страницы публиковать и интервал отправки.
+Настройка хаба — Настройки → Страницы статуса → «Публикация через ретранслятор» (`status_relay` в конфиге хаба): адрес ретранслятора (`https://status.example.com`), тот же секрет, какие страницы публиковать и интервал отправки. Подробнее: [docs/status-relay.md](../../docs/status-relay.md).
 
 ### Обновление и данные
 

@@ -20,6 +20,7 @@ interface PublicLocation { flag: string; country: string; name?: string; status:
 interface PublicPage {
   title: string; description?: string; status: State; updated: string;
   groups?: { name: string; items: PublicItem[] | null }[] | null;
+  relay?: { received: string; stale: boolean };
   kind?: 'locations'; mode?: 'country' | 'node' | 'country_expand'; locations?: PublicLocation[];
 }
 
@@ -27,7 +28,7 @@ const L = {
   ru: {
     all_ok: 'Все системы работают', degraded_all: 'Частичные неполадки', outage_all: 'Серьёзный сбой', unknown_all: 'Состояние неизвестно',
     operational: 'Работает', degraded: 'Частичный сбой', outage: 'Не работает', unknown: 'Нет данных',
-    updated: 'Обновлено {0}', not_found: 'Страница не найдена', not_found_hint: 'Проверьте адрес — возможно, страницу удалили или переименовали.',
+    updated: 'Обновлено {0}', stale: 'Данные от {0} — источник временно не отвечает', not_found: 'Страница не найдена', not_found_hint: 'Проверьте адрес — возможно, страницу удалили или переименовали.',
     error: 'Не удалось загрузить статус', powered: 'Работает на', empty: 'Здесь пока ничего не отслеживается',
     other: 'Другое',
     banner_ok: 'Все сервисы доступны и работают штатно.',
@@ -37,7 +38,7 @@ const L = {
   en: {
     all_ok: 'All systems operational', degraded_all: 'Partial outage', outage_all: 'Major outage', unknown_all: 'Status unknown',
     operational: 'Operational', degraded: 'Degraded', outage: 'Outage', unknown: 'No data',
-    updated: 'Updated {0}', not_found: 'Page not found', not_found_hint: 'Check the address — the page may have been removed or renamed.',
+    updated: 'Updated {0}', stale: 'Data from {0} — the source is not answering', not_found: 'Page not found', not_found_hint: 'Check the address — the page may have been removed or renamed.',
     error: 'Could not load the status', powered: 'Powered by', empty: 'Nothing is tracked here yet',
     other: 'Other',
     banner_ok: 'Every service is available and working normally.',
@@ -313,7 +314,10 @@ export default function PublicStatus() {
       )}
 
       <Stack gap={0}>
-        <Text size="sm" c="dimmed" ta="right">{t('updated', dayjs(p.updated).format('DD.MM.YYYY HH:mm'))}</Text>
+        {p.relay?.stale && (
+          <Text size="sm" c="dimmed" ta="center" mb="xs" role="status">{t('stale', dayjs(p.relay.received).format('DD.MM.YYYY HH:mm'))}</Text>
+        )}
+        <Text size="sm" c="dimmed" ta="right">{t('updated', dayjs(p.relay?.received ?? p.updated).format('DD.MM.YYYY HH:mm'))}</Text>
         <Divider mt="md" />
         <Footer />
       </Stack>

@@ -25,7 +25,7 @@ services:
       UF_STATUS_TRUST_PROXY: "true"
       # A published port reaches the container from its network's gateway,
       # not from 127.0.0.1: that gateway is the proxy (see networks below).
-      UF_STATUS_TRUSTED_PROXIES: 172.31.250.1
+      UF_STATUS_TRUSTED_PROXIES: 10.250.250.1
       # The hub's public egress address (or CIDR, comma-separated). Never
       # the proxy's own address.
       UF_STATUS_PUSH_FROM: ${UF_STATUS_PUSH_FROM:?put the hub's public egress IP into .env as UF_STATUS_PUSH_FROM}
@@ -52,10 +52,10 @@ volumes:
   status-data:
 
 networks:
-  # A fixed subnet, so the gateway the proxy's connections come from is
+  # A fixed subnet outside Docker's default pools, so the gateway the proxy's connections come from is
   # known. Change both together if it clashes with another network here.
   status:
     ipam:
       config:
-        - subnet: 172.31.250.0/24
-          gateway: 172.31.250.1
+        - subnet: 10.250.250.0/24
+          gateway: 10.250.250.1

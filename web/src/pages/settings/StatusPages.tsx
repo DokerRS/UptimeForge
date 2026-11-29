@@ -12,6 +12,7 @@ import { api, enc, queryClient, useApiMutation, useChecks, useMeta, useStatusPag
 import { Empty } from '../../components/Cards';
 import { LocationsEditor } from '../../components/LocationsEditor';
 import { CopyBlock, notifyError, notifyOk, PageHeader } from '../../components/Misc';
+import { StatusRelayCard } from './StatusRelayCard';
 import { plural, useCommon, useLang, useT } from '../../i18n';
 
 const L = {
@@ -350,6 +351,7 @@ export default function StatusPages() {
           })}
         </SimpleGrid>
       )}
+      <Box mt="xl"><StatusRelayCard /></Box>
       <Editor draft={editing} onClose={() => setEditing(null)} existing={pages.map((p) => p.slug)} />
     </>
   );
