@@ -50,7 +50,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        target: [hub, agent]
+        target: [hub, agent, status]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -60,7 +60,8 @@ jobs:
       - id: meta
         uses: docker/metadata-action@v5
         with:
-          # Docker Hub: intoxxx/uptimeforge-hub and intoxxx/uptimeforge-agent.
+          # Docker Hub: intoxxx/uptimeforge-hub, intoxxx/uptimeforge-agent and
+          # intoxxx/uptimeforge-status (the status relay).
           images: docker.io/intoxxx/uptimeforge-${{ matrix.target }}
           # 1.2.3 and 1.2; "latest" only for stable releases, not -rc.
           tags: |

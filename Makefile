@@ -28,3 +28,4 @@ demo:
 docker:
 	docker build --target hub -t uptimeforge-hub:$(VERSION) --build-arg VERSION=$(VERSION) .
 	docker build --target agent -t uptimeforge-agent:$(VERSION) --build-arg VERSION=$(VERSION) .
+	docker build --target status -t uptimeforge-status:$(VERSION) --build-arg VERSION=$(VERSION) .
