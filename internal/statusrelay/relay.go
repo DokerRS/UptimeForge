@@ -7,9 +7,17 @@
 // method + "\n" + slug + "\n" + body)). GET /api/public/status/{slug} answers
 // the pushed body with a "relay" block telling when it came and whether it is
 // stale.
+//
+// Replays are refused: every push of a slug must carry a later X-UF-Time
+// than the last one accepted for it (409 otherwise), and a deleted slug
+// keeps its last time for MaxSkew+5s so an old PUT cannot bring it back.
+// So the hub must not sign two requests for one slug within the same second,
+// and when the hub's clock steps back its pushes are refused for at most the
+// size of the step.
 package statusrelay
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -23,14 +31,15 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
-	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -42,10 +51,18 @@ const (
 	DefaultStale = 3 * time.Minute
 	// MinSecret is the shortest secret accepted.
 	MinSecret = 32
+	// MaxPages is how many pages the relay keeps.
+	MaxPages = 100
 
-	failLimit  = 10 // failed pushes per IP per failWindow
-	failWindow = time.Minute
-	writeEvery = time.Second // at most one data file write per this
+	failLimit     = 10 // failed pushes per IP per failWindow
+	failWindow    = time.Minute
+	maxFailIPs    = 4096 // IPs the limiter tracks; the rest share one bucket
+	overflowKey   = "overflow"
+	maxReads      = 8 // pushes reading a body and checking its MAC at once
+	maxTombstones = 1000
+	tombstoneTTL  = MaxSkew + 5*time.Second
+	writeEvery    = time.Second // at most one data file write per this
+	logEvery      = time.Second // at most one refusal log line per this
 )
 
 // slugRe is the hub's slug rule (internal/api).
@@ -69,38 +86,45 @@ type Relay struct {
 	cfg   Config
 	clock func() time.Time
 	log   *slog.Logger
+	lim   *limiter
+	reads chan struct{} // the body-read semaphore
 
 	mu        sync.Mutex
 	pages     map[string]*page
-	fails     map[string]*failCount
+	tombs     map[string]int64 // deleted slug -> X-UF-Time of the last push
 	dirty     bool
 	timer     *time.Timer
 	lastWrite time.Time // wall clock, for the write debounce
 	closed    bool
 
+	logMu         sync.Mutex
+	logLast       time.Time
+	logSuppressed int
+
 	wmu     sync.Mutex // one data file write at a time
 	nwrites atomic.Int64
+	renders atomic.Int64
 }
 
+// page is immutable once stored, but for its rendered answers.
 type page struct {
 	body     []byte // compact JSON object as pushed
 	received time.Time
-	fresh    bool // pushed since this process started
-}
-
-type failCount struct {
-	start time.Time
-	n     int
+	lastPush int64 // X-UF-Time of the push
+	fresh    bool  // pushed since this process started
+	rendered [2]atomic.Pointer[[]byte]
 }
 
 // dataFile is the on-disk form of the pages.
 type dataFile struct {
-	Version int                 `json:"version"`
-	Pages   map[string]filePage `json:"pages"`
+	Version    int                 `json:"version"`
+	Pages      map[string]filePage `json:"pages"`
+	Tombstones map[string]int64    `json:"tombstones,omitempty"`
 }
 
 type filePage struct {
 	Received time.Time       `json:"received"`
+	LastPush int64           `json:"last_push"`
 	Body     json.RawMessage `json:"body"`
 }
 
@@ -136,18 +160,33 @@ func New(cfg Config, clock func() time.Time) (*Relay, error) {
 		cfg:   cfg,
 		clock: clock,
 		log:   cfg.Logger,
+		lim:   newLimiter(),
+		reads: make(chan struct{}, maxReads),
 		pages: map[string]*page{},
-		fails: map[string]*failCount{},
+		tombs: map[string]int64{},
 	}
 	if r.log == nil {
 		r.log = slog.Default()
 	}
 	if cfg.DataFile != "" {
+		if err := checkWritable(filepath.Dir(cfg.DataFile)); err != nil {
+			return nil, err
+		}
 		if err := r.load(); err != nil {
 			return nil, err
 		}
 	}
 	return r, nil
+}
+
+func checkWritable(dir string) error {
+	f, err := os.CreateTemp(dir, ".probe-*")
+	if err != nil {
+		return fmt.Errorf("statusrelay: the data directory is not writable: %w", err)
+	}
+	f.Close()
+	os.Remove(f.Name())
+	return nil
 }
 
 func (r *Relay) load() error {
@@ -163,12 +202,45 @@ func (r *Relay) load() error {
 		return fmt.Errorf("statusrelay: the data file %s is damaged: %w", r.cfg.DataFile, err)
 	}
 	for slug, p := range f.Pages {
-		if !slugRe.MatchString(slug) || !isObject(p.Body) {
+		if !slugRe.MatchString(slug) || !isObject(p.Body) || len(r.pages) >= MaxPages {
 			continue
 		}
-		r.pages[slug] = &page{body: []byte(p.Body), received: p.Received}
+		r.pages[slug] = &page{body: []byte(p.Body), received: p.Received, lastPush: p.LastPush}
+	}
+	now := r.clock()
+	for slug, sec := range f.Tombstones {
+		if slugRe.MatchString(slug) && r.pages[slug] == nil && !tombExpired(sec, now) && len(r.tombs) < maxTombstones {
+			r.tombs[slug] = sec
+		}
 	}
 	return nil
+}
+
+func tombExpired(sec int64, now time.Time) bool {
+	return now.Sub(time.Unix(sec, 0)) > tombstoneTTL
+}
+
+// addTomb remembers the time of a DELETE. Called with r.mu held.
+func (r *Relay) addTomb(slug string, sec int64, now time.Time) {
+	if old, ok := r.tombs[slug]; ok {
+		r.tombs[slug] = max(old, sec)
+		return
+	}
+	for k, v := range r.tombs {
+		if tombExpired(v, now) {
+			delete(r.tombs, k)
+		}
+	}
+	for len(r.tombs) >= maxTombstones {
+		oldest, osec := "", int64(0)
+		for k, v := range r.tombs {
+			if oldest == "" || v < osec {
+				oldest, osec = k, v
+			}
+		}
+		delete(r.tombs, oldest)
+	}
+	r.tombs[slug] = sec
 }
 
 // Close writes pending changes to the data file.
@@ -214,14 +286,23 @@ func (r *Relay) flush() error {
 		r.mu.Unlock()
 		return nil
 	}
-	f := dataFile{Version: 1, Pages: make(map[string]filePage, len(r.pages))}
+	pages := make(map[string]*page, len(r.pages))
 	for slug, p := range r.pages {
-		f.Pages[slug] = filePage{Received: p.received, Body: p.body}
+		pages[slug] = p
 	}
-	b, err := json.Marshal(f)
+	tombs := make(map[string]int64, len(r.tombs))
+	for slug, sec := range r.tombs {
+		tombs[slug] = sec
+	}
 	r.dirty = false
 	r.lastWrite = time.Now()
 	r.mu.Unlock()
+
+	f := dataFile{Version: 1, Pages: make(map[string]filePage, len(pages)), Tombstones: tombs}
+	for slug, p := range pages {
+		f.Pages[slug] = filePage{Received: p.received, LastPush: p.lastPush, Body: p.body}
+	}
+	b, err := json.Marshal(f)
 	if err == nil {
 		err = writeAtomic(r.cfg.DataFile, b)
 	}
@@ -243,7 +324,8 @@ func (r *Relay) writes() int64 { return r.nwrites.Load() }
 // writeAtomic replaces name with b: a reader or a crash sees the old file or
 // the new one, never half of it.
 func writeAtomic(name string, b []byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(name), "."+filepath.Base(name)+".tmp-*")
+	dir := filepath.Dir(name)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(name)+".tmp-*")
 	if err != nil {
 		return err
 	}
@@ -259,8 +341,18 @@ func writeAtomic(name string, b []byte) error {
 	}
 	if err != nil {
 		os.Remove(tmp.Name())
+		return err
 	}
-	return err
+	// The rename itself survives a crash only once the directory is synced.
+	// Best effort: some filesystems refuse to sync a directory, and Windows
+	// cannot open one for it.
+	if runtime.GOOS != "windows" {
+		if d, err := os.Open(dir); err == nil {
+			d.Sync()
+			d.Close()
+		}
+	}
+	return nil
 }
 
 func isObject(b []byte) bool {
@@ -280,6 +372,10 @@ func (r *Relay) Handler(ui fs.FS) http.Handler {
 	mux.HandleFunc("PUT /api/relay/status/{slug}", r.push)
 	mux.HandleFunc("DELETE /api/relay/status/{slug}", r.push)
 	mux.HandleFunc("GET /api/public/status/{slug}", r.read)
+	// Any other API path (the SPA's auth probe, say) is a JSON 404.
+	mux.HandleFunc("/api/", func(w http.ResponseWriter, _ *http.Request) {
+		writeError(w, http.StatusNotFound, "not found")
+	})
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		io.WriteString(w, "ok\n")
@@ -292,6 +388,8 @@ func (r *Relay) Handler(ui fs.FS) http.Handler {
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Content-Security-Policy", csp)
 		h.Set("Cross-Origin-Opener-Policy", "same-origin")
+		h.Set("Cross-Origin-Resource-Policy", "same-origin")
+		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()")
 		mux.ServeHTTP(w, req)
 	})
 }
@@ -307,29 +405,47 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
-// push takes a PUT (store the page) or DELETE (drop it) from the hub. Every
-// refusal before the signature checks out counts against the client IP.
+// warn logs a refusal, at most one line per second over the whole relay;
+// the next line carries how many were left out.
+func (r *Relay) warn(msg string, args ...any) {
+	now := r.clock()
+	r.logMu.Lock()
+	if !r.logLast.IsZero() && now.Sub(r.logLast) < logEvery && now.Sub(r.logLast) >= 0 {
+		r.logSuppressed++
+		r.logMu.Unlock()
+		return
+	}
+	n := r.logSuppressed
+	r.logSuppressed, r.logLast = 0, now
+	r.logMu.Unlock()
+	if n > 0 {
+		args = append(args, "suppressed", n)
+	}
+	r.log.Warn(msg, args...)
+}
+
+// push takes a PUT (store the page) or DELETE (drop it) from the hub.
+//
+// A refusal before the MAC checks out counts against the client IP; an IP
+// over the limit gets 429 for its failures and is no longer logged, but a
+// valid push from it still goes through: the hub may share the IP with an
+// attacker (the operator's proxy, or a spoofed X-Forwarded-For).
 func (r *Relay) push(w http.ResponseWriter, req *http.Request) {
 	slug := req.PathValue("slug")
 	ip := r.clientIP(req)
 	now := r.clock()
 
-	r.mu.Lock()
-	wait, limited := r.limited(ip, now)
-	r.mu.Unlock()
-	if limited {
-		w.Header().Set("Retry-After", strconv.Itoa(int((wait+time.Second-1)/time.Second)))
-		writeError(w, http.StatusTooManyRequests, "too many failed pushes")
-		return
-	}
 	fail := func(status int, msg string) {
-		r.mu.Lock()
-		blocked := r.recordFail(ip, now)
-		r.mu.Unlock()
-		r.log.Warn("status relay: push refused", "ip", ip, "method", req.Method, "slug", shorten(slug), "reason", msg)
-		if blocked {
-			r.log.Warn("status relay: too many failed pushes, refusing the IP for a minute", "ip", ip)
+		if wait, limited := r.lim.limited(ip, now); limited {
+			w.Header().Set("Retry-After", strconv.Itoa(int((wait+time.Second-1)/time.Second)))
+			writeError(w, http.StatusTooManyRequests, "too many failed pushes")
+			return
 		}
+		args := []any{"ip", ip, "method", req.Method, "slug", shorten(slug), "reason", msg}
+		if r.lim.record(ip, now) {
+			args = append(args, "ip_limited", true)
+		}
+		r.warn("status relay: push refused", args...)
 		writeError(w, status, msg)
 	}
 
@@ -337,8 +453,7 @@ func (r *Relay) push(w http.ResponseWriter, req *http.Request) {
 		fail(http.StatusBadRequest, "bad slug")
 		return
 	}
-	ts := req.Header.Get("X-UF-Time")
-	sec, err := strconv.ParseInt(ts, 10, 64)
+	sec, err := strconv.ParseInt(req.Header.Get("X-UF-Time"), 10, 64)
 	if err != nil {
 		fail(http.StatusUnauthorized, "missing or bad X-UF-Time")
 		return
@@ -356,28 +471,34 @@ func (r *Relay) push(w http.ResponseWriter, req *http.Request) {
 		fail(http.StatusRequestEntityTooLarge, "body over 1 MiB")
 		return
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, req.Body, MaxBody))
-	if err != nil {
-		var mbe *http.MaxBytesError
-		if errors.As(err, &mbe) {
-			fail(http.StatusRequestEntityTooLarge, "body over 1 MiB")
-			return
-		}
-		writeError(w, http.StatusBadRequest, "cannot read the body")
+	select {
+	case r.reads <- struct{}{}:
+	default:
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusServiceUnavailable, "busy, try again")
 		return
 	}
-	want, _ := hex.DecodeString(Sign(r.cfg.Secret, time.Unix(sec, 0), req.Method, slug, body))
-	if !hmac.Equal(sig, want) {
-		fail(http.StatusUnauthorized, "bad signature")
+	body, status, msg := r.readVerified(w, req, sec, slug, sig)
+	<-r.reads
+	if status != 0 {
+		if status == http.StatusBadRequest {
+			writeError(w, status, msg) // a broken connection, not a forgery
+		} else {
+			fail(status, msg)
+		}
 		return
 	}
 
 	if req.Method == http.MethodDelete {
 		r.mu.Lock()
-		if _, ok := r.pages[slug]; ok {
-			delete(r.pages, slug)
-			r.changed()
+		if p := r.pages[slug]; p != nil && sec <= p.lastPush {
+			r.mu.Unlock()
+			r.conflict(w, ip, req.Method, slug)
+			return
 		}
+		delete(r.pages, slug)
+		r.addTomb(slug, sec, now)
+		r.changed()
 		r.mu.Unlock()
 		r.log.Debug("status relay: page removed", "slug", slug)
 		w.WriteHeader(http.StatusNoContent)
@@ -394,47 +515,112 @@ func (r *Relay) push(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	r.mu.Lock()
-	r.pages[slug] = &page{body: compact, received: now, fresh: true}
+	if p := r.pages[slug]; p != nil {
+		if sec <= p.lastPush {
+			r.mu.Unlock()
+			r.conflict(w, ip, req.Method, slug)
+			return
+		}
+	} else {
+		if t, ok := r.tombs[slug]; ok && !tombExpired(t, now) && sec <= t {
+			r.mu.Unlock()
+			r.conflict(w, ip, req.Method, slug)
+			return
+		}
+		if len(r.pages) >= MaxPages {
+			r.mu.Unlock()
+			r.warn("status relay: page refused, the relay is full", "slug", slug, "pages", MaxPages)
+			writeError(w, http.StatusInsufficientStorage, fmt.Sprintf("the relay keeps at most %d pages", MaxPages))
+			return
+		}
+	}
+	delete(r.tombs, slug)
+	r.pages[slug] = &page{body: compact, received: now, lastPush: sec, fresh: true}
 	r.changed()
 	r.mu.Unlock()
 	r.log.Debug("status relay: page stored", "slug", slug, "bytes", len(body))
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// readVerified reads the body (at most MaxBody) and checks the MAC. A
+// non-zero status is the refusal.
+func (r *Relay) readVerified(w http.ResponseWriter, req *http.Request, sec int64, slug string, sig []byte) ([]byte, int, string) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, req.Body, MaxBody))
+	if err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			return nil, http.StatusRequestEntityTooLarge, "body over 1 MiB"
+		}
+		return nil, http.StatusBadRequest, "cannot read the body"
+	}
+	want, _ := hex.DecodeString(Sign(r.cfg.Secret, time.Unix(sec, 0), req.Method, slug, body))
+	if !hmac.Equal(sig, want) {
+		return nil, http.StatusUnauthorized, "bad signature"
+	}
+	return body, 0, ""
+}
+
+// conflict answers a signed push that is not newer than the last one of
+// its slug: a replay, or two pushes signed in the same second.
+func (r *Relay) conflict(w http.ResponseWriter, ip, method, slug string) {
+	r.warn("status relay: push refused, not newer than the last one", "ip", ip, "method", method, "slug", slug)
+	writeError(w, http.StatusConflict, "X-UF-Time is not after the last push of this page")
+}
+
 // read answers the stored body plus "relay": {"received", "stale"}.
 func (r *Relay) read(w http.ResponseWriter, req *http.Request) {
 	slug := req.PathValue("slug")
-	var p page
-	ok := false
+	var p *page
 	if slugRe.MatchString(slug) {
 		r.mu.Lock()
-		if sp := r.pages[slug]; sp != nil {
-			p, ok = *sp, true
-		}
+		p = r.pages[slug]
 		r.mu.Unlock()
 	}
-	if !ok {
+	if p == nil {
 		writeError(w, http.StatusNotFound, "no such status page")
 		return
 	}
+	stale := !p.fresh || r.clock().Sub(p.received) > r.cfg.Stale
+	i := 0
+	if stale {
+		i = 1
+	}
+	b := p.rendered[i].Load()
+	if b == nil {
+		out, err := render(p, stale)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "the stored page is damaged")
+			return
+		}
+		r.renders.Add(1)
+		b = &out
+		p.rendered[i].Store(b)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Write(*b)
+}
+
+func render(p *page, stale bool) ([]byte, error) {
 	var m map[string]json.RawMessage
 	if err := json.Unmarshal(p.body, &m); err != nil {
-		writeError(w, http.StatusInternalServerError, "the stored page is damaged")
-		return
+		return nil, err
 	}
-	stale := !p.fresh || r.clock().Sub(p.received) > r.cfg.Stale
 	m["relay"], _ = json.Marshal(struct {
 		Received string `json:"received"`
 		Stale    bool   `json:"stale"`
 	}{p.received.UTC().Format(time.RFC3339), stale})
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-cache")
-	json.NewEncoder(w).Encode(m)
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(m); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 // serveUI serves /status/* as the SPA's index.html, other files of the build
-// at their paths (never index.html itself), "/" as a redirect to the default
-// page, and 404 for the rest: the relay has no admin UI.
+// at their paths (never index.html itself, nothing under a dot name), "/" as
+// a redirect to the default page, and 404 for the rest: the relay has no
+// admin UI.
 func (r *Relay) serveUI(w http.ResponseWriter, req *http.Request, ui fs.FS) {
 	if req.Method != http.MethodGet && req.Method != http.MethodHead {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -465,7 +651,18 @@ func (r *Relay) serveUI(w http.ResponseWriter, req *http.Request, ui fs.FS) {
 		return
 	}
 	name := strings.TrimPrefix(p, "/")
-	if !fs.ValidPath(name) || path.Base(name) == "index.html" {
+	if !fs.ValidPath(name) {
+		http.NotFound(w, req)
+		return
+	}
+	elems := strings.Split(name, "/")
+	for _, el := range elems {
+		if strings.HasPrefix(el, ".") {
+			http.NotFound(w, req)
+			return
+		}
+	}
+	if elems[len(elems)-1] == "index.html" {
 		http.NotFound(w, req)
 		return
 	}
@@ -508,39 +705,77 @@ func (r *Relay) clientIP(req *http.Request) string {
 	return a.String()
 }
 
+// limiter counts failed pushes per IP in fixed one-minute windows. It
+// tracks at most maxFailIPs IPs; new ones past that share one bucket.
+type limiter struct {
+	mu        sync.Mutex
+	m         map[string]*failCount
+	lastPrune time.Time
+}
+
+type failCount struct {
+	start time.Time
+	n     int
+}
+
+func newLimiter() *limiter { return &limiter{m: map[string]*failCount{}} }
+
+// key is the bucket of ip. Called with l.mu held.
+func (l *limiter) key(ip string) string {
+	if _, ok := l.m[ip]; ok || len(l.m) < maxFailIPs {
+		return ip
+	}
+	return overflowKey
+}
+
 // limited tells whether ip has used up its failed pushes, and for how long.
-// Called with r.mu held.
-func (r *Relay) limited(ip string, now time.Time) (time.Duration, bool) {
-	f := r.fails[ip]
+func (l *limiter) limited(ip string, now time.Time) (time.Duration, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	f := l.m[l.key(ip)]
 	if f == nil || now.Sub(f.start) >= failWindow || f.n < failLimit {
 		return 0, false
 	}
 	return f.start.Add(failWindow).Sub(now), true
 }
 
-// recordFail counts a failed push of ip and tells whether it just used up
-// the limit. Called with r.mu held.
-func (r *Relay) recordFail(ip string, now time.Time) bool {
-	f := r.fails[ip]
-	if f == nil || now.Sub(f.start) >= failWindow {
-		if len(r.fails) >= 1024 {
-			for k, v := range r.fails {
-				if now.Sub(v.start) >= failWindow {
-					delete(r.fails, k)
-				}
+// record counts a failed push of ip and tells whether it just used up the
+// limit. Expired entries go at most once per window, when the map is full.
+func (l *limiter) record(ip string, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, ok := l.m[ip]; !ok && len(l.m) >= maxFailIPs && now.Sub(l.lastPrune) >= failWindow {
+		for k, v := range l.m {
+			if now.Sub(v.start) >= failWindow {
+				delete(l.m, k)
 			}
 		}
+		l.lastPrune = now
+	}
+	k := l.key(ip)
+	f := l.m[k]
+	if f == nil || now.Sub(f.start) >= failWindow {
 		f = &failCount{start: now}
-		r.fails[ip] = f
+		l.m[k] = f
 	}
 	f.n++
 	return f.n == failLimit
 }
 
-// shorten keeps a client-chosen slug short in the log.
+func (l *limiter) size() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.m)
+}
+
+// shorten keeps a client-chosen slug short in the log, cut on a rune.
 func shorten(s string) string {
-	if len(s) > 64 {
-		return s[:64] + "…"
+	if len(s) <= 64 {
+		return s
 	}
-	return s
+	i := 64
+	for i > 0 && !utf8.RuneStart(s[i]) {
+		i--
+	}
+	return s[:i] + "…"
 }

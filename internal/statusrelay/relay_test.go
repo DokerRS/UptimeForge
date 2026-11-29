@@ -15,9 +15,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
+	"unicode/utf8"
 )
 
 var testSecret = []byte("0123456789abcdef0123456789abcdef-test")
@@ -158,24 +160,24 @@ func TestSignatureWrong(t *testing.T) {
 		"body changed": func(r *http.Request) {
 			r.Body = io.NopCloser(strings.NewReader(strings.Replace(pageBody, "operational", "outage", 1)))
 		},
-		"short sig":     func(r *http.Request) { r.Header.Set("X-UF-Signature", r.Header.Get("X-UF-Signature")[:62]) },
-		"upper-hex sig": nil, // accepted: hex is case-insensitive
+		"short sig": func(r *http.Request) { r.Header.Set("X-UF-Signature", r.Header.Get("X-UF-Signature")[:62]) },
 	}
 	for name, tweak := range cases {
 		e := newEnv(t, Config{})
-		if tweak == nil {
-			tweak = func(r *http.Request) { r.Header.Set("X-UF-Signature", strings.ToUpper(r.Header.Get("X-UF-Signature"))) }
-			if w := e.push(http.MethodPut, "main", []byte(pageBody), now, tweak); w.Code != http.StatusNoContent {
-				t.Errorf("%s: %d", name, w.Code)
-			}
-			continue
-		}
 		if w := e.push(http.MethodPut, "main", []byte(pageBody), now, tweak); w.Code != http.StatusUnauthorized {
 			t.Errorf("%s: %d, want 401", name, w.Code)
 		}
 		if w := e.get("/api/public/status/main"); w.Code != http.StatusNotFound {
 			t.Errorf("%s: page stored after a refused push", name)
 		}
+	}
+}
+
+func TestSignatureUpperHexAccepted(t *testing.T) {
+	e := newEnv(t, Config{})
+	upper := func(r *http.Request) { r.Header.Set("X-UF-Signature", strings.ToUpper(r.Header.Get("X-UF-Signature"))) }
+	if w := e.push(http.MethodPut, "main", []byte(pageBody), e.clock.Now(), upper); w.Code != http.StatusNoContent {
+		t.Fatalf("upper-case hex: %d", w.Code)
 	}
 }
 
@@ -301,24 +303,34 @@ func TestFailureLimitPerIP(t *testing.T) {
 			t.Fatalf("failure %d: %d", i, w.Code)
 		}
 	}
-	// The 11th request from the IP is refused even when signed right.
-	w := e.push(http.MethodPut, "main", []byte(pageBody), now, from("198.51.100.7"))
+	// The 11th failure from the IP is refused with 429 and not logged.
+	logged := strings.Count(e.logs.String(), "push refused")
+	e.clock.Add(2 * time.Second) // past the log bucket, still inside the window
+	w := e.push(http.MethodPut, "main", []byte(pageBody), now, bad("198.51.100.7"))
 	if w.Code != http.StatusTooManyRequests {
 		t.Fatalf("after 10 failures: %d, want 429", w.Code)
 	}
 	if w.Header().Get("Retry-After") == "" {
 		t.Fatal("no Retry-After")
 	}
+	if n := strings.Count(e.logs.String(), "push refused"); n != logged {
+		t.Fatalf("a limited IP is still logged: %d -> %d lines", logged, n)
+	}
+	// A valid push from the limited IP (the hub behind the same proxy as
+	// the attacker) still goes through.
+	if w := e.push(http.MethodPut, "main", []byte(pageBody), now, from("198.51.100.7")); w.Code != http.StatusNoContent {
+		t.Fatalf("valid push from a limited IP: %d, want 204", w.Code)
+	}
 	// Another IP is not affected.
-	if w := e.push(http.MethodPut, "main", []byte(pageBody), now, from("198.51.100.8")); w.Code != http.StatusNoContent {
+	if w := e.push(http.MethodPut, "main", []byte(pageBody), now, bad("198.51.100.8")); w.Code != http.StatusUnauthorized {
 		t.Fatalf("other IP: %d", w.Code)
 	}
 	// Reads are not limited.
 	e.page("main")
-	// A minute later the IP may try again.
+	// A minute later the IP's failures count from zero.
 	e.clock.Add(61 * time.Second)
-	if w := e.push(http.MethodPut, "main", []byte(pageBody), e.clock.Now(), from("198.51.100.7")); w.Code != http.StatusNoContent {
-		t.Fatalf("a minute later: %d", w.Code)
+	if w := e.push(http.MethodPut, "main", []byte(pageBody), e.clock.Now(), bad("198.51.100.7")); w.Code != http.StatusUnauthorized {
+		t.Fatalf("a minute later: %d, want 401", w.Code)
 	}
 }
 
@@ -426,7 +438,7 @@ func TestDelete(t *testing.T) {
 	now := e.clock.Now()
 	e.push(http.MethodPut, "main", []byte(pageBody), now, nil)
 	e.push(http.MethodPut, "other", []byte(pageBody), now, nil)
-	if w := e.push(http.MethodDelete, "main", nil, now, nil); w.Code != http.StatusNoContent {
+	if w := e.push(http.MethodDelete, "main", nil, now.Add(time.Second), nil); w.Code != http.StatusNoContent {
 		t.Fatalf("DELETE: %d", w.Code)
 	}
 	if w := e.get("/api/public/status/main"); w.Code != http.StatusNotFound {
@@ -434,11 +446,11 @@ func TestDelete(t *testing.T) {
 	}
 	e.page("other")
 	// Deleting an unknown page is not an error (the hub retries removals).
-	if w := e.push(http.MethodDelete, "main", nil, now, nil); w.Code != http.StatusNoContent {
+	if w := e.push(http.MethodDelete, "main", nil, now.Add(2*time.Second), nil); w.Code != http.StatusNoContent {
 		t.Fatalf("DELETE again: %d", w.Code)
 	}
 	// An unsigned DELETE is refused.
-	w := e.push(http.MethodDelete, "other", nil, now, func(r *http.Request) { r.Header.Del("X-UF-Signature") })
+	w := e.push(http.MethodDelete, "other", nil, now.Add(time.Second), func(r *http.Request) { r.Header.Del("X-UF-Signature") })
 	if w.Code != http.StatusUnauthorized {
 		t.Fatalf("unsigned DELETE: %d", w.Code)
 	}
@@ -447,9 +459,10 @@ func TestDelete(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/api/relay/status/other", strings.NewReader(pageBody))
 	w = httptest.NewRecorder()
 	e.h.ServeHTTP(w, req)
-	if w.Code != http.StatusMethodNotAllowed {
+	if w.Code != http.StatusMethodNotAllowed && w.Code != http.StatusNotFound {
 		t.Fatalf("POST: %d", w.Code)
 	}
+	e.page("other")
 }
 
 func TestRestartKeepsPages(t *testing.T) {
@@ -458,14 +471,14 @@ func TestRestartKeepsPages(t *testing.T) {
 	pushed := e.clock.Now()
 	e.push(http.MethodPut, "main", []byte(pageBody), pushed, nil)
 	e.push(http.MethodPut, "gone", []byte(pageBody), pushed, nil)
-	e.push(http.MethodDelete, "gone", nil, pushed, nil)
+	e.push(http.MethodDelete, "gone", nil, pushed.Add(time.Second), nil)
 	if err := e.relay.Close(); err != nil {
 		t.Fatal(err)
 	}
 
 	// A new relay on the same file, at the same moment: the page is there but
 	// stale until the hub pushes again.
-	clock := &fakeClock{t: pushed.Add(time.Second)}
+	clock := &fakeClock{t: pushed.Add(2 * time.Second)}
 	r2, err := New(Config{Secret: testSecret, DataFile: file}, clock.Now)
 	if err != nil {
 		t.Fatal(err)
@@ -495,6 +508,7 @@ func TestPersistDebouncedWithoutClose(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "relay.json")
 	e := newEnv(t, Config{DataFile: file})
 	for i := 0; i < 20; i++ {
+		e.clock.Add(time.Second)
 		e.push(http.MethodPut, "main", []byte(`{"n":`+strconv.Itoa(i)+`}`), e.clock.Now(), nil)
 	}
 	deadline := time.Now().Add(3 * time.Second)
@@ -558,6 +572,9 @@ func TestUIRoutes(t *testing.T) {
 		"nested/index.html":  {Data: []byte("nested")},
 		"assets/index.html":  {Data: []byte("assets-index")},
 		"assets/emptydir/.k": {Data: []byte("")},
+		".env":               {Data: []byte("SECRET=1")},
+		"assets/.hidden.js":  {Data: []byte("hidden")},
+		".well-known/x":      {Data: []byte("x")},
 	}
 	r, err := New(Config{Secret: testSecret, Default: "main"}, newClock().Now)
 	if err != nil {
@@ -595,7 +612,8 @@ func TestUIRoutes(t *testing.T) {
 		t.Errorf("HEAD /status/x: %d", w.Code)
 	}
 	for _, p := range []string{"/admin", "/checks", "/settings/status-pages", "/index.html", "/nested/index.html", "/assets/index.html",
-		"/assets/missing.js", "/assets", "/assets/", "/assets/emptydir", "/status", "/status/", "/api/v1/auth/me", "/missing.svg"} {
+		"/assets/missing.js", "/assets", "/assets/", "/assets/emptydir", "/status", "/status/", "/api/v1/auth/me", "/missing.svg",
+		"/.env", "/assets/.hidden.js", "/.well-known/x", "/assets/emptydir/.k"} {
 		if w := do(http.MethodGet, p); w.Code != http.StatusNotFound {
 			t.Errorf("%s: %d, want 404", p, w.Code)
 		}
@@ -635,7 +653,8 @@ func TestSecurityHeaders(t *testing.T) {
 		h := w.Header()
 		if h.Get("X-Content-Type-Options") != "nosniff" || h.Get("Referrer-Policy") != "no-referrer" ||
 			!strings.Contains(h.Get("Content-Security-Policy"), "default-src 'self'") ||
-			!strings.Contains(h.Get("Content-Security-Policy"), "frame-ancestors 'none'") {
+			!strings.Contains(h.Get("Content-Security-Policy"), "frame-ancestors 'none'") ||
+			h.Get("Cross-Origin-Resource-Policy") != "same-origin" || !strings.Contains(h.Get("Permissions-Policy"), "camera=()") {
 			t.Errorf("%s: headers %v", p, h)
 		}
 	}
@@ -672,13 +691,17 @@ func TestConcurrentPushAndGet(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "relay.json")
 	e := newEnv(t, Config{DataFile: file})
 	var wg sync.WaitGroup
+	var seq atomic.Int64
+	start := e.clock.Now()
 	for i := 0; i < 8; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
 			for j := 0; j < 20; j++ {
 				slug := "p" + strconv.Itoa(i%3)
-				e.push(http.MethodPut, slug, []byte(`{"j":`+strconv.Itoa(j)+`}`), e.clock.Now(), nil)
+				// Some of these lose the race to a later time: 409, fine.
+				at := start.Add(time.Duration(seq.Add(1)) * time.Second)
+				e.push(http.MethodPut, slug, []byte(`{"j":`+strconv.Itoa(j)+`}`), at, nil)
 				e.get("/api/public/status/" + slug)
 			}
 		}(i)
@@ -693,5 +716,249 @@ func TestConcurrentPushAndGet(t *testing.T) {
 	b, _ := os.ReadFile(file)
 	if err := json.Unmarshal(b, &f); err != nil || len(f.Pages) != 3 {
 		t.Fatalf("data file: %v %s", err, b)
+	}
+}
+
+func TestConcurrentBodyReadsBounded(t *testing.T) {
+	e := newEnv(t, Config{})
+	now := e.clock.Now()
+	var wg sync.WaitGroup
+	var writers []*io.PipeWriter
+	for i := 0; i < maxReads; i++ {
+		pr, pw := io.Pipe()
+		writers = append(writers, pw)
+		req := httptest.NewRequest(http.MethodPut, "/api/relay/status/main", pr)
+		req.Header.Set("X-UF-Time", strconv.FormatInt(now.Unix(), 10))
+		req.Header.Set("X-UF-Signature", strings.Repeat("0", 64))
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			e.h.ServeHTTP(httptest.NewRecorder(), req)
+		}()
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for len(e.relay.reads) < maxReads {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d readers in flight, want %d", len(e.relay.reads), maxReads)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if w := e.push(http.MethodPut, "main", []byte(pageBody), now, nil); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("push with every reader busy: %d, want 503", w.Code)
+	}
+	for _, pw := range writers {
+		pw.CloseWithError(io.ErrUnexpectedEOF)
+	}
+	wg.Wait()
+	if w := e.push(http.MethodPut, "main", []byte(pageBody), now, nil); w.Code != http.StatusNoContent {
+		t.Fatalf("push after the readers left: %d", w.Code)
+	}
+}
+
+func TestLimiterCapAndOverflow(t *testing.T) {
+	l := newLimiter()
+	now := newClock().Now()
+	for i := 0; i < maxFailIPs; i++ {
+		l.record("ip"+strconv.Itoa(i), now)
+	}
+	// New IPs past the cap share one bucket.
+	for i := 0; i < failLimit; i++ {
+		l.record("new"+strconv.Itoa(i), now)
+	}
+	if _, limited := l.limited("another-new-ip", now); !limited {
+		t.Fatal("the overflow bucket is not limited after 10 failures")
+	}
+	if _, limited := l.limited("ip1", now); limited {
+		t.Fatal("a known IP with one failure is limited")
+	}
+	if n := l.size(); n > maxFailIPs+1 {
+		t.Fatalf("%d entries, cap %d", n, maxFailIPs)
+	}
+	// After the window the old entries go at the next new IP.
+	later := now.Add(failWindow + time.Second)
+	l.record("fresh", later)
+	if n := l.size(); n > 2 {
+		t.Fatalf("%d entries after the window", n)
+	}
+	if _, limited := l.limited("another-new-ip", later); limited {
+		t.Fatal("still limited after the window")
+	}
+}
+
+func TestMaxPages(t *testing.T) {
+	e := newEnv(t, Config{})
+	now := e.clock.Now()
+	for i := 0; i < MaxPages; i++ {
+		if w := e.push(http.MethodPut, "p"+strconv.Itoa(i), []byte(`{}`), now, nil); w.Code != http.StatusNoContent {
+			t.Fatalf("page %d: %d", i, w.Code)
+		}
+	}
+	if w := e.push(http.MethodPut, "one-too-many", []byte(`{}`), now, nil); w.Code != http.StatusInsufficientStorage {
+		t.Fatalf("page %d: %d, want 507", MaxPages+1, w.Code)
+	}
+	if w := e.push(http.MethodPut, "p0", []byte(`{"a":1}`), now.Add(time.Second), nil); w.Code != http.StatusNoContent {
+		t.Fatalf("overwrite when full: %d", w.Code)
+	}
+	e.push(http.MethodDelete, "p1", nil, now.Add(time.Second), nil)
+	if w := e.push(http.MethodPut, "one-too-many", []byte(`{}`), now.Add(time.Second), nil); w.Code != http.StatusNoContent {
+		t.Fatalf("new page after a delete: %d", w.Code)
+	}
+}
+
+func TestReplayGuard(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "relay.json")
+	e := newEnv(t, Config{DataFile: file})
+	t0 := e.clock.Now()
+	if w := e.push(http.MethodPut, "main", []byte(`{"v":1}`), t0, nil); w.Code != http.StatusNoContent {
+		t.Fatalf("first: %d", w.Code)
+	}
+	if w := e.push(http.MethodPut, "main", []byte(`{"v":2}`), t0.Add(2*time.Second), nil); w.Code != http.StatusNoContent {
+		t.Fatalf("second: %d", w.Code)
+	}
+	// The first push replayed (older) and the second replayed (equal) are
+	// refused; so is an older DELETE. None of it counts against the IP.
+	for i := 0; i < 12; i++ {
+		if w := e.push(http.MethodPut, "main", []byte(`{"v":1}`), t0, nil); w.Code != http.StatusConflict {
+			t.Fatalf("older replay %d: %d, want 409", i, w.Code)
+		}
+	}
+	if w := e.push(http.MethodPut, "main", []byte(`{"v":2}`), t0.Add(2*time.Second), nil); w.Code != http.StatusConflict {
+		t.Fatalf("equal replay: %d, want 409", w.Code)
+	}
+	if w := e.push(http.MethodDelete, "main", nil, t0.Add(time.Second), nil); w.Code != http.StatusConflict {
+		t.Fatalf("older DELETE: %d, want 409", w.Code)
+	}
+	if e.page("main")["v"] != float64(2) {
+		t.Fatal("a replay changed the page")
+	}
+	if w := e.push(http.MethodPut, "main", []byte(`{"v":3}`), t0.Add(3*time.Second), nil); w.Code != http.StatusNoContent {
+		t.Fatalf("newer push: %d", w.Code)
+	}
+	// PUT replays after a DELETE do not bring the page back.
+	if w := e.push(http.MethodDelete, "main", nil, t0.Add(4*time.Second), nil); w.Code != http.StatusNoContent {
+		t.Fatalf("DELETE: %d", w.Code)
+	}
+	for _, d := range []time.Duration{3 * time.Second, 4 * time.Second} {
+		if w := e.push(http.MethodPut, "main", []byte(`{"v":3}`), t0.Add(d), nil); w.Code != http.StatusConflict {
+			t.Fatalf("PUT replay at +%v after DELETE: %d, want 409", d, w.Code)
+		}
+	}
+	if w := e.get("/api/public/status/main"); w.Code != http.StatusNotFound {
+		t.Fatalf("page came back: %d", w.Code)
+	}
+
+	// The guard survives a restart: pages and tombstones.
+	e.push(http.MethodPut, "kept", []byte(`{"v":1}`), t0.Add(5*time.Second), nil)
+	if err := e.relay.Close(); err != nil {
+		t.Fatal(err)
+	}
+	clock := &fakeClock{t: t0.Add(10 * time.Second)}
+	r2, err := New(Config{Secret: testSecret, DataFile: file}, clock.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r2.Close()
+	e2 := &env{t: t, clock: clock, relay: r2, h: r2.Handler(nil)}
+	if w := e2.push(http.MethodPut, "kept", []byte(`{"v":0}`), t0.Add(5*time.Second), nil); w.Code != http.StatusConflict {
+		t.Fatalf("replay after restart: %d, want 409", w.Code)
+	}
+	if w := e2.push(http.MethodPut, "main", []byte(`{"v":3}`), t0.Add(4*time.Second), nil); w.Code != http.StatusConflict {
+		t.Fatalf("PUT replay after DELETE and restart: %d, want 409", w.Code)
+	}
+	if w := e2.push(http.MethodPut, "main", []byte(`{"v":4}`), t0.Add(6*time.Second), nil); w.Code != http.StatusNoContent {
+		t.Fatalf("newer PUT after DELETE: %d", w.Code)
+	}
+}
+
+func TestTombstonesExpireAndAreCapped(t *testing.T) {
+	e := newEnv(t, Config{})
+	t0 := e.clock.Now()
+	e.push(http.MethodDelete, "old", nil, t0, nil)
+	e.clock.Add(MaxSkew + 6*time.Second)
+	now := e.clock.Now()
+	for i := 0; i < maxTombstones+50; i++ {
+		e.push(http.MethodDelete, "d"+strconv.Itoa(i), nil, now, nil)
+	}
+	e.relay.mu.Lock()
+	n := len(e.relay.tombs)
+	_, old := e.relay.tombs["old"]
+	e.relay.mu.Unlock()
+	if n > maxTombstones || old {
+		t.Fatalf("%d tombstones (cap %d), expired one kept: %v", n, maxTombstones, old)
+	}
+}
+
+func TestRenderedPageCached(t *testing.T) {
+	e := newEnv(t, Config{})
+	e.push(http.MethodPut, "main", []byte(`{"v":1}`), e.clock.Now(), nil)
+	a, b := e.get("/api/public/status/main").Body.String(), e.get("/api/public/status/main").Body.String()
+	if a != b || e.relay.renders.Load() != 1 {
+		t.Fatalf("renders = %d", e.relay.renders.Load())
+	}
+	e.clock.Add(time.Second)
+	e.push(http.MethodPut, "main", []byte(`{"v":2}`), e.clock.Now(), nil)
+	if e.page("main")["v"] != float64(2) || e.relay.renders.Load() != 2 {
+		t.Fatalf("after a push: renders = %d", e.relay.renders.Load())
+	}
+	e.clock.Add(DefaultStale + time.Second)
+	if e.page("main")["relay"].(map[string]any)["stale"] != true {
+		t.Fatal("cached fresh answer served when stale")
+	}
+	e.page("main")
+	if n := e.relay.renders.Load(); n != 3 {
+		t.Fatalf("renders = %d, want 3", n)
+	}
+}
+
+func TestNewNeedsWritableDataDir(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "missing-dir", "relay.json")
+	if _, err := New(Config{Secret: testSecret, DataFile: file}, newClock().Now); err == nil {
+		t.Fatal("a data file in a missing directory accepted")
+	}
+}
+
+func TestRefusalLogsRateLimited(t *testing.T) {
+	e := newEnv(t, Config{})
+	now := e.clock.Now()
+	for i := 0; i < 20; i++ {
+		ip := "198.51.100." + strconv.Itoa(i)
+		e.push(http.MethodPut, "main", []byte(pageBody), now, func(r *http.Request) {
+			r.RemoteAddr = ip + ":1"
+			r.Header.Set("X-UF-Signature", "00")
+		})
+	}
+	if n := strings.Count(e.logs.String(), "push refused"); n != 1 {
+		t.Fatalf("%d refusal lines in one second, want 1", n)
+	}
+	e.clock.Add(time.Second)
+	e.push(http.MethodPut, "main", []byte(pageBody), now, func(r *http.Request) { r.Header.Set("X-UF-Signature", "00") })
+	logs := e.logs.String()
+	if n := strings.Count(logs, "push refused"); n != 2 || !strings.Contains(logs, "suppressed=19") {
+		t.Fatalf("%d lines, logs:\n%s", n, logs)
+	}
+}
+
+func TestShortenKeepsRunes(t *testing.T) {
+	s := shorten(strings.Repeat("é", 40))
+	if !utf8.ValidString(s) {
+		t.Fatalf("shorten cut a rune: %q", s)
+	}
+	if shorten("main") != "main" {
+		t.Fatal("short slug changed")
+	}
+}
+
+func TestUnknownAPIIsJSON404(t *testing.T) {
+	r, _ := New(Config{Secret: testSecret}, newClock().Now)
+	defer r.Close()
+	h := r.Handler(fstest.MapFS{"index.html": {Data: []byte("x")}})
+	for _, p := range []string{"/api/v1/auth/me", "/api/v1/status-pages", "/api/other"} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, p, nil))
+		var m map[string]string
+		if w.Code != http.StatusNotFound || !strings.HasPrefix(w.Header().Get("Content-Type"), "application/json") ||
+			json.Unmarshal(w.Body.Bytes(), &m) != nil || m["error"] == "" {
+			t.Errorf("%s: %d %q %q", p, w.Code, w.Header().Get("Content-Type"), w.Body.String())
+		}
 	}
 }
