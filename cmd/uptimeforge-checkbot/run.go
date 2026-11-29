@@ -52,12 +52,10 @@ func (b *Bot) run(ctx context.Context, lg *slog.Logger, s *session, p *Picker) {
 
 	ids := p.pickedIDs()
 	lines := make(map[string]Line, len(ids))
-	card, kb := ResultCard(p, lines, false, b.clock())
-	s.ed.push(b.nextSeq(), true, card, kb) // the answer to «Проверить»: at once
 	got := 0
-	// A panic below must not leave the user locked out or the card running:
-	// the cleanup frees the slot and shows the final state. released is set,
-	// under b.mu, by the paths that do it themselves.
+	// A panic below, from the first card on, must not leave the user locked
+	// out or the card running: the cleanup frees the slot and shows the final
+	// state. released is set, under b.mu, by the paths that do it themselves.
 	released := false
 	defer func() {
 		if released {
@@ -78,6 +76,8 @@ func (b *Bot) run(ctx context.Context, lg *slog.Logger, s *session, p *Picker) {
 			s.ed.push(seq, true, card, kb)
 		}()
 	}()
+	card, kb := ResultCard(p, lines, false, b.clock())
+	s.ed.push(b.nextSeq(), true, card, kb) // the answer to «Проверить»: at once
 	done, err := b.api.Check(ctx, p.Target.APITarget(), ids, func(l Line) {
 		lines[l.Location] = l
 		got++
@@ -90,7 +90,7 @@ func (b *Bot) run(ctx context.Context, lg *slog.Logger, s *session, p *Picker) {
 		logAPIError(lg, "checks", kind, err)
 		// The reply, then the picker back on the card, then the phase:
 		// whoever sees the run over sees all of it done.
-		b.fail(ctx, lg, kind, n, s.replyTo)
+		b.fail(ctx, lg, kind, n, addressee{msg: s.replyTo, who: &p.Author})
 		card, kb, seq := func() (Card, *Keyboard, uint64) {
 			b.mu.Lock()
 			defer b.mu.Unlock()

@@ -43,6 +43,10 @@ const (
 	pickerTTL = 10 * time.Minute // a picker nobody presses expires
 	resultTTL = 30 * time.Minute // a result keeps its buttons this long
 	errorTTL  = 60 * time.Second // short error replies are deleted after this
+	rightsTTL = 10 * time.Minute // the bot's own delete right, once asked, is trusted this long
+	// deleteTimeout bounds the delete of a message with a key, which goes
+	// out even while the process stops.
+	deleteTimeout = 15 * time.Second
 )
 
 type phase int
@@ -83,6 +87,8 @@ type Bot struct {
 	running  map[int64]int // runs going, per author
 	noticed  bool          // the "give me delete rights" notice was shown
 	noticing bool          // ... is being sent
+	rightsAt time.Time     // when the bot's delete right was last asked (zero: never)
+	rightsOK bool          // ... and the answer
 
 	seq   atomic.Uint64  // orders the states of the cards (editor.push)
 	work  sync.WaitGroup // handlers and runs
@@ -270,65 +276,73 @@ func (b *Bot) onMessage(ctx context.Context, upd int, m *Message) {
 		b.reply(ctx, lg, "help", HelpCard(), m.ID, false)
 		return
 	}
-	// hide deletes the target's message; replies then answer the mention, or
-	// nothing when the mention itself was deleted.
-	replyTo := m.ID
-	deleted := false
+	// hide deletes the target's message (once); replies then answer the
+	// mention, or nothing when the mention itself was deleted. A delete that
+	// fails leaves the key visible, and the cards say so.
+	author := *m.From
+	to := addressee{msg: m.ID, who: &author}
+	deleted, tried := false, false
 	hide := func() {
-		if deleted = b.deleteSecret(ctx, lg, src); deleted && src == m {
-			replyTo = 0
+		if tried {
+			return
 		}
+		tried = true
+		deleted = b.deleteSecret(ctx, lg, src)
+		to.undeleted = !deleted
+		if deleted && src == m {
+			to.msg = 0
+		}
+	}
+	// Credentials are known from the target itself: they go before anything
+	// else is done with it, the hub's detect included.
+	if credentialed(t) {
+		hide()
 	}
 	if t.Kind == KindTGSocks || isHysteria(t) {
 		// The API cannot check these; nothing is sent to it.
-		if credentialed(t) {
-			hide()
-		}
 		kind := ErrHysteria
 		if t.Kind == KindTGSocks {
 			kind = ErrSocksLink
 		}
-		b.fail(ctx, lg, kind, 0, replyTo)
+		b.fail(ctx, lg, kind, 0, to)
 		return
 	}
 
 	det, err := b.api.Detect(ctx, t.APITarget())
 	if err != nil {
-		if ctx.Err() == nil && credentialed(t) {
-			hide()
-		}
-		b.apiFailed(ctx, lg, "detect", err, replyTo)
+		b.apiFailed(ctx, lg, "detect", err, to)
 		return
 	}
-	if det.Secret || credentialed(t) {
+	if det.Secret {
 		hide()
 	}
 	all, err := b.api.Locations(ctx)
 	if err != nil {
-		b.apiFailed(ctx, lg, "locations", err, replyTo)
+		b.apiFailed(ctx, lg, "locations", err, to)
 		return
 	}
 	locs := pickerLocations(all, det)
 	if len(locs) == 0 {
-		b.fail(ctx, lg, ErrNoPoints, 0, replyTo)
+		b.fail(ctx, lg, ErrNoPoints, 0, to)
 		return
 	}
 
 	p := &Picker{
-		ID: b.newID(), Author: *m.From, Target: t, Det: det,
-		Locs: locs, Picked: make([]bool, len(locs)), Deleted: deleted, Note: t.Note, At: b.clock(),
+		ID: b.newID(), Author: author, Target: t, Det: det,
+		Locs: locs, Picked: make([]bool, len(locs)), Deleted: deleted, Undeleted: to.undeleted,
+		Note: t.Note, At: b.clock(),
 	}
 	card, kb := PickerCard(p)
-	ref, err := b.tg.SendCard(ctx, b.cfg.Chat, b.cfg.Thread, card, kb, replyTo)
+	ref, err := b.tg.SendCard(ctx, b.cfg.Chat, b.cfg.Thread, card, kb, to.msg)
 	if err != nil {
 		lg.Warn("checkbot: picker not sent", "outcome", "send_failed", "err", err)
 		if deleted && ctx.Err() == nil {
 			// The key is gone and nothing came instead: say something.
-			b.fail(ctx, lg, ErrServiceDown, 0, replyTo)
+			b.fail(ctx, lg, ErrServiceDown, 0, to)
 		}
 		return
 	}
-	s := &session{p: p, ref: ref, replyTo: replyTo, phase: phasePicking, touched: b.clock(), ed: newEditor(b, ref)}
+	s := &session{p: p, ref: ref, replyTo: to.msg, phase: phasePicking, touched: b.clock(), ed: newEditor(b, ref)}
 	if s.replyTo == 0 {
 		s.replyTo = ref.ID
 	}
@@ -341,9 +355,16 @@ func (b *Bot) onMessage(ctx context.Context, upd int, m *Message) {
 
 // deleteSecret deletes the message with a secret. Without the right to, the
 // topic is told once per process (the notice stays: it is for the admins),
-// and the check goes on.
+// and the check goes on. The delete goes out even when ctx ends (the
+// process stops): the key must not stay because of that.
 func (b *Bot) deleteSecret(ctx context.Context, lg *slog.Logger, m *Message) bool {
-	err := b.tg.Delete(ctx, b.cfg.Chat, m.ID)
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deleteTimeout)
+	defer cancel()
+	err := b.tg.Delete(dctx, b.cfg.Chat, m.ID)
+	if errors.Is(err, ErrNotDeletable) && !b.mayDelete(dctx, lg) {
+		// Telegram says "can't be deleted" also once the right is taken away.
+		err = ErrNoRights
+	}
 	switch {
 	case err == nil:
 		return true
@@ -357,7 +378,7 @@ func (b *Bot) deleteSecret(ctx context.Context, lg *slog.Logger, m *Message) boo
 		b.noticing = b.noticing || show
 		b.mu.Unlock()
 		if show {
-			sent := b.reply(ctx, lg, kindNames[ErrNoDeleteRights], ErrorCard(ErrNoDeleteRights, 0), m.ID, false)
+			sent := b.reply(ctx, lg, kindNames[ErrNoDeleteRights], ErrorCard(ErrNoDeleteRights, 0, nil, false), m.ID, false)
 			b.mu.Lock()
 			b.noticing = false
 			b.noticed = b.noticed || sent
@@ -367,6 +388,39 @@ func (b *Bot) deleteSecret(ctx context.Context, lg *slog.Logger, m *Message) boo
 		lg.Warn("checkbot: message with a key not deleted", "outcome", "delete_failed", "err", err)
 	}
 	return false
+}
+
+// mayDelete reports whether the bot holds the right to delete messages in
+// the group, asked of Telegram at most once per rightsTTL. When it cannot be
+// asked, the answer is yes: the notice is for a right known to be missing.
+func (b *Bot) mayDelete(ctx context.Context, lg *slog.Logger) bool {
+	now := b.clock()
+	b.mu.Lock()
+	if !b.rightsAt.IsZero() && now.Sub(b.rightsAt) < rightsTTL {
+		defer b.mu.Unlock()
+		return b.rightsOK
+	}
+	b.mu.Unlock()
+	if b.cfg.BotID == 0 {
+		return true
+	}
+	ok, err := b.tg.CanDelete(ctx, b.cfg.Chat, b.cfg.BotID)
+	if err != nil {
+		lg.Warn("checkbot: delete right not checked", "err", err)
+		return true
+	}
+	b.mu.Lock()
+	b.rightsAt, b.rightsOK = now, ok
+	b.mu.Unlock()
+	return ok
+}
+
+// addressee is whom a short reply answers: the message (0: none), its
+// author (nil: no one), and whether the author's key could not be deleted.
+type addressee struct {
+	msg       int
+	who       *User
+	undeleted bool
 }
 
 // reply posts a short card answering replyTo (0: none). A temporary one is
@@ -388,18 +442,18 @@ func (b *Bot) reply(ctx context.Context, lg *slog.Logger, outcome string, card C
 	return true
 }
 
-func (b *Bot) fail(ctx context.Context, lg *slog.Logger, kind ErrKind, n int, replyTo int) {
-	b.reply(ctx, lg, kindNames[kind], ErrorCard(kind, n), replyTo, true)
+func (b *Bot) fail(ctx context.Context, lg *slog.Logger, kind ErrKind, n int, to addressee) {
+	b.reply(ctx, lg, kindNames[kind], ErrorCard(kind, n, to.who, to.undeleted), to.msg, true)
 }
 
 // apiFailed answers a failed API call, unless the process is stopping.
-func (b *Bot) apiFailed(ctx context.Context, lg *slog.Logger, step string, err error, replyTo int) {
+func (b *Bot) apiFailed(ctx context.Context, lg *slog.Logger, step string, err error, to addressee) {
 	if ctx.Err() != nil {
 		return
 	}
 	kind, n := errKind(err)
 	logAPIError(lg, step, kind, err)
-	b.fail(ctx, lg, kind, n, replyTo)
+	b.fail(ctx, lg, kind, n, to)
 }
 
 // logAPIError: the hub down (401 among these: the token needs a look) is an
@@ -495,6 +549,15 @@ type press struct {
 // onPress answers a press at once and leaves the rest to a handler.
 func (b *Bot) onPress(ctx context.Context, upd int, cb *Callback) {
 	if !b.inTopic(cb.Message) {
+		// One of the bot's buttons on a message out of reach (older than
+		// 48 hours, so Telegram sends it without its topic) still gets an
+		// answer, so no spinner stays; anything else is not ours.
+		if _, _, _, ok := parseData(cb.Data); ok {
+			if err := b.tg.Answer(ctx, cb.ID, toastStale); err != nil {
+				b.log.Warn("checkbot: press not answered", "update", upd, "err", err)
+			}
+			b.log.Info("checkbot: press", "update", upd, "outcome", "stale_elsewhere")
+		}
 		return
 	}
 	lg := b.log.With("update", upd, "chat", cb.Message.Chat.ID, "thread", cb.Message.Thread)
@@ -605,7 +668,8 @@ func (b *Bot) reopen(ctx context.Context, lg *slog.Logger, s *session) {
 	var card Card
 	var kb *Keyboard
 	var seq uint64
-	noPoints, replyTo := false, 0
+	noPoints := false
+	var to addressee
 	func() {
 		b.mu.Lock()
 		defer b.mu.Unlock()
@@ -614,7 +678,8 @@ func (b *Bot) reopen(ctx context.Context, lg *slog.Logger, s *session) {
 			if len(locs) == 0 {
 				s.phase = phaseDone
 				s.touched = b.clock()
-				noPoints, replyTo = true, s.replyTo
+				author := s.p.Author
+				noPoints, to = true, addressee{msg: s.replyTo, who: &author}
 				return
 			}
 			picked := map[string]bool{}
@@ -631,7 +696,7 @@ func (b *Bot) reopen(ctx context.Context, lg *slog.Logger, s *session) {
 		seq = b.nextSeq()
 	}()
 	if noPoints {
-		b.fail(ctx, lg, ErrNoPoints, 0, replyTo)
+		b.fail(ctx, lg, ErrNoPoints, 0, to)
 		return
 	}
 	s.ed.push(seq, true, card, kb)

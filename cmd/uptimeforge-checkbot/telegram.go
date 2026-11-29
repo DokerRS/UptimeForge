@@ -90,9 +90,10 @@ type Ref struct {
 }
 
 type User struct {
-	ID       int64  `json:"id"`
-	Username string `json:"username"`
-	IsBot    bool   `json:"is_bot"`
+	ID        int64  `json:"id"`
+	Username  string `json:"username"`
+	FirstName string `json:"first_name"`
+	IsBot     bool   `json:"is_bot"`
 }
 
 type Chat struct {
@@ -563,6 +564,19 @@ func (t *TG) Delete(ctx context.Context, chat int64, msg int) error {
 		return nil
 	}
 	return err
+}
+
+// CanDelete reports whether user (the bot itself) may delete others'
+// messages in chat: the creator may, an admin with can_delete_messages may.
+func (t *TG) CanDelete(ctx context.Context, chat, user int64) (bool, error) {
+	var m struct {
+		Status    string `json:"status"`
+		CanDelete bool   `json:"can_delete_messages"`
+	}
+	if err := t.call(ctx, "getChatMember", chat, map[string]any{"chat_id": chat, "user_id": user}, callTimeout, &m); err != nil {
+		return false, err
+	}
+	return m.Status == "creator" || (m.Status == "administrator" && m.CanDelete), nil
 }
 
 // Answer answers a button press; a non-empty text shows as a toast. It goes

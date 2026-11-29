@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -911,8 +912,25 @@ func TestIgnoresOtherChatsAndTopics(t *testing.T) {
 		h.handle(Update{Callback: &Callback{ID: "cbx", Data: "p:pk1:t:0", From: botAlice, Message: &where}})
 	}
 	h.handle(Update{Callback: &Callback{ID: "cby", Data: "p:pk1:t:0", From: botAlice}}) // no message
+	// An inaccessible message (older than 48 h): chat and id, no topic.
+	h.handle(Update{Callback: &Callback{ID: "cbz", Data: "p:pk1:go", From: botAlice, Message: &Message{ID: card, Chat: Chat{ID: botChat}}}})
+	// Each looks like one of the bot's buttons: answered, so no spinner
+	// stays, and nothing else is done.
+	got := h.tg.since(n)
+	botWant(t, got, "answerCallbackQuery", "answerCallbackQuery", "answerCallbackQuery", "answerCallbackQuery")
+	for _, c := range got {
+		if botToast(c) != toastStale {
+			t.Errorf("toast %q, want %q", botToast(c), toastStale)
+		}
+	}
+	if h.b.sessions["pk1"].p.count() != 0 {
+		t.Error("a press from elsewhere toggled a point")
+	}
+	// Data that is not the bot's, from elsewhere: ignored.
+	n = h.tg.count()
+	h.handle(Update{Callback: &Callback{ID: "cbw", Data: "vote:1", From: botAlice, Message: &Message{ID: card, Chat: Chat{ID: -100777}}}})
 	if got := h.tg.since(n); len(got) != 0 {
-		t.Fatalf("presses from elsewhere made calls %v", botMethods(got))
+		t.Fatalf("a foreign press made calls %v", botMethods(got))
 	}
 }
 
@@ -1335,8 +1353,8 @@ func TestDeleteRightsNoticeOnce(t *testing.T) {
 			got := h.tg.all()
 			botWant(t, got, "deleteMessage", "sendRichMessage", "sendRichMessage")
 			botWantSent(t, got[1], m.ID, "🔐 Дайте боту право удалять сообщения")
-			// The key is still there, so the picker answers it and says nothing about deleting.
-			botWantSent(t, got[2], m.ID, pickerTitle)
+			// The key is still there, so the picker answers it and warns it stayed.
+			botWantSent(t, got[2], m.ID, pickerTitle, pickerUndeleted)
 			if strings.Contains(botHTML(got[2]), pickerDeleted) {
 				t.Error("the picker says the message was deleted")
 			}
@@ -1359,33 +1377,113 @@ func TestDeleteRightsNoticeOnce(t *testing.T) {
 	}
 }
 
-// TestOldMessageNoRightsNotice: a message Telegram will not let anyone
-// delete (older than 48 hours) says nothing about the bot's rights: the
-// picker comes, without the notice and without saying it was deleted.
-func TestOldMessageNoRightsNotice(t *testing.T) {
+// botMember answers getChatMember for the bot itself.
+func botMember(t *testing.T, body map[string]any, status string, canDelete bool) (int, string) {
+	t.Helper()
+	if botInt(body["chat_id"]) != botChat || botInt(body["user_id"]) != botSelfID {
+		t.Errorf("getChatMember %v, want the bot in the group", body)
+	}
+	b, _ := json.Marshal(map[string]any{"ok": true, "result": map[string]any{
+		"status": status, "user": map[string]any{"id": botSelfID, "is_bot": true}, "can_delete_messages": canDelete}})
+	return 200, string(b)
+}
+
+// TestUndeletableMessage: Telegram says "message can't be deleted" both for
+// a message older than 48 hours and when the bot lost its right, so the bot
+// asks for its own rights. Without the right, the admins get the notice;
+// with it, the message is just too old. Either way the picker warns that
+// the key stayed visible.
+func TestUndeletableMessage(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		status    string
+		canDelete bool
+		notice    bool
+	}{
+		{"old message", "administrator", true, false},
+		{"rights lost", "administrator", false, true},
+		{"no longer an admin", "member", false, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newBotH(t)
+			h.tg.setFail(func(method string, body map[string]any) (int, string) {
+				switch method {
+				case "deleteMessage":
+					return tgFail(400, "Bad Request: message can't be deleted")
+				case "getChatMember":
+					return botMember(t, body, c.status, c.canDelete)
+				}
+				return 0, ""
+			})
+			old := h.topicMsg(botBob, vlessR, nil)
+			m := h.say(botAlice, testBot, old)
+			got := h.tg.all()
+			if c.notice {
+				botWant(t, got, "deleteMessage", "getChatMember", "sendRichMessage", "sendRichMessage")
+				botWantSent(t, got[2], old.ID, "🔐 Дайте боту право удалять сообщения")
+			} else {
+				botWant(t, got, "deleteMessage", "getChatMember", "sendRichMessage")
+				if !strings.Contains(h.logs.String(), "outcome=not_deletable") {
+					t.Errorf("no not_deletable outcome in the logs:\n%s", h.logs.String())
+				}
+			}
+			picker := got[len(got)-1]
+			botWantSent(t, picker, m.ID, pickerTitle, "<blockquote>"+pickerUndeleted+"</blockquote>")
+			if strings.Contains(botHTML(picker), pickerDeleted) {
+				t.Error("the picker says the message was deleted")
+			}
+			for _, x := range got[:len(got)-1] {
+				if strings.Contains(botHTML(x), "🔐") != c.notice && x.Method == "sendRichMessage" {
+					t.Errorf("rights notice shown = %v, want %v", !c.notice, c.notice)
+				}
+			}
+		})
+	}
+}
+
+// TestRightsCheckCached: the bot's rights are asked once per rightsTTL.
+func TestRightsCheckCached(t *testing.T) {
 	h := newBotH(t)
-	h.tg.setFail(func(method string, _ map[string]any) (int, string) {
-		if method == "deleteMessage" {
+	h.tg.setFail(func(method string, body map[string]any) (int, string) {
+		switch method {
+		case "deleteMessage":
 			return tgFail(400, "Bad Request: message can't be deleted")
+		case "getChatMember":
+			return botMember(t, body, "administrator", true)
 		}
 		return 0, ""
 	})
-	old := h.topicMsg(botBob, vlessR, nil)
-	m := h.say(botAlice, testBot, old)
-	got := h.tg.all()
-	botWant(t, got, "deleteMessage", "sendRichMessage")
-	botWantSent(t, got[1], m.ID, pickerTitle)
-	if strings.Contains(botHTML(got[1]), pickerDeleted) {
-		t.Error("the picker says the message was deleted")
+	asks := func() int { return len(botMethodsOf(h.tg.all(), "getChatMember")) }
+	h.say(botAlice, testBot+" "+vlessR, nil)
+	h.say(botAlice, testBot+" "+vlessWS, nil)
+	if asks() != 1 {
+		t.Fatalf("%d rights checks, want 1", asks())
 	}
-	for _, c := range got {
-		if strings.Contains(botHTML(c), "🔐") {
-			t.Fatal("the delete-rights notice was shown for an old message")
+	h.clk.Advance(rightsTTL)
+	h.say(botAlice, testBot+" "+trojanG, nil)
+	if asks() != 2 {
+		t.Fatalf("%d rights checks after rightsTTL, want 2", asks())
+	}
+}
+
+// TestUndeletedKeyErrorReply: when the key could not be deleted and the
+// request ends in an error reply, that reply carries the warning.
+func TestUndeletedKeyErrorReply(t *testing.T) {
+	h := newBotH(t)
+	h.tg.setFail(func(method string, body map[string]any) (int, string) {
+		switch method {
+		case "deleteMessage":
+			return tgFail(400, "Bad Request: message can't be deleted")
+		case "getChatMember":
+			return botMember(t, body, "administrator", true)
 		}
-	}
-	if !strings.Contains(h.logs.String(), "outcome=not_deletable") {
-		t.Errorf("no not_deletable outcome in the logs:\n%s", h.logs.String())
-	}
+		return 0, ""
+	})
+	h.hub.set(func(h *botHub) { h.detect = func(string) (int, string) { return botFail(503, "unavailable") } })
+	m := h.say(botAlice, testBot+" "+vlessR, nil)
+	got := h.tg.all()
+	botWant(t, got, "deleteMessage", "getChatMember", "sendRichMessage")
+	botWantSent(t, got[2], m.ID, "⚠️ Сервис проверок недоступен", "<blockquote>"+pickerUndeleted+"</blockquote>", "👤 @alice")
 }
 
 // TestDeleteRightsNoticeAfterFailedSend: a notice that could not be sent
@@ -2181,4 +2279,155 @@ func TestFloodWaitHonoured(t *testing.T) {
 	}
 	last := got[len(got)-1]
 	botWantEdit(t, last, card, botResultKB, "✅ Доступно со всех 3 точек")
+}
+
+// TestCredentialsDeletedBeforeDetect: a target that carries credentials
+// (keys, MTProxy links, a site with a login) is deleted before the hub hears
+// of it; one only detect calls secret is deleted after detect.
+func TestCredentialsDeletedBeforeDetect(t *testing.T) {
+	cases := []struct {
+		name, text   string
+		secret       bool // what detect says
+		deletedFirst bool
+	}{
+		{"key", testBot + " " + vlessR, true, true},
+		{"mtproxy", testBot + " " + tgProxy, true, true},
+		{"site with a login", testBot + " https://user:Pa55@example.com/", false, true},
+		{"secret by detect only", testBot + " https://example.com/", true, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := newBotH(t)
+			var deletesAtDetect atomic.Int32
+			deletesAtDetect.Store(-1)
+			h.hub.set(func(hub *botHub) {
+				hub.detect = func(string) (int, string) {
+					deletesAtDetect.Store(int32(len(botMethodsOf(h.tg.all(), "deleteMessage"))))
+					return 200, botDetectJSON("xray", "vless://…@194.26.229.27:443", c.secret, botEligible)
+				}
+			})
+			m := h.say(botAlice, c.text, nil)
+			got := h.tg.all()
+			botWant(t, got, "deleteMessage", "sendRichMessage")
+			if int(botInt(got[0].Body["message_id"])) != m.ID {
+				t.Errorf("deleted %v, want %d", got[0].Body["message_id"], m.ID)
+			}
+			want := int32(0)
+			if c.deletedFirst {
+				want = 1
+			}
+			if d := deletesAtDetect.Load(); d != want {
+				t.Errorf("deletes when detect ran: %d, want %d", d, want)
+			}
+		})
+	}
+}
+
+func botMethodsOf(cs []botCall, method string) []botCall {
+	var out []botCall
+	for _, c := range cs {
+		if c.Method == method {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// TestCredentialsDeletedOnShutdown: a key that comes in while the process
+// stops is still deleted; nothing else is said.
+func TestCredentialsDeletedOnShutdown(t *testing.T) {
+	h := newBotH(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	h.ctx = ctx
+	m := h.say(botAlice, testBot+" "+vlessR, nil)
+	got := h.tg.all()
+	botWant(t, got, "deleteMessage")
+	if int(botInt(got[0].Body["message_id"])) != m.ID {
+		t.Errorf("deleted %v, want %d", got[0].Body["message_id"], m.ID)
+	}
+}
+
+// TestRunPanicAtStart: a panic before the run's first card still frees the
+// author's slot and leaves a final card.
+func TestRunPanicAtStart(t *testing.T) {
+	h := newBotH(t)
+	var panics atomic.Int32
+	h.b.onPanic = func(string, any) { panics.Add(1) }
+	var armed atomic.Bool
+	h.b.clock = func() time.Time {
+		// The first time run itself asks the time: for its first card.
+		if pc, _, _, ok := runtime.Caller(1); ok && strings.HasSuffix(runtime.FuncForPC(pc).Name(), ".(*Bot).run") && armed.CompareAndSwap(true, false) {
+			panic("boom")
+		}
+		return h.clk.Now()
+	}
+	checks := func() int {
+		n := 0
+		for _, p := range h.hub.paths() {
+			if strings.HasSuffix(p, "/checks") {
+				n++
+			}
+		}
+		return n
+	}
+	card := h.pickerFor(botAlice, testBot+" "+vlessR)
+	h.press(botAlice, card, "p:pk1:t:0")
+	armed.Store(true)
+	h.press(botAlice, card, "p:pk1:go")
+	h.waitFor("the panic", func() bool { return panics.Load() >= 1 })
+	h.settle()
+	h.b.mu.Lock()
+	left := len(h.b.running)
+	phase := h.b.sessions["pk1"].phase
+	h.b.mu.Unlock()
+	if left != 0 || phase != phaseDone {
+		t.Fatalf("running=%d phase=%v, want 0 and done", left, phase)
+	}
+	if checks() != 0 {
+		t.Fatalf("%d checks, want none before the panic", checks())
+	}
+	var last botCall
+	for _, c := range h.tg.all() {
+		if c.Method == "editMessageText" && int(botInt(c.Body["message_id"])) == card {
+			last = c
+		}
+	}
+	if botKB(last) != botResultKB {
+		t.Errorf("the card's last edit is not a final result:\n%s", botHTML(last))
+	}
+	n := h.tg.count()
+	h.press(botAlice, card, "p:pk1:again")
+	h.settle()
+	if botToast(h.tg.since(n)[0]) == toastBusy {
+		t.Fatal("the user is still locked out")
+	}
+	if checks() != 1 {
+		t.Errorf("%d checks after «Ещё раз», want 1", checks())
+	}
+}
+
+// TestErrorRepliesNameTheAuthor: the author's message may be gone (a key is
+// deleted), so a short error reply says whom it answers: @username, or the
+// first name without one.
+func TestErrorRepliesNameTheAuthor(t *testing.T) {
+	carol := User{ID: 6161, FirstName: "Карина"}
+	for _, c := range []struct {
+		from User
+		want string
+	}{{botAlice, "@alice"}, {carol, "Карина"}} {
+		h := newBotH(t)
+		h.hub.set(func(h *botHub) { h.detect = func(string) (int, string) { return botFail(503, "unavailable") } })
+		h.say(c.from, testBot+" "+vlessR, nil)
+		got := h.tg.all()
+		botWant(t, got, "deleteMessage", "sendRichMessage")
+		botWantSent(t, got[1], 0, "⚠️ Сервис проверок недоступен", "👤 "+c.want)
+		if strings.Contains(botHTML(got[1]), "6161") {
+			t.Errorf("the reply shows the user id:\n%s", botHTML(got[1]))
+		}
+	}
+	// The rights notice is for the admins, not for the author.
+	if strings.Contains(ErrorCard(ErrNoDeleteRights, 0, nil, false).Rich, "👤") {
+		t.Error("the rights notice names someone")
+	}
 }

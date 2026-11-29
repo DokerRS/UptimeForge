@@ -3,7 +3,7 @@
 <table bordered compact>
 <tr><td>🎯 Что</td><td><b>Сайт</b></td></tr>
 <tr><td>📍 Куда</td><td><code>example.com/status</code></td></tr>
-<tr><td>👤 Кто</td><td>ID 777</td></tr>
+<tr><td>👤 Кто</td><td>Анна</td></tr>
 </table>
 <p>Выберите точки ниже и нажмите «Проверить» 👇</p>
 <footer>UptimeForge</footer>
@@ -13,7 +13,7 @@
 
 🎯 <b>Что:</b> Сайт
 📍 <b>Куда:</b> <code>example.com/status</code>
-👤 <b>Кто:</b> ID 777
+👤 <b>Кто:</b> Анна
 
 Выберите точки ниже и нажмите «Проверить» 👇
 

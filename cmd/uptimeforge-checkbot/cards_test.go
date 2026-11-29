@@ -69,7 +69,7 @@ func cardKeyPicker(locs []Location, picked ...string) *Picker {
 
 func cardSitePicker(locs []Location, picked ...string) *Picker {
 	p := cardKeyPicker(locs, picked...)
-	p.Author = User{ID: 777}
+	p.Author = User{ID: 777, FirstName: "Анна"} // no username: the first name shows
 	p.Target = Target{Raw: "https://example.com/status", Kind: KindURL}
 	p.Det = Detected{Type: "http", Display: "https://example.com/status", Locations: p.Det.Locations}
 	return p
@@ -115,6 +115,9 @@ func cardCases() []cardCase {
 	del := cardKeyPicker([]Location{cardRT, cardMTS, cardSev, cardDom}, "p_rt", "p_mts", "p_sev", "p_dom")
 	del.Deleted = true
 	pick("picker_deleted_all_picked", del)
+	kept := cardKeyPicker([]Location{cardRT, cardMTS})
+	kept.Undeleted = true
+	pick("picker_not_deleted", kept)
 
 	res4 := cardKeyPicker([]Location{cardRT, cardMTS, cardSev, cardDom}, "p_rt", "p_mts", "p_sev", "p_dom")
 	result("result_running", res4, cardLines(cardUp("p_rt", 184), cardDown("p_dom", "timeout")), false)
@@ -132,13 +135,19 @@ func cardCases() []cardCase {
 
 	add("expired", ExpiredCard(cardKeyPicker(ru3)), nil)
 	add("help", HelpCard(), nil)
+	alice := &User{ID: 4242, Username: "alice"}
 	for _, k := range cardErrKinds {
 		n := 0
 		if k == ErrRateLimited {
 			n = 42
 		}
-		add("error_"+cardErrKindName(k), ErrorCard(k, n), nil)
+		who := alice
+		if k == ErrNoDeleteRights {
+			who = nil // for the admins, not an answer to someone
+		}
+		add("error_"+cardErrKindName(k), ErrorCard(k, n, who, false), nil)
 	}
+	add("error_service_down_not_deleted", ErrorCard(ErrServiceDown, 0, &User{ID: 777, FirstName: "Анна"}, true), nil)
 	return cs
 }
 
@@ -316,7 +325,11 @@ func TestCardsEscape(t *testing.T) {
 	pc, kb := PickerCard(p)
 	rc, _ := ResultCard(p, cardLines(cardDown("p_x", "<bad>&")), true, cardNow)
 	ec := ExpiredCard(p)
-	for name, c := range map[string]Card{"picker": pc, "result": rc, "expired": ec} {
+	nameless := *p
+	nameless.Author = User{ID: 2, FirstName: "<b>&x"}
+	nc, _ := PickerCard(&nameless)
+	er := ErrorCard(ErrServiceDown, 0, &nameless.Author, true)
+	for name, c := range map[string]Card{"picker": pc, "result": rc, "expired": ec, "first name": nc, "error": er} {
 		for kind, s := range map[string]string{"rich": c.Rich, "plain": c.Plain} {
 			for _, raw := range []string{"<b>&x", "a<b>&c", "<r>", "<bad>", "<script>", "<i>&", "1<2>"} {
 				if strings.Contains(s, raw) {
@@ -334,6 +347,11 @@ func TestCardsEscape(t *testing.T) {
 	}
 	if !strings.Contains(pc.Rich, "@&lt;b&gt;&amp;x") {
 		t.Errorf("author not shown escaped: %s", pc.Rich)
+	}
+	for _, c := range []Card{nc, er} {
+		if !strings.Contains(c.Rich, "&lt;b&gt;&amp;x") || !strings.Contains(c.Plain, "&lt;b&gt;&amp;x") {
+			t.Errorf("first name not shown escaped: %s", c.Rich)
+		}
 	}
 	if !strings.Contains(rc.Rich, "&lt;bad&gt;&amp;") {
 		t.Errorf("unknown reason not shown escaped: %s", rc.Rich)
@@ -576,7 +594,7 @@ func TestCardZone(t *testing.T) {
 
 func TestRateLimitedWait(t *testing.T) {
 	for n, want := range map[int]string{0: "1 с", 1: "1 с", 42: "42 с", 119: "119 с", 120: "2 мин", 121: "3 мин", 3600: "60 мин"} {
-		if got := ErrorCard(ErrRateLimited, n).Plain; got != "<b>⏳ Слишком часто. Попробуйте через "+want+"</b>" {
+		if got := ErrorCard(ErrRateLimited, n, nil, false).Plain; got != "<b>⏳ Слишком часто. Попробуйте через "+want+"</b>" {
 			t.Errorf("wait %d: %s", n, got)
 		}
 	}
@@ -677,6 +695,7 @@ func TestReasonWords(t *testing.T) {
 		"bad_response": "неожиданный ответ", "redirects": "слишком много редиректов", "config": "ошибка настройки",
 		"error": "ошибка", "subscription": "подписка недоступна", "dns_mismatch": "подмена DNS",
 		"via": "⚠️ сломан прокси точки", "baseline": "⚠️ у точки нет интернета",
+		"panic": "⚠️ сбой точки",
 	} {
 		if got := ReasonText(in); got != want {
 			t.Errorf("ReasonText(%q) = %q, want %q", in, got, want)
@@ -687,5 +706,22 @@ func TestReasonWords(t *testing.T) {
 	card, _ := ResultCard(p, cardLines(cardDown("p_rt", "via"), cardDown("p_mts", "unreachable")), true, cardNow)
 	if !strings.Contains(card.Rich, "<h3>❌ Недоступно ни с одной точки · без ответа: 1</h3>") {
 		t.Errorf("a point with a broken proxy counts as a verdict:\n%s", card.Rich)
+	}
+}
+
+// TestAuthorName: @username, else the first name (cut short), never the id.
+func TestAuthorName(t *testing.T) {
+	for _, c := range []struct {
+		u    User
+		want string
+	}{
+		{User{ID: 1, Username: "alice", FirstName: "Алиса"}, "@alice"},
+		{User{ID: 2, FirstName: "Карина"}, "Карина"},
+		{User{ID: 3, FirstName: strings.Repeat("Я", 60)}, strings.Repeat("Я", 31) + "…"},
+		{User{ID: 4}, "—"},
+	} {
+		if got := author(c.u); got != c.want {
+			t.Errorf("author(%+v) = %q, want %q", c.u, got, c.want)
+		}
 	}
 }

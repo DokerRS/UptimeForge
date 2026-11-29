@@ -146,7 +146,7 @@ func TestMe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if u != (User{ID: 42, Username: "uf_check_bot", IsBot: true}) {
+	if u != (User{ID: 42, Username: "uf_check_bot", FirstName: "Check", IsBot: true}) {
 		t.Fatalf("Me = %+v", u)
 	}
 	wantCalls(t, f.Calls(), call(t, "getMe", `{}`))
@@ -951,5 +951,27 @@ func TestAnswerShortTimeout(t *testing.T) {
 	}
 	if d := time.Since(start); d > 2*time.Second {
 		t.Fatalf("Answer took %v", d)
+	}
+}
+
+// TestCanDelete reads the bot's own member record: the creator may delete,
+// an admin when can_delete_messages says so, anyone else not.
+func TestCanDelete(t *testing.T) {
+	for _, c := range []struct {
+		result string
+		want   bool
+	}{
+		{`{"status":"creator","user":{"id":7}}`, true},
+		{`{"status":"administrator","user":{"id":7},"can_delete_messages":true}`, true},
+		{`{"status":"administrator","user":{"id":7},"can_delete_messages":false}`, false},
+		{`{"status":"member","user":{"id":7}}`, false},
+		{`{"status":"left","user":{"id":7}}`, false},
+	} {
+		f := newFakeBotAPI(t, func(string, int) (int, string) { return 200, `{"ok":true,"result":` + c.result + `}` })
+		got, err := f.client().CanDelete(context.Background(), -100500, 7)
+		if err != nil || got != c.want {
+			t.Errorf("%s: CanDelete = %v, %v; want %v", c.result, got, err, c.want)
+		}
+		wantCalls(t, f.Calls(), call(t, "getChatMember", `{"chat_id":-100500,"user_id":7}`))
 	}
 }

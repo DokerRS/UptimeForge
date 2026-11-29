@@ -24,15 +24,16 @@ import (
 // Locs is already filtered and sorted for display (pickerLocations); Picked
 // is parallel to it.
 type Picker struct {
-	ID      string
-	Author  User
-	Target  Target
-	Det     Detected
-	Locs    []Location
-	Picked  []bool
-	Deleted bool   // the author's message carried a secret and was deleted
-	Note    string // e.g. noteFirst
-	At      time.Time
+	ID        string
+	Author    User
+	Target    Target
+	Det       Detected
+	Locs      []Location
+	Picked    []bool
+	Deleted   bool   // the author's message carried a secret and was deleted
+	Undeleted bool   // ... and could not be deleted: the key stays visible
+	Note      string // e.g. noteFirst
+	At        time.Time
 }
 
 // ErrKind is a short reply in the topic (ErrorCard).
@@ -210,6 +211,7 @@ var reasons = map[string]reason{
 	"offline":      {"точка офлайн", true},
 	"unavailable":  {"точка не поддерживает", true},
 	"busy":         {"точка занята", true},
+	"panic":        {"сбой точки", true},
 	reasonNoAnswer: {"нет ответа", true},
 }
 
@@ -345,11 +347,19 @@ func where(p *Picker) string {
 	return "—"
 }
 
+// maxFirstName cuts a long first name (Telegram allows 64 characters).
+const maxFirstName = 32
+
+// author names a person as the topic knows them: @username, else the first
+// name (the id means nothing to the people reading).
 func author(u User) string {
-	if u.Username != "" {
+	switch {
+	case u.Username != "":
 		return "@" + esc(u.Username)
+	case strings.TrimSpace(u.FirstName) != "":
+		return esc(truncate(strings.TrimSpace(u.FirstName), maxFirstName))
 	}
-	return "ID " + strconv.FormatInt(u.ID, 10)
+	return "—"
 }
 
 // factsRich / factsPlain: what, where, who.
@@ -374,7 +384,9 @@ func factsPlain(p *Picker) []string {
 const (
 	pickerTitle   = "🔎 Проверка доступности"
 	pickerDeleted = "🔒 Сообщение с ключом удалено, чтобы его не видели остальные."
-	pickerHint    = "Выберите точки ниже и нажмите «Проверить» 👇"
+	// pickerUndeleted: the delete failed (no rights, too old, Telegram down).
+	pickerUndeleted = "⚠️ Не удалось удалить сообщение с ключом — если ключ важен, смените его"
+	pickerHint      = "Выберите точки ниже и нажмите «Проверить» 👇"
 )
 
 // PickerCard is the request card with the point buttons.
@@ -384,6 +396,9 @@ func PickerCard(p *Picker) (Card, *Keyboard) {
 	factsRich(&b, p)
 	if p.Deleted {
 		b.WriteString("<blockquote>" + pickerDeleted + "</blockquote>")
+	}
+	if p.Undeleted {
+		b.WriteString("<blockquote>" + pickerUndeleted + "</blockquote>")
 	}
 	if p.Note != "" {
 		b.WriteString("<p><i>" + esc(p.Note) + "</i></p>")
@@ -396,6 +411,9 @@ func PickerCard(p *Picker) (Card, *Keyboard) {
 	plain = append(plain, "")
 	if p.Deleted {
 		plain = append(plain, "<blockquote>"+pickerDeleted+"</blockquote>")
+	}
+	if p.Undeleted {
+		plain = append(plain, pickerUndeleted)
 	}
 	if p.Note != "" {
 		plain = append(plain, "<i>"+esc(p.Note)+"</i>")
@@ -754,19 +772,33 @@ var errTexts = map[ErrKind]string{
 }
 
 // ErrorCard is a short reply; n is the wait in seconds for ErrRateLimited.
-// An unknown kind reads as the service being unavailable.
-func ErrorCard(kind ErrKind, n int) Card {
+// An unknown kind reads as the service being unavailable. who is the author
+// it answers (nil: no one, as for the rights notice): their message may be
+// gone, so the card names them. undeleted adds the warning that their key
+// could not be deleted.
+func ErrorCard(kind ErrKind, n int, who *User, undeleted bool) Card {
+	var c Card
 	if kind == ErrNotUnderstood {
-		return helpWith("🤔 Не понял, что проверить")
+		c = helpWith("🤔 Не понял, что проверить")
+	} else {
+		text, ok := errTexts[kind]
+		if kind == ErrRateLimited {
+			text, ok = "⏳ Слишком часто. Попробуйте через "+waitText(n), true
+		}
+		if !ok {
+			text = errTexts[ErrServiceDown]
+		}
+		c = Card{Rich: "<p><b>" + text + "</b></p>", Plain: "<b>" + text + "</b>"}
 	}
-	text, ok := errTexts[kind]
-	if kind == ErrRateLimited {
-		text, ok = "⏳ Слишком часто. Попробуйте через "+waitText(n), true
+	if undeleted {
+		c.Rich += "<blockquote>" + pickerUndeleted + "</blockquote>"
+		c.Plain += "\n" + pickerUndeleted
 	}
-	if !ok {
-		text = errTexts[ErrServiceDown]
+	if who != nil {
+		c.Rich += "<p>👤 " + author(*who) + "</p>"
+		c.Plain += "\n👤 " + author(*who)
 	}
-	return Card{Rich: "<p><b>" + text + "</b></p>", Plain: "<b>" + text + "</b>"}
+	return c
 }
 
 // waitText: "42 с" under two minutes, whole minutes (rounded up) above.
