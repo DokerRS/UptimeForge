@@ -1,13 +1,16 @@
 package statusrelay
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -720,11 +723,193 @@ func TestConcurrentPushAndGet(t *testing.T) {
 }
 
 func TestConcurrentBodyReadsBounded(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		wait    time.Duration
+		freeOne bool
+		want    int
+	}{
+		{"every slot stays busy", 100 * time.Millisecond, false, http.StatusServiceUnavailable},
+		{"a slot frees during the wait", 3 * time.Second, true, http.StatusNoContent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t, Config{})
+			e.relay.slotWait = tc.wait
+			now := e.clock.Now()
+			var wg sync.WaitGroup
+			var writers []*io.PipeWriter
+			for i := 0; i < maxReads; i++ {
+				pr, pw := io.Pipe()
+				writers = append(writers, pw)
+				req := httptest.NewRequest(http.MethodPut, "/api/relay/status/main", pr)
+				req.RemoteAddr = "203.0.113." + strconv.Itoa(i+1) + ":1"
+				req.Header.Set("X-UF-Time", strconv.FormatInt(now.Unix(), 10))
+				req.Header.Set("X-UF-Signature", strings.Repeat("0", 64))
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					e.h.ServeHTTP(httptest.NewRecorder(), req)
+				}()
+			}
+			waitFor(t, func() bool { return len(e.relay.reads) == maxReads })
+			if tc.freeOne {
+				go func() {
+					time.Sleep(200 * time.Millisecond)
+					writers[0].CloseWithError(io.ErrUnexpectedEOF)
+				}()
+			}
+			start := time.Now()
+			w := e.push(http.MethodPut, "main", []byte(pageBody), now, nil)
+			if w.Code != tc.want {
+				t.Fatalf("push with every reader busy: %d, want %d", w.Code, tc.want)
+			}
+			if tc.want == http.StatusServiceUnavailable && time.Since(start) < tc.wait {
+				t.Fatalf("503 after %v, before the %v wait", time.Since(start), tc.wait)
+			}
+			for _, pw := range writers {
+				pw.CloseWithError(io.ErrUnexpectedEOF)
+			}
+			wg.Wait()
+			if len(e.relay.reads) != 0 || e.relay.inFlight() != 0 {
+				t.Fatalf("slots left taken: %d global, %d per IP", len(e.relay.reads), e.relay.inFlight())
+			}
+			if w := e.push(http.MethodPut, "main", []byte(pageBody), now.Add(time.Second), nil); w.Code != http.StatusNoContent {
+				t.Fatalf("push after the readers left: %d", w.Code)
+			}
+		})
+	}
+}
+
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal("condition not reached")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// slowPush opens a push over a real connection that sends its headers and
+// a bit of the body, then stalls.
+func slowPush(t *testing.T, addr, xff string, at time.Time) net.Conn {
+	t.Helper()
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	fmt.Fprintf(c, "PUT /api/relay/status/main HTTP/1.1\r\nHost: relay\r\nX-Forwarded-For: %s\r\nX-UF-Time: %d\r\nX-UF-Signature: %s\r\nContent-Length: 1000\r\n\r\n{\"a\":",
+		xff, at.Unix(), strings.Repeat("0", 64))
+	return c
+}
+
+// answer is the status code the relay sent on c, or 0 when none came
+// within d.
+func answer(c net.Conn, d time.Duration) int {
+	c.SetReadDeadline(time.Now().Add(d))
+	line, err := bufio.NewReader(c).ReadString('\n')
+	if err != nil {
+		return 0
+	}
+	f := strings.Fields(line)
+	if len(f) < 2 {
+		return 0
+	}
+	n, _ := strconv.Atoi(f[1])
+	return n
+}
+
+func TestSlowSendersCannotBlockTheHub(t *testing.T) {
+	e := newEnv(t, Config{TrustProxy: true})
+	srv := httptest.NewServer(e.h)
+	t.Cleanup(srv.Close) // after the connections' cleanups
+	addr := srv.Listener.Addr().String()
+	now := e.clock.Now()
+
+	var conns []net.Conn
+	for i := 0; i < maxReads; i++ {
+		conns = append(conns, slowPush(t, addr, "203.0.113.5", now))
+	}
+	// At most perIPInFlight of them hold a slot; the rest get 429 at once.
+	var limited int
+	for _, c := range conns {
+		if answer(c, 500*time.Millisecond) == http.StatusTooManyRequests {
+			limited++
+		}
+	}
+	if limited != maxReads-perIPInFlight {
+		t.Fatalf("%d of %d slow pushes from one IP refused, want %d", limited, maxReads, maxReads-perIPInFlight)
+	}
+	if n := e.relay.inFlight(); n != perIPInFlight {
+		t.Fatalf("%d pushes in flight, want %d", n, perIPInFlight)
+	}
+
+	// The hub, from another IP, gets through right away.
+	body := []byte(pageBody)
+	req, _ := http.NewRequest(http.MethodPut, srv.URL+"/api/relay/status/main", bytes.NewReader(body))
+	req.Header.Set("X-Forwarded-For", "198.51.100.1")
+	req.Header.Set("X-UF-Time", strconv.FormatInt(now.Unix(), 10))
+	req.Header.Set("X-UF-Signature", Sign(testSecret, now, http.MethodPut, "main", body))
+	client := &http.Client{Timeout: 2 * time.Second}
+	start := time.Now()
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("the hub's push: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent || time.Since(start) > 2*time.Second {
+		t.Fatalf("the hub's push: %d after %v", resp.StatusCode, time.Since(start))
+	}
+}
+
+func TestSlowBodyTimesOutAndCounts(t *testing.T) {
+	e := newEnv(t, Config{TrustProxy: true})
+	e.relay.readTimeout = 300 * time.Millisecond
+	e.relay.limitedReadTimeout = 100 * time.Millisecond
+	srv := httptest.NewServer(e.h)
+	t.Cleanup(srv.Close) // after the connections' cleanups
+	addr := srv.Listener.Addr().String()
+	now := e.clock.Now()
+
+	c := slowPush(t, addr, "203.0.113.9", now)
+	if code := answer(c, 3*time.Second); code != http.StatusRequestTimeout {
+		t.Fatalf("slow body: %d, want 408", code)
+	}
+	if n := e.relay.lim.count("203.0.113.9", now); n != 1 {
+		t.Fatalf("failures after a timeout: %d, want 1", n)
+	}
+	waitFor(t, func() bool { return e.relay.inFlight() == 0 })
+
+	// Over the failure limit: one push in flight, on the tighter deadline.
+	e = newEnv(t, Config{TrustProxy: true})
+	e.relay.readTimeout = 10 * time.Second
+	e.relay.limitedReadTimeout = 100 * time.Millisecond
+	for i := 0; i < failLimit; i++ {
+		e.relay.lim.record("203.0.113.9", now)
+	}
+	srv2 := httptest.NewServer(e.h)
+	t.Cleanup(srv2.Close)
+	addr = srv2.Listener.Addr().String()
+	first := slowPush(t, addr, "203.0.113.9", now)
+	waitFor(t, func() bool { return e.relay.inFlight() == 1 })
+	second := slowPush(t, addr, "203.0.113.9", now)
+	if code := answer(second, time.Second); code != http.StatusTooManyRequests {
+		t.Fatalf("second push of a limited IP: %d, want 429", code)
+	}
+	start := time.Now()
+	if code := answer(first, 3*time.Second); code != http.StatusTooManyRequests || time.Since(start) > 2*time.Second {
+		t.Fatalf("slow push of a limited IP: %d after %v, want 429 on the short deadline", code, time.Since(start))
+	}
+}
+
+func TestPerIPInFlightCap(t *testing.T) {
 	e := newEnv(t, Config{})
 	now := e.clock.Now()
 	var wg sync.WaitGroup
 	var writers []*io.PipeWriter
-	for i := 0; i < maxReads; i++ {
+	for i := 0; i < perIPInFlight; i++ {
 		pr, pw := io.Pipe()
 		writers = append(writers, pw)
 		req := httptest.NewRequest(http.MethodPut, "/api/relay/status/main", pr)
@@ -736,22 +921,41 @@ func TestConcurrentBodyReadsBounded(t *testing.T) {
 			e.h.ServeHTTP(httptest.NewRecorder(), req)
 		}()
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for len(e.relay.reads) < maxReads {
-		if time.Now().After(deadline) {
-			t.Fatalf("%d readers in flight, want %d", len(e.relay.reads), maxReads)
-		}
-		time.Sleep(5 * time.Millisecond)
+	waitFor(t, func() bool { return e.relay.inFlight() == perIPInFlight })
+	// Even a valid push from the same IP waits its turn: 429, not counted.
+	w := e.push(http.MethodPut, "main", []byte(pageBody), now, nil)
+	if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") == "" {
+		t.Fatalf("third push from one IP: %d, want 429 with Retry-After", w.Code)
 	}
-	if w := e.push(http.MethodPut, "main", []byte(pageBody), now, nil); w.Code != http.StatusServiceUnavailable {
-		t.Fatalf("push with every reader busy: %d, want 503", w.Code)
+	if n := e.relay.lim.count("192.0.2.1", now); n != 0 {
+		t.Fatalf("the in-flight refusal counted as %d failures", n)
 	}
 	for _, pw := range writers {
 		pw.CloseWithError(io.ErrUnexpectedEOF)
 	}
 	wg.Wait()
 	if w := e.push(http.MethodPut, "main", []byte(pageBody), now, nil); w.Code != http.StatusNoContent {
-		t.Fatalf("push after the readers left: %d", w.Code)
+		t.Fatalf("after the others: %d", w.Code)
+	}
+}
+
+func TestSlotsReleasedOnPanic(t *testing.T) {
+	e := newEnv(t, Config{})
+	e.relay.testHook = func() { panic("boom") }
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("the hook did not run")
+			}
+		}()
+		e.push(http.MethodPut, "main", []byte(pageBody), e.clock.Now(), nil)
+	}()
+	if len(e.relay.reads) != 0 || e.relay.inFlight() != 0 {
+		t.Fatalf("slots left taken: %d global, %d per IP", len(e.relay.reads), e.relay.inFlight())
+	}
+	e.relay.testHook = nil
+	if w := e.push(http.MethodPut, "main", []byte(pageBody), e.clock.Now(), nil); w.Code != http.StatusNoContent {
+		t.Fatalf("after the panic: %d", w.Code)
 	}
 }
 

@@ -59,10 +59,17 @@ const (
 	maxFailIPs    = 4096 // IPs the limiter tracks; the rest share one bucket
 	overflowKey   = "overflow"
 	maxReads      = 8 // pushes reading a body and checking its MAC at once
-	maxTombstones = 1000
-	tombstoneTTL  = MaxSkew + 5*time.Second
-	writeEvery    = time.Second // at most one data file write per this
-	logEvery      = time.Second // at most one refusal log line per this
+	perIPInFlight = 2 // of those, from one client
+	// limitedInFlight is the per-client share of a client over the failure
+	// limit.
+	limitedInFlight = 1
+	readTimeout     = 10 * time.Second        // to read a pushed body
+	limitedTimeout  = 2 * time.Second         // the same for a client over the failure limit
+	slotWait        = 1500 * time.Millisecond // how long a push waits for a read slot
+	maxTombstones   = 1000
+	tombstoneTTL    = MaxSkew + 5*time.Second
+	writeEvery      = time.Second // at most one data file write per this
+	logEvery        = time.Second // at most one refusal log line per this
 )
 
 // slugRe is the hub's slug rule (internal/api).
@@ -88,6 +95,13 @@ type Relay struct {
 	log   *slog.Logger
 	lim   *limiter
 	reads chan struct{} // the body-read semaphore
+
+	// The read limits; tests shorten them before serving.
+	readTimeout, limitedReadTimeout, slotWait time.Duration
+	testHook                                  func() // runs with the slots taken (tests)
+
+	flightMu sync.Mutex
+	flight   map[string]int // client -> pushes holding or waiting for a slot
 
 	mu        sync.Mutex
 	pages     map[string]*page
@@ -157,13 +171,18 @@ func New(cfg Config, clock func() time.Time) (*Relay, error) {
 		clock = time.Now
 	}
 	r := &Relay{
-		cfg:   cfg,
-		clock: clock,
-		log:   cfg.Logger,
-		lim:   newLimiter(),
-		reads: make(chan struct{}, maxReads),
-		pages: map[string]*page{},
-		tombs: map[string]int64{},
+		cfg:    cfg,
+		clock:  clock,
+		log:    cfg.Logger,
+		lim:    newLimiter(),
+		reads:  make(chan struct{}, maxReads),
+		flight: map[string]int{},
+
+		readTimeout:        readTimeout,
+		limitedReadTimeout: limitedTimeout,
+		slotWait:           slotWait,
+		pages:              map[string]*page{},
+		tombs:              map[string]int64{},
 	}
 	if r.log == nil {
 		r.log = slog.Default()
@@ -436,6 +455,9 @@ func (r *Relay) push(w http.ResponseWriter, req *http.Request) {
 	now := r.clock()
 
 	fail := func(status int, msg string) {
+		// Do not wait for the rest of an unread body: the server would
+		// read it before answering, and a slow sender never sends it.
+		w.Header().Set("Connection", "close")
 		if wait, limited := r.lim.limited(ip, now); limited {
 			w.Header().Set("Retry-After", strconv.Itoa(int((wait+time.Second-1)/time.Second)))
 			writeError(w, http.StatusTooManyRequests, "too many failed pushes")
@@ -471,15 +493,24 @@ func (r *Relay) push(w http.ResponseWriter, req *http.Request) {
 		fail(http.StatusRequestEntityTooLarge, "body over 1 MiB")
 		return
 	}
-	select {
-	case r.reads <- struct{}{}:
-	default:
+	_, limited := r.lim.limited(ip, now)
+	release, status, msg := r.acquire(ip, limited)
+	if status != 0 {
+		r.warn("status relay: push refused", "ip", ip, "method", req.Method, "slug", slug, "reason", msg)
+		w.Header().Set("Connection", "close")
 		w.Header().Set("Retry-After", "1")
-		writeError(w, http.StatusServiceUnavailable, "busy, try again")
+		writeError(w, status, msg)
 		return
 	}
-	body, status, msg := r.readVerified(w, req, sec, slug, sig)
-	<-r.reads
+	defer release()
+	if r.testHook != nil {
+		r.testHook()
+	}
+	timeout := r.readTimeout
+	if limited {
+		timeout = r.limitedReadTimeout
+	}
+	body, status, msg := r.readVerified(w, req, sec, slug, sig, timeout)
 	if status != 0 {
 		if status == http.StatusBadRequest {
 			writeError(w, status, msg) // a broken connection, not a forgery
@@ -542,14 +573,74 @@ func (r *Relay) push(w http.ResponseWriter, req *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// readVerified reads the body (at most MaxBody) and checks the MAC. A
-// non-zero status is the refusal.
-func (r *Relay) readVerified(w http.ResponseWriter, req *http.Request, sec int64, slug string, sig []byte) ([]byte, int, string) {
+// acquire takes a read slot for a push from ip: first its client's share
+// (perIPInFlight, limitedInFlight when over the failure limit; 429 at once
+// when used up), then a global one (waiting up to slotWait; 503 after). So
+// one client with slow bodies holds at most its share, and a short burst
+// waits instead of failing. A non-zero status is the refusal; it is not
+// counted as a failure.
+func (r *Relay) acquire(ip string, limited bool) (release func(), status int, msg string) {
+	share := perIPInFlight
+	if limited {
+		share = limitedInFlight
+	}
+	r.flightMu.Lock()
+	if r.flight[ip] >= share {
+		r.flightMu.Unlock()
+		return nil, http.StatusTooManyRequests, "too many pushes in flight from this client"
+	}
+	r.flight[ip]++
+	r.flightMu.Unlock()
+	leave := func() {
+		r.flightMu.Lock()
+		if r.flight[ip]--; r.flight[ip] <= 0 {
+			delete(r.flight, ip)
+		}
+		r.flightMu.Unlock()
+	}
+	select {
+	case r.reads <- struct{}{}:
+	default:
+		t := time.NewTimer(r.slotWait)
+		defer t.Stop()
+		select {
+		case r.reads <- struct{}{}:
+		case <-t.C:
+			leave()
+			return nil, http.StatusServiceUnavailable, "busy, try again"
+		}
+	}
+	return func() { <-r.reads; leave() }, 0, ""
+}
+
+// inFlight is the number of pushes holding or waiting for a slot (tests).
+func (r *Relay) inFlight() int {
+	r.flightMu.Lock()
+	defer r.flightMu.Unlock()
+	n := 0
+	for _, v := range r.flight {
+		n += v
+	}
+	return n
+}
+
+// readVerified reads the body (at most MaxBody, within timeout when the
+// connection supports deadlines) and checks the MAC. A non-zero status is
+// the refusal.
+func (r *Relay) readVerified(w http.ResponseWriter, req *http.Request, sec int64, slug string, sig []byte, timeout time.Duration) ([]byte, int, string) {
+	rc := http.NewResponseController(w)
+	if err := rc.SetReadDeadline(time.Now().Add(timeout)); err == nil {
+		defer rc.SetReadDeadline(time.Time{})
+	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, req.Body, MaxBody))
 	if err != nil {
 		var mbe *http.MaxBytesError
-		if errors.As(err, &mbe) {
+		var ne net.Error
+		switch {
+		case errors.As(err, &mbe):
 			return nil, http.StatusRequestEntityTooLarge, "body over 1 MiB"
+		case errors.Is(err, os.ErrDeadlineExceeded) || errors.As(err, &ne) && ne.Timeout():
+			return nil, http.StatusRequestTimeout, "the body came too slowly"
 		}
 		return nil, http.StatusBadRequest, "cannot read the body"
 	}
@@ -760,6 +851,17 @@ func (l *limiter) record(ip string, now time.Time) bool {
 	}
 	f.n++
 	return f.n == failLimit
+}
+
+// count is the failures of ip in its current window (tests).
+func (l *limiter) count(ip string, now time.Time) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	f := l.m[l.key(ip)]
+	if f == nil || now.Sub(f.start) >= failWindow {
+		return 0
+	}
+	return f.n
 }
 
 func (l *limiter) size() int {
