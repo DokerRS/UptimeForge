@@ -75,6 +75,8 @@ type Bot struct {
 	after func(time.Duration, func())
 	newID func() string
 	log   *slog.Logger
+	// onPanic, if set, hears every recovered panic (tests).
+	onPanic func(where string, r any)
 
 	mu       sync.Mutex
 	sessions map[string]*session
@@ -96,19 +98,20 @@ func New(cfg Config, api *API, tg *TG, clock func() time.Time) *Bot {
 	if cfg.Zone != nil {
 		cardZone = cfg.Zone
 	}
-	return &Bot{
+	b := &Bot{
 		cfg: cfg, api: api, tg: tg, clock: clock,
-		after: func(d time.Duration, f func()) {
-			time.AfterFunc(d, func() {
-				defer guard(slog.Default(), "timer")
-				f()
-			})
-		},
 		newID:    randomID,
 		log:      slog.Default(),
 		sessions: make(map[string]*session),
 		running:  make(map[int64]int),
 	}
+	b.after = func(d time.Duration, f func()) {
+		time.AfterFunc(d, func() {
+			defer b.guard("timer")
+			f()
+		})
+	}
+	return b
 }
 
 // randomID names a picker in callback data. Random, not a counter: a press on
@@ -128,7 +131,22 @@ func (b *Bot) Wait() { b.work.Wait() }
 // message text) and swallowed, so one poison update cannot crash the process.
 func guard(lg *slog.Logger, where string) {
 	if r := recover(); r != nil {
-		lg.Error("panic", "where", where, "type", fmt.Sprintf("%T", r), "stack", string(debug.Stack()))
+		reportPanic(lg, where, r)
+	}
+}
+
+func reportPanic(lg *slog.Logger, where string, r any) {
+	lg.Error("panic", "where", where, "type", fmt.Sprintf("%T", r), "stack", string(debug.Stack()))
+}
+
+// guard is the bot's: it also tells onPanic, which tests set to fail on a
+// panic they do not expect.
+func (b *Bot) guard(where string) {
+	if r := recover(); r != nil {
+		reportPanic(b.log, where, r)
+		if b.onPanic != nil {
+			b.onPanic(where, r)
+		}
 	}
 }
 
@@ -139,7 +157,7 @@ func (b *Bot) spawn(f func()) {
 	go func() {
 		defer b.work.Done()
 		defer b.tasks.Add(-1)
-		defer guard(b.log, "handler")
+		defer b.guard("handler")
 		f()
 	}()
 }
@@ -479,18 +497,21 @@ func (b *Bot) onPress(ctx context.Context, upd int, cb *Callback) {
 	lg := b.log.With("update", upd, "chat", cb.Message.Chat.ID, "thread", cb.Message.Thread)
 	id, action, idx, ok := parseData(cb.Data)
 
-	b.mu.Lock()
-	s := b.sessions[id]
+	var s *session
 	var pr press
-	switch {
-	case !ok || s == nil || s.ref.ID != cb.Message.ID:
-		pr = press{toast: toastStale, outcome: "stale"}
-	case cb.From.ID != s.p.Author.ID:
-		pr = press{toast: toastNotYours, outcome: "not_author"}
-	default:
-		pr = b.decide(s, action, idx)
-	}
-	b.mu.Unlock()
+	func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		s = b.sessions[id]
+		switch {
+		case !ok || s == nil || s.ref.ID != cb.Message.ID:
+			pr = press{toast: toastStale, outcome: "stale"}
+		case cb.From.ID != s.p.Author.ID:
+			pr = press{toast: toastNotYours, outcome: "not_author"}
+		default:
+			pr = b.decide(s, action, idx)
+		}
+	}()
 
 	if pr.outcome != "stale" {
 		lg = lg.With("picker", id)
@@ -505,7 +526,7 @@ func (b *Bot) onPress(ctx context.Context, upd int, cb *Callback) {
 	case pr.run != nil:
 		b.work.Add(1)
 		go func() {
-			defer guard(b.log, "run")
+			defer b.guard("run")
 			b.run(ctx, lg, s, pr.run)
 		}()
 	case pr.reopen:
@@ -578,30 +599,38 @@ func (b *Bot) reopen(ctx context.Context, lg *slog.Logger, s *session) {
 	if err != nil {
 		lg.Warn("checkbot: points not refreshed, showing the old ones", "err", safeErr(err))
 	}
-	b.mu.Lock()
-	if err == nil {
-		locs := pickerLocations(all, s.p.Det)
-		if len(locs) == 0 {
-			s.phase = phaseDone
-			s.touched = b.clock()
-			replyTo := s.replyTo
-			b.mu.Unlock()
-			b.fail(ctx, lg, ErrNoPoints, 0, replyTo)
-			return
+	var card Card
+	var kb *Keyboard
+	var seq uint64
+	noPoints, replyTo := false, 0
+	func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if err == nil {
+			locs := pickerLocations(all, s.p.Det)
+			if len(locs) == 0 {
+				s.phase = phaseDone
+				s.touched = b.clock()
+				noPoints, replyTo = true, s.replyTo
+				return
+			}
+			picked := map[string]bool{}
+			for i, l := range s.p.Locs {
+				picked[l.ID] = s.p.picked(i)
+			}
+			s.p.Locs, s.p.Picked = locs, make([]bool, len(locs))
+			for i, l := range locs {
+				s.p.Picked[i] = picked[l.ID]
+			}
 		}
-		picked := map[string]bool{}
-		for i, l := range s.p.Locs {
-			picked[l.ID] = s.p.picked(i)
-		}
-		s.p.Locs, s.p.Picked = locs, make([]bool, len(locs))
-		for i, l := range locs {
-			s.p.Picked[i] = picked[l.ID]
-		}
+		s.touched = b.clock()
+		card, kb = PickerCard(s.p)
+		seq = b.nextSeq()
+	}()
+	if noPoints {
+		b.fail(ctx, lg, ErrNoPoints, 0, replyTo)
+		return
 	}
-	s.touched = b.clock()
-	card, kb := PickerCard(s.p)
-	seq := b.nextSeq()
-	b.mu.Unlock()
 	s.ed.push(seq, true, card, kb)
 }
 
@@ -613,10 +642,11 @@ func (b *Bot) cancel(ctx context.Context, lg *slog.Logger, s *session) {
 		return
 	}
 	lg.Warn("checkbot: picker not deleted", "err", err)
-	b.mu.Lock()
-	card := ExpiredCard(s.p)
-	seq := b.nextSeq()
-	b.mu.Unlock()
+	card, seq := func() (Card, uint64) {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return ExpiredCard(s.p), b.nextSeq()
+	}()
 	s.ed.push(seq, true, card, nil)
 }
 
@@ -632,19 +662,21 @@ func (b *Bot) Sweep(now time.Time) {
 		outcome string
 	}
 	var out []closing
-	b.mu.Lock()
-	for id, s := range b.sessions {
-		switch {
-		case s.phase == phasePicking && now.Sub(s.touched) >= pickerTTL:
-			out = append(out, closing{s, b.nextSeq(), ExpiredCard(s.p), "expired"})
-		case s.phase == phaseDone && now.Sub(s.touched) >= resultTTL:
-			out = append(out, closing{s, b.nextSeq(), s.result, "result_closed"})
-		default:
-			continue
+	func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		for id, s := range b.sessions {
+			switch {
+			case s.phase == phasePicking && now.Sub(s.touched) >= pickerTTL:
+				out = append(out, closing{s, b.nextSeq(), ExpiredCard(s.p), "expired"})
+			case s.phase == phaseDone && now.Sub(s.touched) >= resultTTL:
+				out = append(out, closing{s, b.nextSeq(), s.result, "result_closed"})
+			default:
+				continue
+			}
+			delete(b.sessions, id)
 		}
-		delete(b.sessions, id)
-	}
-	b.mu.Unlock()
+	}()
 	sort.Slice(out, func(i, j int) bool { return out[i].s.ref.ID < out[j].s.ref.ID })
 	for _, c := range out {
 		c.s.ed.push(c.seq, true, c.card, nil)

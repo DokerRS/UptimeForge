@@ -375,6 +375,7 @@ func newBotH(t *testing.T) *botH {
 	tg := &TG{Token: testBotToken, Base: h.tg.srv.URL, HTTP: h.tg.srv.Client()}
 	h.b = New(cfg, api, tg, clk.Now)
 	h.b.after = clk.AfterFunc
+	h.b.onPanic = func(where string, r any) { t.Errorf("unexpected panic in %s: %v", where, r) }
 	var ids atomic.Int64
 	h.b.newID = func() string { return "pk" + strconv.Itoa(int(ids.Add(1))) }
 	h.b.log = slog.New(slog.NewTextHandler(h.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
@@ -1939,5 +1940,73 @@ func TestUnauthorizedRunLogged(t *testing.T) {
 	botWantSent(t, got[2], card, "⚠️ Сервис проверок недоступен")
 	if logs := h.logs.String(); !strings.Contains(logs, "level=ERROR") {
 		t.Errorf("a 401 on /checks is not logged as an error:\n%s", logs)
+	}
+}
+
+// A panic in the middle of a run (here: while the first answer is drawn)
+// must free the user's slot and leave the card in a final state.
+func TestRunPanicFreesSlot(t *testing.T) {
+	h := newBotH(t)
+	var panics atomic.Int32
+	h.b.onPanic = func(string, any) { panics.Add(1) }
+	var boom atomic.Bool
+	h.b.clock = func() time.Time {
+		if boom.CompareAndSwap(true, false) {
+			panic("boom")
+		}
+		return h.clk.Now()
+	}
+	h.hub.set(func(hub *botHub) {
+		hub.checks = func(w http.ResponseWriter, _ *http.Request, ids []string) {
+			boom.Store(true)
+			botWrite(w, botHeader(ids), botUp(ids[0], 50), botDone)
+		}
+	})
+	checks := func() int {
+		n := 0
+		for _, p := range h.hub.paths() {
+			if strings.HasSuffix(p, "/checks") {
+				n++
+			}
+		}
+		return n
+	}
+
+	card := h.pickerFor(botAlice, testBot+" "+vlessR)
+	h.press(botAlice, card, "p:pk1:t:0")
+	h.press(botAlice, card, "p:pk1:go")
+	h.waitFor("the first run", func() bool { return checks() == 1 })
+	h.settle()
+	h.waitFor("the panic", func() bool { return panics.Load() >= 1 })
+	if panics.Load() != 1 {
+		t.Fatalf("%d panics, want 1", panics.Load())
+	}
+	h.b.mu.Lock()
+	left := len(h.b.running)
+	phase := h.b.sessions["pk1"].phase
+	h.b.mu.Unlock()
+	if left != 0 || phase != phaseDone {
+		t.Fatalf("running=%d phase=%v, want 0 and done", left, phase)
+	}
+	// The card ends in a final state: the last edit is the result card.
+	var last botCall
+	for _, c := range h.tg.all() {
+		if c.Method == "editMessageText" && int(botInt(c.Body["message_id"])) == card {
+			last = c
+		}
+	}
+	if strings.Contains(botHTML(last), "Проверяю") {
+		t.Errorf("card still shows a running state:\n%s", botHTML(last))
+	}
+
+	// The user can run again.
+	n := h.tg.count()
+	h.press(botAlice, card, "p:pk1:again")
+	h.settle()
+	if toast, _ := h.tg.since(n)[0].Body["text"].(string); toast == toastBusy {
+		t.Fatal("the user is still locked out")
+	}
+	if checks() != 2 {
+		t.Errorf("%d runs, want 2", checks())
 	}
 }

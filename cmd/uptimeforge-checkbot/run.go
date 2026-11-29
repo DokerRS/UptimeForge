@@ -55,6 +55,29 @@ func (b *Bot) run(ctx context.Context, lg *slog.Logger, s *session, p *Picker) {
 	card, kb := ResultCard(p, lines, false, b.clock())
 	s.ed.push(b.nextSeq(), true, card, kb) // the answer to «Проверить»: at once
 	got := 0
+	// A panic below must not leave the user locked out or the card running:
+	// the cleanup frees the slot and shows the final state. released is set,
+	// under b.mu, by the paths that do it themselves.
+	released := false
+	defer func() {
+		if released {
+			return
+		}
+		b.mu.Lock()
+		s.phase = phaseDone
+		s.touched = b.clock()
+		b.release(p.Author.ID)
+		b.mu.Unlock()
+		func() {
+			defer b.guard("run cleanup")
+			card, kb := ResultCard(p, lines, true, b.clock())
+			b.mu.Lock()
+			s.result = card
+			seq := b.nextSeq()
+			b.mu.Unlock()
+			s.ed.push(seq, true, card, kb)
+		}()
+	}()
 	done, err := b.api.Check(ctx, p.Target.APITarget(), ids, func(l Line) {
 		lines[l.Location] = l
 		got++
@@ -68,16 +91,19 @@ func (b *Bot) run(ctx context.Context, lg *slog.Logger, s *session, p *Picker) {
 		// The reply, then the picker back on the card, then the phase:
 		// whoever sees the run over sees all of it done.
 		b.fail(ctx, lg, kind, n, s.replyTo)
-		b.mu.Lock()
-		card, kb := PickerCard(s.p)
-		seq := b.nextSeq()
-		b.mu.Unlock()
+		card, kb, seq := func() (Card, *Keyboard, uint64) {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			card, kb := PickerCard(s.p)
+			return card, kb, b.nextSeq()
+		}()
 		<-s.ed.push(seq, true, card, kb)
 		b.mu.Lock()
+		defer b.mu.Unlock()
 		s.phase = phasePicking
 		s.touched = b.clock()
 		b.release(p.Author.ID)
-		b.mu.Unlock()
+		released = true
 		return
 	}
 
@@ -91,12 +117,15 @@ func (b *Bot) run(ctx context.Context, lg *slog.Logger, s *session, p *Picker) {
 	card, kb = ResultCard(p, lines, true, b.clock())
 	// Wait for the final card, so the run counts as going until it shows.
 	<-s.ed.push(b.nextSeq(), false, card, kb)
-	b.mu.Lock()
-	s.phase = phaseDone
-	s.touched = b.clock()
-	s.result = card
-	b.release(p.Author.ID)
-	b.mu.Unlock()
+	func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		s.phase = phaseDone
+		s.touched = b.clock()
+		s.result = card
+		b.release(p.Author.ID)
+		released = true
+	}()
 	if err != nil {
 		lg.Warn("checkbot: run ended", "outcome", outcome, "points", len(ids), "answers", got, "err", safeErr(err))
 		return
