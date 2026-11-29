@@ -52,6 +52,80 @@ type Config struct {
 	// PublicAPI tunes the public Checks API. It comes from the config file
 	// only (nil: the defaults).
 	PublicAPI *PublicAPI `yaml:"public_api" json:"-"`
+	// StatusRelay pushes the public status pages to a relay
+	// (cmd/uptimeforge-status) on a public host; nil: off.
+	StatusRelay *StatusRelay `yaml:"status_relay" json:"status_relay,omitempty"`
+}
+
+// StatusRelay is where the hub pushes its status pages: signed snapshots
+// sent outbound, so nothing at home has to listen.
+type StatusRelay struct {
+	// URL is the relay's base address: https, or http to localhost only.
+	URL string `yaml:"url" json:"url"`
+	// Secret signs every push (HMAC-SHA256); the relay holds the same one.
+	// It is masked in the settings API like the other secrets.
+	Secret string `yaml:"secret" json:"secret"`
+	// Pages are the slugs to publish; empty: every status page.
+	Pages []string `yaml:"pages" json:"pages,omitempty"`
+	// Interval is how often the hub looks for changes (10s..10m, 30s).
+	Interval checks.Duration `yaml:"interval" json:"interval,omitempty"`
+}
+
+// Status relay limits.
+const (
+	StatusRelayMinSecret       = 32
+	StatusRelayDefaultInterval = 30 * time.Second
+	StatusRelayMinInterval     = 10 * time.Second
+	StatusRelayMaxInterval     = 10 * time.Minute
+)
+
+// statusSlugRe is the status page slug rule (internal/api, statusrelay).
+var statusSlugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+
+// normalize fills the interval and checks the section. No error carries
+// the secret, nor the URL.
+func (r *StatusRelay) normalize() error {
+	r.URL = strings.TrimRight(strings.TrimSpace(r.URL), "/")
+	u, err := url.Parse(r.URL)
+	if err != nil || u.Host == "" || u.Opaque != "" {
+		return fmt.Errorf("status_relay.url must be an absolute https URL")
+	}
+	switch u.Scheme {
+	case "https":
+	case "http":
+		switch u.Hostname() {
+		case "localhost", "127.0.0.1", "::1":
+		default:
+			return fmt.Errorf("status_relay.url must be https (http only to localhost, 127.0.0.1 or [::1])")
+		}
+	default:
+		return fmt.Errorf("status_relay.url must be an absolute https URL")
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery || strings.Contains(r.URL, "#") {
+		return fmt.Errorf("status_relay.url must not carry a login, a query or a fragment")
+	}
+	if len(r.Secret) < StatusRelayMinSecret {
+		return fmt.Errorf("status_relay.secret must be at least %d bytes", StatusRelayMinSecret)
+	}
+	if r.Interval == 0 {
+		r.Interval = checks.Duration(StatusRelayDefaultInterval)
+	}
+	if d := r.Interval.D(); d < StatusRelayMinInterval || d > StatusRelayMaxInterval {
+		return fmt.Errorf("status_relay.interval must be %s to %s", StatusRelayMinInterval, StatusRelayMaxInterval)
+	}
+	var pages []string
+	for i, p := range r.Pages {
+		p = strings.TrimSpace(p)
+		if !statusSlugRe.MatchString(p) {
+			// The value is not echoed: it may be anything pasted there.
+			return fmt.Errorf("status_relay.pages[%d] is not a status page slug", i)
+		}
+		if !slices.Contains(pages, p) {
+			pages = append(pages, p)
+		}
+	}
+	r.Pages = pages
+	return nil
 }
 
 // PublicAPI is the operator's say over public runs.
@@ -610,6 +684,11 @@ func (c *Config) normalize() error {
 	}
 	if r := c.Remnawave; r != nil && (r.URL == "" || r.Token == "") {
 		return fmt.Errorf("remnawave: url and token are required")
+	}
+	if c.StatusRelay != nil {
+		if err := c.StatusRelay.normalize(); err != nil {
+			return err
+		}
 	}
 	return nil
 }

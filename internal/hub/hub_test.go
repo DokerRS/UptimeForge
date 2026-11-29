@@ -6167,3 +6167,68 @@ func TestPublicRunsCappedPerPoint(t *testing.T) {
 		t.Fatalf("%d slots still held after every run ended", left)
 	}
 }
+
+// status_relay is checked with the rest of the config: https (http only to
+// this machine), a long secret, an interval of 10s..10m (30s by default),
+// slugs for pages. No refusal carries the secret.
+func TestStatusRelayConfig(t *testing.T) {
+	const secret = "relay-secret-0123456789abcdef-0123456789"
+	base := func(r StatusRelay) *Config {
+		return &Config{DataDir: t.TempDir(), Probes: []ProbeConfig{{ID: "hub", Local: true}}, StatusRelay: &r}
+	}
+	c := base(StatusRelay{URL: " https://status.example.com/ ", Secret: secret, Pages: []string{"main", " main", "vpn"}})
+	if err := c.normalize(); err != nil {
+		t.Fatal(err)
+	}
+	r := c.StatusRelay
+	if r.URL != "https://status.example.com" || r.Interval.D() != 30*time.Second || strings.Join(r.Pages, ",") != "main,vpn" {
+		t.Fatalf("normalized: %+v", r)
+	}
+	for _, u := range []string{"http://localhost:8080", "http://127.0.0.1:9", "http://[::1]:9/relay", "https://relay.example.com/uf"} {
+		if err := base(StatusRelay{URL: u, Secret: secret}).normalize(); err != nil {
+			t.Errorf("%s: %v", u, err)
+		}
+	}
+	for name, r := range map[string]StatusRelay{
+		"http elsewhere":   {URL: "http://status.example.com", Secret: secret},
+		"http lookalike":   {URL: "http://localhost.example.com", Secret: secret},
+		"no scheme":        {URL: "status.example.com", Secret: secret},
+		"other scheme":     {URL: "ftp://status.example.com", Secret: secret},
+		"empty":            {URL: "", Secret: secret},
+		"login":            {URL: "https://u:p@status.example.com", Secret: secret},
+		"query":            {URL: "https://status.example.com/?k=v", Secret: secret},
+		"fragment":         {URL: "https://status.example.com/#x", Secret: secret},
+		"short secret":     {URL: "https://status.example.com", Secret: secret[:31]},
+		"no secret":        {URL: "https://status.example.com"},
+		"fast":             {URL: "https://status.example.com", Secret: secret, Interval: checks.Duration(9 * time.Second)},
+		"slow":             {URL: "https://status.example.com", Secret: secret, Interval: checks.Duration(11 * time.Minute)},
+		"bad page slug":    {URL: "https://status.example.com", Secret: secret, Pages: []string{"Main"}},
+		"empty page slug":  {URL: "https://status.example.com", Secret: secret, Pages: []string{""}},
+		"secret as a page": {URL: "https://status.example.com", Secret: secret, Pages: []string{secret + "/"}},
+	} {
+		err := base(r).normalize()
+		if err == nil || !strings.Contains(err.Error(), "status_relay") {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if strings.Contains(err.Error(), secret[:16]) || strings.Contains(err.Error(), "u:p") {
+			t.Errorf("%s: the error carries a credential: %v", name, err)
+		}
+	}
+	// The edges of the interval are allowed.
+	for _, d := range []time.Duration{10 * time.Second, 10 * time.Minute} {
+		if err := base(StatusRelay{URL: "https://status.example.com", Secret: secret, Interval: checks.Duration(d)}).normalize(); err != nil {
+			t.Errorf("%s: %v", d, err)
+		}
+	}
+	// Clone keeps the section, secret included, as its own copy.
+	c = base(StatusRelay{URL: "https://status.example.com", Secret: secret, Pages: []string{"main"}})
+	cl := c.Clone()
+	if cl.StatusRelay == nil || cl.StatusRelay == c.StatusRelay || cl.StatusRelay.Secret != secret || cl.StatusRelay.Pages[0] != "main" {
+		t.Fatalf("clone: %+v", cl.StatusRelay)
+	}
+	cl.StatusRelay.Pages[0] = "x"
+	if c.StatusRelay.Pages[0] != "main" {
+		t.Fatal("the clone shares pages")
+	}
+}
