@@ -474,14 +474,33 @@ func (s *Server) publicAPIChecks(w http.ResponseWriter, r *http.Request) {
 		locOf[p] = ids[i]
 	}
 	answered := map[string]bool{}
-	s.app.Hub.RunStream(ctx, spec, probes, hub.RunOptions{Public: true}, func(o hub.RunOutcome) {
-		id, ok := locOf[o.Probe]
-		if !ok || answered[id] {
-			return
-		}
-		answered[id] = true
-		send(publicLineOf(id, o, &spec))
-	})
+	var summary []string
+	tries := 1
+	if spec.Type == "tls" {
+		tries = publicHandshakeTries
+	}
+	pending := probes
+	for try := 1; try <= tries && len(pending) > 0 && ctx.Err() == nil; try++ {
+		var again []string
+		s.app.Hub.RunStream(ctx, spec, pending, hub.RunOptions{Public: true}, func(o hub.RunOutcome) {
+			id, ok := locOf[o.Probe]
+			if !ok || answered[id] {
+				return
+			}
+			l := publicLineOf(id, o, &spec)
+			if try < tries && publicRetryable(o, l) {
+				again = append(again, o.Probe)
+				return
+			}
+			answered[id] = true
+			summary = append(summary, fmt.Sprintf("%s:%s/%s×%d", id, l.Status, l.Reason, try))
+			send(l)
+		})
+		pending = again
+	}
+	// Which point said what, never the target: a run that "sometimes fails"
+	// can be looked at afterwards.
+	s.log.Info("public api: run", "type", spec.Type, "points", len(ids), "answers", strings.Join(summary, " "))
 	if ctx.Err() != nil {
 		return
 	}
@@ -491,6 +510,21 @@ func (s *Server) publicAPIChecks(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	send(map[string]bool{"done": true})
+}
+
+// publicHandshakeTries is how many times a public handshake (tls) is tried
+// on a point before its failure is the answer: one cut handshake on a
+// lossy line is not a block.
+const publicHandshakeTries = 3
+
+// publicRetryable says whether a point's answer is worth another try: a
+// check that ran and failed, or one that did not answer in time. An
+// offline, busy or unavailable point would answer the same again.
+func publicRetryable(o hub.RunOutcome, l publicLine) bool {
+	if o.Result == nil {
+		return o.Error == "timeout"
+	}
+	return l.Status == string(checks.Down)
 }
 
 // publicLineTimeout is how long one line of a run's stream may take to reach
