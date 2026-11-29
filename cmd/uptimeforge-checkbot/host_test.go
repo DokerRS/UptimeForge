@@ -42,6 +42,22 @@ func (hh *hostHub) install(h *botH) {
 			hh.maxGo = max(hh.maxGo, hh.going)
 			answer := hh.answer
 			hh.mu.Unlock()
+			// The run is over for the hub before {"done":true} goes out (the
+			// real hub frees a point's slot once it answered): the bot may
+			// start the next run as soon as it reads that line, so "end" is
+			// recorded before it, or when the handler returns for a stream
+			// that never sends it (429, cut, held).
+			var once sync.Once
+			end := func() {
+				once.Do(func() {
+					hh.mu.Lock()
+					hh.going--
+					hh.events = append(hh.events, "end "+target)
+					hh.mu.Unlock()
+				})
+			}
+			defer end()
+			w = &endBeforeDone{ResponseWriter: w, end: end}
 			// Overlap: the other run of the pair gets a moment to start.
 			time.Sleep(5 * time.Millisecond)
 			if answer == nil || !answer(w, target, ids) {
@@ -51,13 +67,24 @@ func (hh *hostHub) install(h *botH) {
 				}
 				botWrite(w, append(lines, botDone)...)
 			}
-			hh.mu.Lock()
-			hh.going--
-			hh.events = append(hh.events, "end "+target)
-			hh.mu.Unlock()
 		}
 	})
 }
+
+// endBeforeDone calls end just before the done line is written.
+type endBeforeDone struct {
+	http.ResponseWriter
+	end func()
+}
+
+func (e *endBeforeDone) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), botDone) {
+		e.end()
+	}
+	return e.ResponseWriter.Write(p)
+}
+
+func (e *endBeforeDone) Flush() { e.ResponseWriter.(http.Flusher).Flush() }
 
 func (hh *hostHub) got() (targets, events []string, maxGo int) {
 	hh.mu.Lock()
