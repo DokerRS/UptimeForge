@@ -57,8 +57,10 @@ type Config struct {
 // PublicAPI is the operator's say over public runs.
 type PublicAPI struct {
 	// Deny lists networks (CIDR, or a bare address) no public run may reach
-	// from any point: the owner's servers, the hub's public address behind
-	// NAT. It is sent to the points with every public run.
+	// from any point: the owner's servers, the hub's origin behind a CDN.
+	// The API checks targets against it before every run; it is sent with
+	// the run to the hub's own probe and trusted checkers only, which check
+	// it again at dial time (see Hub.pointDeny).
 	Deny []string `yaml:"deny" json:"deny,omitempty"`
 	// PointRuns is how many public runs one point takes at once (default
 	// 2). An agent runs at most 4 checks on demand at once; half of them

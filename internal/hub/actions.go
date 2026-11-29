@@ -187,8 +187,9 @@ const errNeedsTrusted = "needs a trusted agent: the check carries secrets"
 // probes, and the hub's own probe), on agents only when they confine it to
 // public addresses (proto.CapPublicDial), with "http" redirects off, and every
 // connection it makes is judged at dial time (checks.Env.Public) against the
-// point's own addresses and the operator's deny list too (pointDeny). A point
-// takes PublicAPI.PointRuns public runs at once; more are answered busy.
+// point's own addresses, the hub's and (on trusted points) the operator's
+// deny list too (pointDeny). A point takes PublicAPI.PointRuns public runs at
+// once; more are answered busy.
 type RunOptions struct {
 	Public bool
 }
@@ -203,12 +204,19 @@ const errUnavailable = "unavailable"
 const errBusy = "busy"
 
 // pointDeny is what a public run on p must not reach beyond the interfaces
-// of the machine it runs on: the operator's deny list and p's own public
-// addresses (where the hub sees it connect from, what its "what is my
-// address" services answered). Another point's addresses are not in it:
-// they are none of p's business. Callers hold h.mu.
-func (h *Hub) pointDeny(p *probe) []netip.Prefix {
-	out := slices.Clone(h.cfg.PublicAPI.denyNets())
+// of the machine it runs on: p's own public addresses (where the hub sees it
+// connect from, what its "what is my address" services answered), the
+// hub's own (self: where its public URL leads, no secret) and, for the
+// hub's own runner and trusted checkers only, the operator's deny list,
+// which names the owner's infrastructure. An untrusted checker is not told
+// it: the API's pre-flight (PublicDeny) holds its runs to the list. Another
+// point's addresses are never in it: they are none of p's business.
+// Callers hold h.mu.
+func (h *Hub) pointDeny(p *probe, self []netip.Prefix) []netip.Prefix {
+	var out []netip.Prefix
+	if p.trustedPoint() {
+		out = slices.Clone(h.cfg.PublicAPI.denyNets())
+	}
 	host := func(a netip.Addr) {
 		if a = a.Unmap(); a.IsValid() && !slices.Contains(out, netip.PrefixFrom(a, a.BitLen())) {
 			out = append(out, netip.PrefixFrom(a, a.BitLen()))
@@ -220,21 +228,55 @@ func (h *Hub) pointDeny(p *probe) []netip.Prefix {
 			host(a)
 		}
 	}
+	for _, s := range self {
+		if !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
 	return out
 }
 
+// trustedPoint says p is the hub's own probe or a checker the owner vouched
+// for: one that may know the owner's infrastructure.
+func (p *probe) trustedPoint() bool {
+	return p.cfg.Local || p.cfg.Checker() && p.cfg.Trusted
+}
+
 // PublicDeny is what the API checks a public run's target against before
-// the run (checks.PublicTargetFor): the deny list, every address of the
-// chosen points (pointDeny) and the hub's own interface addresses. It never
-// leaves the hub.
-func (h *Hub) PublicDeny(probeIDs []string) []netip.Prefix {
+// the run (checks.PublicTargetFor), whichever points it goes to: the deny
+// list, the hub's own addresses (its interfaces, where its public URL
+// leads), the address the hub sees every check point at (chosen or not,
+// online or not: a refusal then does not tie a location to an address) and
+// what trusted points reported. What an untrusted checker reports, or
+// claims as its address, is left out: it could name any address and so
+// block every run to it. That point refuses its own addresses itself, at
+// dial time. It never leaves the hub.
+func (h *Hub) PublicDeny() []netip.Prefix {
 	out := checks.HostPrefixes(checks.InterfaceNets())
+	out = append(out, h.publicURLAddrs()...)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	out = append(out, h.cfg.PublicAPI.denyNets()...)
-	for _, id := range probeIDs {
-		if p := h.probes[id]; p != nil {
-			out = append(out, h.pointDeny(p)...)
+	host := func(a netip.Addr) {
+		if a = a.Unmap(); a.IsValid() {
+			out = append(out, netip.PrefixFrom(a, a.BitLen()))
+		}
+	}
+	for _, id := range h.probeOrder {
+		p := h.probes[id]
+		if p == nil || !publicPoint(p) {
+			continue
+		}
+		trusted := p.trustedPoint()
+		if !p.addrClaimed || trusted {
+			host(p.addr)
+		}
+		if trusted {
+			for _, r := range p.hello.PublicIPs {
+				if a, err := netip.ParseAddr(r.IP); err == nil {
+					host(a)
+				}
+			}
 		}
 	}
 	return out
@@ -329,6 +371,10 @@ func (h *Hub) runStream(ctx context.Context, spec checks.Spec, probeIDs []string
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout+10*time.Second)
 	defer cancel()
+	var self []netip.Prefix // where the hub's public URL leads
+	if opts.Public {
+		self = h.publicURLAddrs()
+	}
 
 	h.mu.Lock()
 	if len(probeIDs) == 0 {
@@ -372,7 +418,7 @@ func (h *Hub) runStream(ctx context.Context, spec checks.Spec, probeIDs []string
 		}
 		if opts.Public && (t.runner != nil || t.conn != nil) {
 			if h.takePublicSlot(id) {
-				t.slot, t.deny = true, h.pointDeny(p)
+				t.slot, t.deny = true, h.pointDeny(p, self)
 			} else {
 				t.runner, t.conn, t.out.Error = nil, nil, errBusy
 			}

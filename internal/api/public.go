@@ -402,10 +402,11 @@ func (s *Server) publicAPIChecks(w http.ResponseWriter, r *http.Request) {
 	}
 	defer release()
 
+	// Besides private addresses: the hub's own (its interfaces, its public
+	// URL's), the check points' as the hub sees them, what trusted ones
+	// reported, and the operator's deny list (see hub.PublicDeny).
+	nets := s.app.Hub.PublicDeny()
 	rctx, cancel := context.WithTimeout(r.Context(), publicResolveTimeout)
-	// Besides private addresses: the chosen points' own, the hub's own (its
-	// interfaces, its public URL's) and the operator's deny list.
-	nets := append(s.app.Hub.PublicDeny(probes), s.hubURLAddrs(rctx)...)
 	err = checks.PublicTargetFor(rctx, &spec, s.resolve, nets)
 	cancel()
 	if err != nil {
@@ -485,30 +486,6 @@ func (l *lineStream) send(v any) {
 		l.stop() // the client is gone or stalled: so is the run
 	}
 	_ = l.rc.SetWriteDeadline(time.Time{})
-}
-
-// hubURLAddrs is where the hub's public URL leads: the hub host's public
-// address, which its interfaces need not show (behind NAT or in a
-// container). A URL that does not resolve adds nothing.
-func (s *Server) hubURLAddrs(ctx context.Context) []netip.Prefix {
-	u, err := url.Parse(s.app.Hub.Config().PublicURL)
-	if err != nil || u.Hostname() == "" {
-		return nil
-	}
-	host := u.Hostname()
-	var list []netip.Addr
-	if a, err := netip.ParseAddr(host); err == nil {
-		list = []netip.Addr{a}
-	} else if list, err = s.resolve(ctx, host); err != nil {
-		return nil
-	}
-	var out []netip.Prefix
-	for _, a := range list {
-		if a = a.Unmap(); a.IsValid() {
-			out = append(out, netip.PrefixFrom(a, a.BitLen()))
-		}
-	}
-	return out
 }
 
 // tokenLimiter holds each API token to its limits: runs at once

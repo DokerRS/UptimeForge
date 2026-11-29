@@ -682,9 +682,10 @@ func (a *Agent) startRun(ctx context.Context, run proto.Run) {
 }
 
 // publicDeny is what a public run must not reach beyond the machine's
-// interfaces: what the hub sent (its deny list, the address it sees the
-// agent at; an entry that does not parse is skipped) and every public
-// address the agent's services answered, domestic and global.
+// interfaces: what the hub sent (the address it sees the agent at, the
+// hub's own, its deny list to a trusted checker; an entry that does not
+// parse is skipped) and every public address the agent's services answered,
+// domestic and global.
 func (a *Agent) publicDeny(fromHub []string) []netip.Prefix {
 	var out []netip.Prefix
 	for _, s := range fromHub {

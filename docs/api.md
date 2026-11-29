@@ -143,9 +143,10 @@ A target that would make a check point connect somewhere private is `400`:
 
 - Addresses are checked **after DNS resolution**, and every answer must be public. Refused: private (RFC 1918, `fc00::/7`), loopback, link-local, CGNAT (`100.64.0.0/10`), unspecified, multicast and other special ranges. Hosts spelled as legacy numbers (`2130706433`, `0x7f.1`) and non-ASCII names are refused as well.
 - A name that does not resolve is refused the same way. All of these answer one message, `target is not a public address or could not be resolved`, so the API tells nothing about names it cannot see from outside, and no answer repeats the target.
-- A point's own addresses count as private for it: its public address (as the hub and "what is my address" services see it) and the addresses and networks of its machine (its LAN, its IPv6 prefix). So are the hub's own addresses (its interfaces and where its `public_url` resolves) and every network in the hub's `public_api.deny` list (see [Hub settings](#hub-settings)). A target on any of these, for any of the chosen points, is refused like a private one.
+- Before any run, the API refuses a target on the hub's own addresses (its interfaces and where its `public_url` resolves), on any network in the hub's `public_api.deny` list (see [Hub settings](#hub-settings)), on the address the hub sees any check point connect from (whichever points the run asks for, so a refusal does not tell which point that is) and on the public addresses trusted checkers report. This is `400`, like a private target.
+- A point's own addresses count as private for it as well: its public address (as the hub and its "what is my address" services see it) and the addresses and networks of its machine (its LAN, its IPv6 prefix). What an untrusted checker reports about itself only holds that point: a run to such an address goes ahead on the other points, and that point's line is `{"status":"down","reason":"refused"}`.
 - Redirects are not followed: an `http(s)` check reports the redirect itself as its answer. A `3xx` counts as `up`, like any status from 200 to 399, and the line does not say where it pointed.
-- Checker agents (and the hub's own point) check every address again at the moment they connect, so a DNS answer that changes after the check above (DNS rebinding) cannot lead inside either.
+- Checker agents (and the hub's own point) check every address again at the moment they connect, so a DNS answer that changes after the check above (DNS rebinding) cannot lead inside either. At that moment every point refuses private addresses, its own, and where the hub's `public_url` resolved (the hub looks it up on its own, at most every 10 minutes). The `public_api.deny` list is checked there only by the hub's own point and trusted checkers: untrusted checkers are never sent it, so for them it holds before the run only.
 
 ### Refused types
 
@@ -181,7 +182,8 @@ public_api:
   point_runs: 2    # public runs one point takes at once: 1 or 2 (default 2)
 ```
 
-- `deny` takes CIDRs and bare addresses. List the networks of your own servers, and the hub's public address if the hub runs behind NAT or in a container (its interfaces do not show it then). The list goes to the points with every public run, so a checker's owner can see it.
+- `deny` takes CIDRs and bare addresses. List the networks of your own servers, and the hub's public address if `public_url` does not resolve to it. The hub's interfaces and the addresses `public_url` resolves to are refused without being listed, but when `public_url` sits behind a CDN (Cloudflare and the like) it resolves to the CDN, not to the hub: the origin's address then belongs here.
+- The list goes, with every public run, to the hub's own point and to trusted checkers, which check it again when they connect. Untrusted checkers never see it: for their runs it is checked before the run only, so a name that answers a listed address only later (DNS rebinding) is not caught there.
 - `point_runs` is at most 2: an agent runs at most 4 checks on demand at once, and half stay for the owner's own runs.
 
 ## Errors

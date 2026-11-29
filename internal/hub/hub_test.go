@@ -5995,55 +5995,86 @@ func withPublicAPI(t *testing.T, h *Hub, pa PublicAPI) {
 }
 
 // A public run tells the point what it must not reach beyond its own
-// interfaces: the operator's deny list and the point's own public addresses
-// (where the hub sees it connect from, what its services answered), never
-// another point's. An admin run carries none.
+// interfaces. Every point gets its own public addresses (where the hub sees
+// it connect from, what its services answered), never another point's. The
+// operator's deny list (likely the owner's servers) goes only to trusted
+// checkers and the hub's own runner: an untrusted checker relies on the
+// API's pre-flight for it. An admin run carries none.
 func TestPublicRunSendsPointDeny(t *testing.T) {
 	h := locHub(t)
 	withPublicAPI(t, h, PublicAPI{Deny: []string{"185.71.64.0/22"}})
-	out := connectFakeHello(h, "chk-petya", proto.Hello{Proto: proto.Version, Caps: []string{proto.CapPublicDial},
+	petya := connectFakeHello(h, "chk-petya", proto.Hello{Proto: proto.Version, Caps: []string{proto.CapPublicDial},
 		PublicIPs: []proto.PublicIP{{IP: "95.24.1.2", Group: proto.PublicIPLocal}, {IP: "185.1.1.1", Group: proto.PublicIPGlobal}}})
-	connectFake(h, "chk-vasya")
+	vasya := connectFake(h, "chk-vasya")
 	h.mu.Lock()
 	h.probes["chk-petya"].addr = netip.MustParseAddr("95.24.1.2")
 	h.probes["chk-vasya"].addr = netip.MustParseAddr("46.4.4.4")
 	h.mu.Unlock()
 	plain := checks.Spec{Type: "tcp", TCP: &checks.TCPParams{Address: "1.2.3.4:443"}}
-	streamAll(cancelled(), h, plain, []string{"chk-petya"}, RunOptions{Public: true})
-	run, sent := sentRun(t, out)
+	streamAll(cancelled(), h, plain, []string{"chk-petya", "chk-vasya"}, RunOptions{Public: true})
+	run, sent := sentRun(t, petya)
 	if !sent {
-		t.Fatal("no public run sent")
+		t.Fatal("no public run sent to the untrusted checker")
 	}
 	slices.Sort(run.Deny)
-	if want := []string{"185.1.1.1/32", "185.71.64.0/22", "95.24.1.2/32"}; !slices.Equal(run.Deny, want) {
-		t.Fatalf("deny sent %v, want %v", run.Deny, want)
+	if want := []string{"185.1.1.1/32", "95.24.1.2/32"}; !slices.Equal(run.Deny, want) {
+		t.Fatalf("untrusted checker was sent deny %v, want %v (its own, no deny list)", run.Deny, want)
+	}
+	run, sent = sentRun(t, vasya)
+	if !sent {
+		t.Fatal("no public run sent to the trusted checker")
+	}
+	slices.Sort(run.Deny)
+	if want := []string{"185.71.64.0/22", "46.4.4.4/32"}; !slices.Equal(run.Deny, want) {
+		t.Fatalf("trusted checker was sent deny %v, want %v", run.Deny, want)
 	}
 	streamAll(cancelled(), h, plain, []string{"chk-petya"}, RunOptions{})
-	if run, _ := sentRun(t, out); run.Public || len(run.Deny) != 0 {
+	if run, _ := sentRun(t, petya); run.Public || len(run.Deny) != 0 {
 		t.Fatalf("admin run: public %v, deny %v", run.Public, run.Deny)
 	}
 }
 
-// What the API checks a target against before a run: the deny list, every
-// chosen point's own addresses and the hub's own.
+// What the API checks a target against before a run, whichever points it
+// goes to: the deny list, the hub's own addresses, every check point's
+// address as the hub sees it (offline or not chosen alike, so a refusal does
+// not tie a location to an address) and what trusted checkers reported.
+// What an untrusted checker reports (or claims as its address) is only its
+// own business at dial time: it could name any address and block runs to it
+// for everyone.
 func TestPublicDenyPreflight(t *testing.T) {
 	h := locHub(t)
 	withPublicAPI(t, h, PublicAPI{Deny: []string{"185.71.64.0/22"}})
 	connectFakeHello(h, "chk-petya", proto.Hello{Proto: proto.Version, Caps: []string{proto.CapPublicDial},
+		PublicIPs: []proto.PublicIP{{IP: "8.8.8.8", Group: proto.PublicIPGlobal}}})
+	connectFakeHello(h, "chk-vasya", proto.Hello{Proto: proto.Version, Caps: []string{proto.CapPublicDial},
 		PublicIPs: []proto.PublicIP{{IP: "185.1.1.1", Group: proto.PublicIPGlobal}}})
-	connectFake(h, "chk-vasya")
 	h.mu.Lock()
 	h.probes["chk-petya"].addr = netip.MustParseAddr("95.24.1.2")
 	h.probes["chk-vasya"].addr = netip.MustParseAddr("46.4.4.4")
+	h.probes["chk-anna"].addr = netip.MustParseAddr("81.2.69.10") // offline now, seen before
+	h.probes["srv-secret"].addr = netip.MustParseAddr("5.6.7.8")  // not a check point
 	h.mu.Unlock()
-	nets := h.PublicDeny([]string{"chk-petya", "hub-own"})
-	for _, a := range []string{"185.71.65.1", "95.24.1.2", "185.1.1.1"} {
+	nets := h.PublicDeny()
+	for _, a := range []string{"185.71.65.1", "95.24.1.2", "46.4.4.4", "185.1.1.1", "81.2.69.10"} {
 		if !checks.InternalFor(netip.MustParseAddr(a), nets) {
 			t.Errorf("%s not refused", a)
 		}
 	}
-	if checks.InternalFor(netip.MustParseAddr("46.4.4.4"), nets) {
-		t.Error("an address of a point not chosen is refused")
+	for _, a := range []string{"8.8.8.8", "5.6.7.8"} {
+		if checks.InternalFor(netip.MustParseAddr(a), nets) {
+			t.Errorf("%s is refused for every run", a)
+		}
+	}
+	// An address an untrusted agent claimed (the hub saw a private one) is
+	// its report too; a trusted checker's claim counts.
+	h.mu.Lock()
+	h.probes["chk-petya"].addr, h.probes["chk-petya"].addrClaimed = netip.MustParseAddr("9.9.9.9"), true
+	h.probes["chk-vasya"].addr, h.probes["chk-vasya"].addrClaimed = netip.MustParseAddr("1.0.0.1"), true
+	h.mu.Unlock()
+	nets = h.PublicDeny()
+	if checks.InternalFor(netip.MustParseAddr("9.9.9.9"), nets) || !checks.InternalFor(netip.MustParseAddr("1.0.0.1"), nets) {
+		t.Errorf("claimed addresses: untrusted refused %v, trusted refused %v",
+			checks.InternalFor(netip.MustParseAddr("9.9.9.9"), nets), checks.InternalFor(netip.MustParseAddr("1.0.0.1"), nets))
 	}
 	for _, p := range checks.InterfaceNets() {
 		if !slices.Contains(nets, netip.PrefixFrom(p.Addr(), p.Addr().BitLen())) {
@@ -6124,10 +6155,15 @@ func TestPublicRunsCappedPerPoint(t *testing.T) {
 	}
 	cancel()
 	wg.Wait()
-	h.mu.Lock()
-	left := h.publicRuns["chk-petya"]
-	h.mu.Unlock()
-	if left != 0 {
+	// A run's waiters give their slots back as they end, which may be just
+	// after RunStream returned.
+	left := 0
+	if !eventually(5*time.Second, func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		left = h.publicRuns["chk-petya"]
+		return left == 0
+	}) {
 		t.Fatalf("%d slots still held after every run ended", left)
 	}
 }

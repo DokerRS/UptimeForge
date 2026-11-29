@@ -81,6 +81,7 @@ func startPublicHubConfig(t *testing.T, adminToken, config string) (*app.App, *h
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { a.Run(ctx); close(done) }()
+	a.Hub.SetLookup(fakeResolve) // the hub resolves its public URL itself
 	s := New(a, Options{SetupToken: testSetupToken})
 	s.resolve = fakeResolve
 	srv := httptest.NewServer(s.Handler())
@@ -899,8 +900,46 @@ func TestPublicTargetOnOwnAddressRefused(t *testing.T) {
 			t.Errorf("vasya was sent deny %v, missing %s", *v, want)
 		}
 	}
-	if !slices.Contains(*p, "185.71.64.0/22") || slices.Contains(*p, "95.24.1.2/32") || slices.Contains(*p, "176.59.1.1/32") {
-		t.Errorf("petya was sent deny %v: the deny list, never vasya's addresses", *p)
+	if slices.Contains(*p, "185.71.64.0/22") || slices.Contains(*p, "95.24.1.2/32") || slices.Contains(*p, "176.59.1.1/32") {
+		t.Errorf("petya (untrusted) was sent deny %v: never the deny list, never vasya's addresses", *p)
+	}
+	for name, d := range map[string][]string{"vasya": *v, "petya": *p} {
+		if !slices.Contains(d, "93.184.215.20/32") {
+			t.Errorf("%s was sent deny %v, missing the hub's public URL address", name, d)
+		}
+	}
+}
+
+// What an untrusted checker reports as its address holds only its own runs
+// (it refuses them at dial time): it does not make a run to that address
+// fail for the other points. What the hub sees a point connect from, and
+// what a trusted one reports, is refused for every run.
+func TestPublicUntrustedReportBlocksNothing(t *testing.T) {
+	a, srv := startPublicHub(t, testAdminToken)
+	vasya := addCheckerHello(t, a, srv.URL, hub.ProbeConfig{ID: "chk-vasya", Name: "Vasya Home", Role: hub.RoleChecker, Trusted: true,
+		Labels: map[string]string{"country": "ru"}}, func(r proto.Run) *checks.Result {
+		return &checks.Result{Status: checks.Up, LatencyMS: 3, At: time.Now()}
+	}, proto.Hello{Proto: proto.Version, Version: "test", Caps: []string{proto.CapPublicDial}, PublicIP: "95.24.1.2"})
+	addCheckerHello(t, a, srv.URL, hub.ProbeConfig{ID: "chk-petya", Name: "Petya Flat", Role: hub.RoleChecker,
+		Labels: map[string]string{"country": "ru"}}, func(r proto.Run) *checks.Result {
+		return &checks.Result{Status: checks.Down, Reason: "refused", At: time.Now()}
+	}, proto.Hello{Proto: proto.Version, Version: "test", Caps: []string{proto.CapPublicDial}, PublicIP: "8.8.8.8",
+		PublicIPs: []proto.PublicIP{{IP: "8.8.4.4", Group: proto.PublicIPGlobal}}})
+	tok := apiToken(t, a, app.APIToken{})
+	for _, target := range []string{"8.8.8.8:53", "8.8.4.4:53"} {
+		resp := pubReq(t, context.Background(), srv.URL, "Bearer "+tok, "POST", "/api/v1/public/checks", map[string]any{"target": target, "locations": "all"})
+		lines := readLines(t, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != 200 || len(lines) != 4 {
+			t.Fatalf("%s: %d %v, want a run on both points", target, resp.StatusCode, lines)
+		}
+	}
+	if vasya.runs.Load() == 0 {
+		t.Fatal("the trusted point was not asked")
+	}
+	code, raw := pubJSON(t, srv.URL, tok, "POST", "/api/v1/public/checks", map[string]any{"target": "95.24.1.2:22", "locations": "all"}, nil)
+	if code != 400 || !strings.Contains(raw, errPublicAddr.Error()) {
+		t.Fatalf("the trusted point's address: %d %s", code, raw)
 	}
 }
 

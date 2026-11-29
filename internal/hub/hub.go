@@ -79,6 +79,7 @@ type Hub struct {
 	// publicRuns counts the public runs each point is taking now (h.mu):
 	// past PublicAPI.PointRuns more are answered busy (see runStream).
 	publicRuns map[string]int
+	urlAddrs   urlAddrs
 
 	// now and liveTicker are the clock of live metrics (live.go); tests
 	// replace them.
