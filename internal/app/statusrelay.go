@@ -52,7 +52,7 @@ const (
 	RelayOK        = "ok"
 	RelayRetry     = "retry"     // 409, not newer than the relay's last push: pushed again next round
 	RelayTransient = "transient" // no answer, 408, 429, 5xx: tried again next round
-	RelayError     = "error"     // 401, 403, 413, 507...: the admin has to fix something
+	RelayError     = "error"     // 401, 403, 413, 507, a 429 for bad signatures...: the admin has to fix something
 )
 
 // StatusRelayState is what the settings card shows. It never holds the
@@ -63,9 +63,29 @@ type StatusRelayState struct {
 	Pages      []string          `json:"pages"` // as configured; empty: every page
 	Interval   checks.Duration   `json:"interval,omitempty"`
 	LastRound  *time.Time        `json:"last_round,omitempty"`
-	Error      string            `json:"error,omitempty"` // a round that pushed nothing
+	Error      string            `json:"error,omitempty"`      // a round that pushed nothing
+	ErrorCode  string            `json:"error_code,omitempty"` // the same as a RelayErr* code, for the UI's words
 	Results    []StatusRelayPage `json:"results"`
 }
+
+// Why a round pushed nothing: StatusRelayState.ErrorCode.
+const (
+	RelayErrKnownUnreadable = "known_unreadable"
+	RelayErrNoBuilder       = "no_builder"
+	RelayErrPagesUnreadable = "pages_unreadable"
+)
+
+// relayRoundErrors words the codes for the log and the API.
+var relayRoundErrors = map[string]string{
+	RelayErrKnownUnreadable: "the list of pages pushed before could not be read",
+	RelayErrNoBuilder:       "the hub has no status page builder",
+	RelayErrPagesUnreadable: "the status pages could not be read",
+}
+
+// relayLimitedError is a page's error when the relay answers 429 with
+// statusrelay.FailedPushesText: it stopped taking pushes from the hub after
+// too many with a bad signature, which no retry fixes.
+const relayLimitedError = "the relay refuses pushes after repeated signature failures: check the secret"
 
 // StatusRelayPage is how the pushes of one page went.
 type StatusRelayPage struct {
@@ -96,8 +116,15 @@ type relayRun struct {
 	secs      map[string]int64 // the last X-UF-Time signed per slug
 	known     map[string]bool  // slugs the relay may hold (a PUT went out)
 	lastRound time.Time
-	err       string
+	err       string // a RelayErr* code; "" = none
 	errLogged string
+
+	// The stored set as last read or saved (only under round): known is
+	// saved whenever it differs, so a failed save is made good later.
+	saved      []string
+	savedValid bool // false: what is stored is not known to match anything
+	// putKnown saves the set (tests make it fail); nil = the store.
+	putKnown func(ctx context.Context, k relayKnown) error
 }
 
 type relayPage struct {
@@ -192,7 +219,7 @@ func (a *App) StatusRelayState() StatusRelayState {
 		t := r.lastRound
 		out.LastRound = &t
 	}
-	out.Error = r.err
+	out.Error, out.ErrorCode = relayRoundErrors[r.err], r.err
 	for slug, p := range r.pages {
 		res := StatusRelayPage{Slug: slug, State: p.state, Removing: p.removing, LastStatus: p.status, LastError: p.errText}
 		if !p.okAt.IsZero() {
@@ -220,6 +247,7 @@ func (a *App) relayRound(ctx context.Context, force bool) {
 		r.mu.Lock()
 		r.url, r.pages, r.known, r.err, r.errLogged = "", nil, nil, "", ""
 		r.mu.Unlock()
+		r.saved, r.savedValid = nil, false
 		return
 	}
 	now := r.clock()
@@ -249,7 +277,7 @@ func (a *App) relayRound(ctx context.Context, force bool) {
 		found, err := a.Store.GetSetting(ctx, relayKnownKey, &k)
 		if err != nil {
 			a.Log.Debug("status relay: reading the pushed pages failed", "err", err)
-			a.relayRoundError("the list of pages pushed before could not be read")
+			a.relayRoundError(RelayErrKnownUnreadable)
 			return
 		}
 		known := map[string]bool{}
@@ -261,19 +289,22 @@ func (a *App) relayRound(ctx context.Context, force bool) {
 		r.mu.Lock()
 		r.url, r.known, r.err, r.errLogged = cfg.URL, known, "", ""
 		r.mu.Unlock()
+		// A set of another relay is stored over at the first save; none
+		// stored is the empty set.
+		r.saved, r.savedValid = a.relayKnownList(), !found || k.URL == cfg.URL
 	}
 	r.mu.Lock()
 	r.lastRound = now
 	r.mu.Unlock()
 
 	if build == nil {
-		a.relayRoundError("the hub has no status page builder")
+		a.relayRoundError(RelayErrNoBuilder)
 		return
 	}
 	objs, err := a.Store.Objects(ctx, kindStatus)
 	if err != nil {
 		a.Log.Debug("status relay: listing status pages failed", "err", err)
-		a.relayRoundError("the status pages could not be read")
+		a.relayRoundError(RelayErrPagesUnreadable)
 		return
 	}
 	a.relayRoundError("")
@@ -285,6 +316,8 @@ func (a *App) relayRound(ctx context.Context, force bool) {
 	}
 
 	knownBefore := a.relayKnownList()
+	// A round cut short by the context is saved by the next one: saved is
+	// what the store holds, whatever happened in between.
 	for _, slug := range want {
 		if ctx.Err() != nil {
 			return
@@ -306,24 +339,31 @@ func (a *App) relayRound(ctx context.Context, force bool) {
 		}
 	}
 	r.mu.Unlock()
-	if after := a.relayKnownList(); !slices.Equal(after, knownBefore) {
-		if err := a.Store.PutSetting(ctx, relayKnownKey, relayKnown{URL: cfg.URL, Slugs: after}); err != nil {
-			a.Log.Debug("status relay: saving the pushed pages failed", "err", err)
+	if after := a.relayKnownList(); !r.savedValid || !slices.Equal(after, r.saved) {
+		put := r.putKnown
+		if put == nil {
+			put = func(ctx context.Context, k relayKnown) error { return a.Store.PutSetting(ctx, relayKnownKey, k) }
+		}
+		if err := put(ctx, relayKnown{URL: cfg.URL, Slugs: after}); err != nil {
+			// The store's errors name neither the relay nor the secret.
+			a.Log.Warn("status relay: saving the pushed pages failed, trying again next round", "err", err)
+		} else {
+			r.saved, r.savedValid = after, true
 		}
 	}
 }
 
-// relayRoundError records (and logs once) why a round pushed nothing; ""
-// clears it.
-func (a *App) relayRoundError(msg string) {
+// relayRoundError records (and logs once) why a round pushed nothing, a
+// RelayErr* code; "" clears it.
+func (a *App) relayRoundError(code string) {
 	r := &a.relay
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.err = msg
-	if msg != "" && r.errLogged != msg {
-		a.Log.Warn("status relay: nothing pushed", "reason", msg)
+	r.err = code
+	if code != "" && r.errLogged != code {
+		a.Log.Warn("status relay: nothing pushed", "reason", relayRoundErrors[code])
 	}
-	r.errLogged = msg
+	r.errLogged = code
 }
 
 func (a *App) relayKnownList() []string {
@@ -463,6 +503,9 @@ func (a *App) relaySend(ctx context.Context, cfg *hub.StatusRelay, method, slug 
 	if json.Unmarshal(b, &e) == nil && e.Error != "" {
 		msg = cleanText(e.Error)
 	}
+	if resp.StatusCode == http.StatusTooManyRequests && strings.Contains(e.Error, statusrelay.FailedPushesText) {
+		msg = relayLimitedError
+	}
 	if msg == "" {
 		msg = "HTTP " + strconv.Itoa(resp.StatusCode)
 	}
@@ -475,9 +518,11 @@ const (
 	relayBuildFailed = -2 // the page could not be built (the database, say)
 )
 
-// relayClass sorts an answer: 0 is no answer.
-func relayClass(status int) string {
+// relayClass sorts an answer: 0 is no answer. msg is relaySend's.
+func relayClass(status int, msg string) string {
 	switch {
+	case status == http.StatusTooManyRequests && msg == relayLimitedError:
+		return RelayError // a wrong secret: retrying only keeps the relay refusing
 	case status == relayBuildFailed:
 		return RelayTransient
 	case status == http.StatusNoContent:
@@ -495,7 +540,7 @@ func relayClass(status int) string {
 // failure as a warning (409 only once it repeated relayConflicts times), a
 // recovery as info. Callers hold r.mu.
 func (a *App) relayOutcome(p *relayPage, slug, method string, status int, msg string, at time.Time) {
-	state := relayClass(status)
+	state := relayClass(status, msg)
 	p.tryAt, p.state, p.errText = at, state, msg
 	p.status = max(status, 0)
 	if state == RelayRetry {

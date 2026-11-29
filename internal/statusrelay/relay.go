@@ -62,6 +62,10 @@ const (
 	MinSecret = 32
 	// MaxPages is how many pages the relay keeps.
 	MaxPages = 100
+	// FailedPushesText is the error of the 429 a client gets once it used up
+	// its failed pushes: the hub reads it as a wrong secret, not as a busy
+	// relay. Other 429s never carry it.
+	FailedPushesText = "too many failed pushes"
 
 	failLimit     = 10 // failed pushes per IP per failWindow
 	failWindow    = time.Minute
@@ -145,7 +149,6 @@ type page struct {
 	body     []byte // compact JSON object as pushed
 	received time.Time
 	lastPush int64 // X-UF-Time of the push
-	fresh    bool  // pushed since this process started
 	rendered [2]atomic.Pointer[[]byte]
 }
 
@@ -172,8 +175,9 @@ func Sign(secret []byte, t time.Time, method, slug string, body []byte) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-// New makes a Relay and loads the data file when there is one. Pages from
-// the file are stale until the hub pushes them again.
+// New makes a Relay and loads the data file when there is one. A page from
+// the file is stale by when it was received, as before the restart: a relay
+// restarted between two pushes does not call its pages stale.
 func New(cfg Config, clock func() time.Time) (*Relay, error) {
 	if len(cfg.Secret) < MinSecret {
 		return nil, fmt.Errorf("statusrelay: the secret must be at least %d bytes", MinSecret)
@@ -536,7 +540,7 @@ func (r *Relay) push(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Connection", "close")
 		if wait, limited := r.lim.limited(ip, now); limited {
 			w.Header().Set("Retry-After", strconv.Itoa(int((wait+time.Second-1)/time.Second)))
-			writeError(w, http.StatusTooManyRequests, "too many failed pushes")
+			writeError(w, http.StatusTooManyRequests, FailedPushesText)
 			return
 		}
 		args := []any{"ip", ip, "method", req.Method, "slug", shorten(slug), "reason", msg}
@@ -640,7 +644,7 @@ func (r *Relay) push(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 	delete(r.tombs, slug)
-	r.pages[slug] = &page{body: compact, received: now, lastPush: sec, fresh: true}
+	r.pages[slug] = &page{body: compact, received: now, lastPush: sec}
 	r.changed()
 	r.mu.Unlock()
 	r.log.Debug("status relay: page stored", "slug", slug, "bytes", len(body))
@@ -751,7 +755,7 @@ func (r *Relay) read(w http.ResponseWriter, req *http.Request) {
 		writeError(w, http.StatusNotFound, "no such status page")
 		return
 	}
-	stale := !p.fresh || r.clock().Sub(p.received) > r.cfg.Stale
+	stale := r.clock().Sub(p.received) > r.cfg.Stale
 	i := 0
 	if stale {
 		i = 1
@@ -788,10 +792,10 @@ func render(p *page, stale bool) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// serveUI serves /status/* as the SPA's index.html, other files of the build
-// at their paths (never index.html itself, nothing under a dot name), "/" as
-// a redirect to the default page, and 404 for the rest: the relay has no
-// admin UI.
+// serveUI serves /status/<slug> (one segment, by the slug rule) as the
+// SPA's index.html, other files of the build at their paths (never
+// index.html itself, nothing under a dot name), "/" as a redirect to the
+// default page, and 404 for the rest: the relay has no admin UI.
 func (r *Relay) serveUI(w http.ResponseWriter, req *http.Request, ui fs.FS) {
 	if req.Method != http.MethodGet && req.Method != http.MethodHead {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -810,7 +814,11 @@ func (r *Relay) serveUI(w http.ResponseWriter, req *http.Request, ui fs.FS) {
 		http.NotFound(w, req)
 		return
 	}
-	if rest, ok := strings.CutPrefix(p, "/status/"); ok && rest != "" {
+	if rest, ok := strings.CutPrefix(p, "/status/"); ok {
+		if !slugRe.MatchString(rest) {
+			http.NotFound(w, req)
+			return
+		}
 		idx, err := fs.ReadFile(ui, "index.html")
 		if err != nil {
 			http.NotFound(w, req)

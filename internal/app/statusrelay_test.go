@@ -545,7 +545,7 @@ func TestStatusRelayNothingToSend(t *testing.T) {
 	e.a.SetStatusBuilder(nil)
 	e.round(e.a, 0, false)
 	e.round(e.a, 30*time.Second, false)
-	if st := e.a.StatusRelayState(); !strings.Contains(st.Error, "builder") {
+	if st := e.a.StatusRelayState(); !strings.Contains(st.Error, "builder") || st.ErrorCode != RelayErrNoBuilder {
 		t.Fatalf("state: %+v", st)
 	}
 	if n := strings.Count(e.logs.String(), "status relay: nothing pushed"); n != 1 {
@@ -563,7 +563,7 @@ func TestStatusRelayNothingToSend(t *testing.T) {
 	if got := e.round(e.a, 30*time.Second, false); len(got) != 0 {
 		t.Fatalf("a page over 1 MiB was sent: %s", summary(got))
 	}
-	if st := e.a.StatusRelayState(); st.Error != "" || len(st.Results) != 1 || st.Results[0].State != RelayError ||
+	if st := e.a.StatusRelayState(); st.Error != "" || st.ErrorCode != "" || len(st.Results) != 1 || st.Results[0].State != RelayError ||
 		!strings.Contains(st.Results[0].LastError, "1 MiB") {
 		t.Fatalf("state: %+v", st)
 	}
@@ -677,7 +677,7 @@ func TestStatusRelayKnownReadFailure(t *testing.T) {
 	if got := e.round(e.a, 0, false); len(got) != 0 {
 		t.Fatalf("pushed with an unreadable set: %s", summary(got))
 	}
-	if st := e.a.StatusRelayState(); st.Error == "" || st.LastRound == nil {
+	if st := e.a.StatusRelayState(); st.Error == "" || st.ErrorCode != RelayErrKnownUnreadable || st.LastRound == nil {
 		t.Fatalf("state: %+v", st)
 	}
 	var s string
@@ -690,7 +690,7 @@ func TestStatusRelayKnownReadFailure(t *testing.T) {
 	if got := summary(e.round(e.a, 30*time.Second, false)); got != "PUT main 204, DELETE gone 204" {
 		t.Fatalf("once readable: %s", got)
 	}
-	if st := e.a.StatusRelayState(); st.Error != "" {
+	if st := e.a.StatusRelayState(); st.Error != "" || st.ErrorCode != "" {
 		t.Fatalf("state: %+v", st)
 	}
 	var k relayKnown
@@ -698,4 +698,76 @@ func TestStatusRelayKnownReadFailure(t *testing.T) {
 	if strings.Join(k.Slugs, ",") != "main" {
 		t.Fatalf("stored set: %+v", k)
 	}
+}
+
+// A relay that refuses pushes after repeated signature failures answers 429
+// "too many failed pushes": that is a wrong secret, the admin's to fix, not
+// a busy relay. A plain 429 stays transient (TestStatusRelayAnswers).
+func TestStatusRelayFailureLimitIsAnError(t *testing.T) {
+	e := newRelayEnv(t, "another-secret-0123456789abcdef-0123456789")
+	e.addPage("main", "Main")
+	var got []relayReq
+	for i := 0; i < 12; i++ {
+		got = append(got, e.round(e.a, 0, false)...)
+	}
+	if len(got) != 12 || got[0].code != http.StatusUnauthorized || got[11].code != http.StatusTooManyRequests {
+		t.Fatalf("pushes: %s", summary(got))
+	}
+	st := e.a.StatusRelayState()
+	if len(st.Results) != 1 {
+		t.Fatalf("results: %+v", st.Results)
+	}
+	p := st.Results[0]
+	if p.State != RelayError || p.LastStatus != http.StatusTooManyRequests || !strings.Contains(p.LastError, "check the secret") {
+		t.Fatalf("limited by the relay: %+v", p)
+	}
+	e.noLeaks(e.a)
+}
+
+// When the pushed set cannot be saved, it is saved on a later round even
+// if nothing changes in between; a failure is a warning without the URL.
+func TestStatusRelayKnownSaveRetried(t *testing.T) {
+	e := newRelayEnv(t, relaySecret)
+	e.addPage("main", "Main")
+	saves := 0
+	e.a.relay.putKnown = func(context.Context, relayKnown) error {
+		saves++
+		return errors.New("the database is down")
+	}
+	if got := summary(e.round(e.a, 0, false)); got != "PUT main 204" {
+		t.Fatalf("first round: %s", got)
+	}
+	var k relayKnown
+	if found, err := e.a.Store.GetSetting(e.ctx, relayKnownKey, &k); err != nil || found || saves != 1 {
+		t.Fatalf("a failed save: found %v, %v, %d tries", found, err, saves)
+	}
+	var warned bool
+	for _, line := range strings.Split(e.logs.String(), "\n") {
+		if strings.Contains(line, "saving the pushed pages failed") {
+			warned = strings.Contains(line, "level=WARN")
+			if strings.Contains(line, e.srv.URL) {
+				t.Fatalf("the URL reached the log: %s", line)
+			}
+		}
+	}
+	if !warned {
+		t.Fatalf("no warning:\n%s", e.logs.String())
+	}
+	e.a.relay.putKnown = func(ctx context.Context, k relayKnown) error {
+		saves++
+		return e.a.Store.PutSetting(ctx, relayKnownKey, k)
+	}
+	// Nothing to push this round, but the set still differs from the saved one.
+	if got := e.round(e.a, 30*time.Second, false); len(got) != 0 {
+		t.Fatalf("second round pushed: %s", summary(got))
+	}
+	if found, err := e.a.Store.GetSetting(e.ctx, relayKnownKey, &k); err != nil || !found || k.URL != e.srv.URL || strings.Join(k.Slugs, ",") != "main" {
+		t.Fatalf("stored set after the retry: %+v %v %v", k, found, err)
+	}
+	// Once saved, an unchanged set is not written again.
+	e.round(e.a, 30*time.Second, false)
+	if saves != 2 {
+		t.Fatalf("%d saves, want 2", saves)
+	}
+	e.noLeaks(e.a)
 }

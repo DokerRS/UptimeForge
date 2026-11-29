@@ -6215,6 +6215,16 @@ func TestStatusRelayConfig(t *testing.T) {
 			t.Errorf("%s: the error carries a credential: %v", name, err)
 		}
 	}
+	// A secret pasted with spaces or a newline is trimmed before it is
+	// measured and used: the relay never sees the whitespace.
+	c = base(StatusRelay{URL: "https://status.example.com", Secret: " \t" + secret + "\r\n"})
+	if err := c.normalize(); err != nil || c.StatusRelay.Secret != secret {
+		t.Fatalf("padded secret: %q %v", c.StatusRelay.Secret, err)
+	}
+	if err := base(StatusRelay{URL: "https://status.example.com", Secret: "   " + secret[:31] + "   "}).normalize(); err == nil ||
+		strings.Contains(err.Error(), secret[:16]) {
+		t.Fatalf("a short secret padded to length: %v", err)
+	}
 	// The edges of the interval are allowed.
 	for _, d := range []time.Duration{10 * time.Second, 2 * time.Minute} {
 		if err := base(StatusRelay{URL: "https://status.example.com", Secret: secret, Interval: checks.Duration(d)}).normalize(); err != nil {

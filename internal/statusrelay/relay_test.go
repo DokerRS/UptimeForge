@@ -316,6 +316,12 @@ func TestFailureLimitPerIP(t *testing.T) {
 	if w.Code != http.StatusTooManyRequests {
 		t.Fatalf("after 10 failures: %d, want 429", w.Code)
 	}
+	// The hub tells this answer from a plain 429 by its text: it means a
+	// wrong secret, not a busy relay.
+	var refusal struct{ Error string }
+	if json.Unmarshal(w.Body.Bytes(), &refusal); refusal.Error != FailedPushesText {
+		t.Fatalf("limited answer = %q, want %q", w.Body.String(), FailedPushesText)
+	}
 	if w.Header().Get("Retry-After") == "" {
 		t.Fatal("no Retry-After")
 	}
@@ -482,9 +488,10 @@ func TestRestartKeepsPages(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A new relay on the same file, at the same moment: the page is there but
-	// stale until the hub pushes again.
-	clock := &fakeClock{t: pushed.Add(2 * time.Second)}
+	// A new relay on the same file, 10 s later: the page is there and still
+	// fresh, since staleness is judged by when it was received, not by
+	// whether this process saw the push.
+	clock := &fakeClock{t: pushed.Add(10 * time.Second)}
 	r2, err := New(Config{Secret: testSecret, DataFile: file}, clock.Now)
 	if err != nil {
 		t.Fatal(err)
@@ -496,7 +503,7 @@ func TestRestartKeepsPages(t *testing.T) {
 		t.Fatalf("page after restart = %v", m)
 	}
 	r := m["relay"].(map[string]any)
-	if r["stale"] != true || r["received"] != pushed.UTC().Format(time.RFC3339) {
+	if r["stale"] != false || r["received"] != pushed.UTC().Format(time.RFC3339) {
 		t.Fatalf("relay after restart = %v", r)
 	}
 	if w := e2.get("/api/public/status/gone"); w.Code != http.StatusNotFound {
@@ -507,6 +514,29 @@ func TestRestartKeepsPages(t *testing.T) {
 	}
 	if r := e2.page("main")["relay"].(map[string]any); r["stale"] != false {
 		t.Fatalf("after a fresh push = %v", r)
+	}
+}
+
+// A page received longer than Stale before a restart is stale after it.
+func TestRestartOldPageIsStale(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "relay.json")
+	e := newEnv(t, Config{DataFile: file})
+	pushed := e.clock.Now()
+	e.push(http.MethodPut, "main", []byte(pageBody), pushed, nil)
+	if err := e.relay.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for d, want := range map[time.Duration]bool{DefaultStale: false, DefaultStale + time.Second: true} {
+		clock := &fakeClock{t: pushed.Add(d)}
+		r2, err := New(Config{Secret: testSecret, DataFile: file}, clock.Now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e2 := &env{t: t, clock: clock, relay: r2, h: r2.Handler(nil)}
+		if r := e2.page("main")["relay"].(map[string]any); r["stale"] != want {
+			t.Errorf("restart %s after the push: relay = %v, want stale %v", d, r, want)
+		}
+		r2.Close()
 	}
 }
 
@@ -593,7 +623,7 @@ func TestUIRoutes(t *testing.T) {
 		h.ServeHTTP(w, httptest.NewRequest(method, path, nil))
 		return w
 	}
-	for _, p := range []string{"/status/x", "/status/main", "/status/x/y"} {
+	for _, p := range []string{"/status/x", "/status/main", "/status/vpn-2"} {
 		w := do(http.MethodGet, p)
 		if w.Code != http.StatusOK || w.Body.String() != "<html>index</html>" {
 			t.Errorf("%s: %d %q", p, w.Code, w.Body.String())
@@ -619,7 +649,9 @@ func TestUIRoutes(t *testing.T) {
 	}
 	for _, p := range []string{"/admin", "/checks", "/settings/status-pages", "/index.html", "/nested/index.html", "/assets/index.html",
 		"/assets/missing.js", "/assets", "/assets/", "/assets/emptydir", "/status", "/status/", "/api/v1/auth/me", "/missing.svg",
-		"/.env", "/assets/.hidden.js", "/.well-known/x", "/assets/emptydir/.k"} {
+		"/.env", "/assets/.hidden.js", "/.well-known/x", "/assets/emptydir/.k",
+		// Only a single-segment slug gets the SPA: anything else is not a page.
+		"/status/x/y", "/status/main/", "/status/Main", "/status/-x", "/status/.env", "/status/" + strings.Repeat("a", 64)} {
 		if w := do(http.MethodGet, p); w.Code != http.StatusNotFound {
 			t.Errorf("%s: %d, want 404", p, w.Code)
 		}
@@ -929,6 +961,9 @@ func TestPerIPInFlightCap(t *testing.T) {
 	w := e.push(http.MethodPut, "main", []byte(pageBody), now, nil)
 	if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") == "" {
 		t.Fatalf("third push from one IP: %d, want 429 with Retry-After", w.Code)
+	}
+	if strings.Contains(w.Body.String(), FailedPushesText) {
+		t.Fatalf("a busy client is told it failed: %s", w.Body.String())
 	}
 	if n := e.relay.lim.count("192.0.2.1", now); n != 0 {
 		t.Fatalf("the in-flight refusal counted as %d failures", n)

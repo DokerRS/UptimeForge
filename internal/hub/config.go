@@ -106,6 +106,9 @@ func (r *StatusRelay) normalize() error {
 	if u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery || strings.Contains(r.URL, "#") {
 		return fmt.Errorf("status_relay.url must not carry a login, a query or a fragment")
 	}
+	// A pasted secret often carries a newline; the relay's own is trimmed
+	// the same way, so both sign with what is between.
+	r.Secret = strings.TrimSpace(r.Secret)
 	if len(r.Secret) < StatusRelayMinSecret {
 		return fmt.Errorf("status_relay.secret must be at least %d bytes", StatusRelayMinSecret)
 	}
