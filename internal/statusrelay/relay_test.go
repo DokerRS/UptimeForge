@@ -1383,16 +1383,14 @@ func TestFailedSaveIsRetried(t *testing.T) {
 		return writeAtomic(name, b)
 	}
 	e.push(http.MethodPut, "main", []byte(pageBody), e.clock.Now(), nil)
-	// No further change: the relay tries again on its own.
+	// No further change: the relay tries again on its own. The file is
+	// written before the recovery is logged, so wait for both.
 	waitFor(t, func() bool {
 		b, err := os.ReadFile(file)
-		return err == nil && bytes.Contains(b, []byte("Shadowq"))
+		return err == nil && bytes.Contains(b, []byte("Shadowq")) && strings.Contains(e.logs.String(), "pages saved again")
 	})
 	if n := strings.Count(e.logs.String(), "cannot save the pages"); n != 1 {
 		t.Fatalf("%d save errors logged for one failing spell, want 1", n)
-	}
-	if !strings.Contains(e.logs.String(), "pages saved again") {
-		t.Fatal("the recovery is not logged")
 	}
 }
 

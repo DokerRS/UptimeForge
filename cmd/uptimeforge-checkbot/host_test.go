@@ -186,8 +186,8 @@ func TestHostCheckFlow(t *testing.T) {
 	final := h.lastEdit(card)
 	botWantEdit(t, final, card, botResultKB, "<h3>🖥 Хост 8.8.8.8</h3>",
 		"<th>ICMP</th><th>22</th><th>80</th><th>443</th><th>TLS</th><th>8443</th>",
-		"<td>МТС<br><i>AS8359</i></td><td>⚠️</td><td>❌</td><td>✅</td><td>✅</td><td>✅</td><td>❌</td>",
-		"<td>Ростелеком<br><i>AS12389</i></td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>❌</td>")
+		"<br>МТС<br><i>AS8359</i></td><td>⚠️</td><td>❌</td><td>✅</td><td>✅</td><td>✅</td><td>❌</td>",
+		"<br>Ростелеком<br><i>AS12389</i></td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>❌</td>")
 	if html := botHTML(final); strings.Contains(html, "мс") || strings.Contains(html, "⏳") {
 		t.Errorf("final host card:\n%s", html)
 	}
@@ -377,8 +377,8 @@ func TestHostStreamCut(t *testing.T) {
 		t.Errorf("checks %v, want all 5", targets)
 	}
 	botWantEdit(t, h.lastEdit(card), card, botResultKB,
-		"<td>МТС<br><i>AS8359</i></td><td>✅</td><td>⚠️</td><td>✅</td>",
-		"<td>Ростелеком<br><i>AS12389</i></td><td>✅</td><td>✅</td><td>✅</td>")
+		"<br>МТС<br><i>AS8359</i></td><td>✅</td><td>⚠️</td><td>✅</td>",
+		"<br>Ростелеком<br><i>AS12389</i></td><td>✅</td><td>✅</td><td>✅</td>")
 }
 
 // TestHostParallelOne: HOST_PARALLEL=1 (a hub whose points take one public
@@ -485,7 +485,7 @@ func TestHostCellsWhileRunning(t *testing.T) {
 	h.press(botAlice, card, "p:pk1:t:0")
 	h.press(botAlice, card, "p:pk1:t:1")
 	h.press(botAlice, card, "p:pk1:go")
-	mts := "<td>МТС<br><i>AS8359</i></td>"
+	mts := "<br>МТС<br><i>AS8359</i></td>"
 	shown := func(want string) bool {
 		return strings.Contains(h.pending("pk1"), want) || strings.Contains(botHTML(h.lastEdit(card)), want)
 	}

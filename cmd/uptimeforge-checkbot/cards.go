@@ -859,17 +859,22 @@ func hostOperator(l Location, layout int) string {
 func hostRich(r HostResult, locs []Location, layout int, done bool, title, stamp string) string {
 	var b strings.Builder
 	b.WriteString("<h3>" + title + "</h3>")
-	b.WriteString("<table bordered striped compact><tr><th>Точка</th><th>Оператор</th>")
+	// The point and its operator share one cell: with five checks a
+	// separate operator column pushed 443 and TLS past a phone's width.
+	b.WriteString("<table bordered striped compact><tr><th>Точка</th>")
 	for _, c := range r.Checks {
 		b.WriteString("<th>" + esc(c.Name) + "</th>")
 	}
 	b.WriteString("</tr>")
 	for _, l := range locs {
-		op := esc(hostOperator(l, layout))
-		if m := pointMeta(l); m != "" && layout == layoutFull {
-			op += "<br><i>" + m + "</i>"
+		place := esc(hostPlace(l, layout))
+		if op := hostOperator(l, layout); op != "—" {
+			place += "<br>" + esc(op)
 		}
-		b.WriteString("<tr><td>" + esc(hostPlace(l, layout)) + "</td><td>" + op + "</td>")
+		if m := pointMeta(l); m != "" && layout == layoutFull {
+			place += "<br><i>" + m + "</i>"
+		}
+		b.WriteString("<tr><td>" + place + "</td>")
 		for i := range r.Checks {
 			b.WriteString("<td>" + hostCell(r, i, l.ID, done) + "</td>")
 		}
