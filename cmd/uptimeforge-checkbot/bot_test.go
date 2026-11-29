@@ -171,6 +171,10 @@ type botTG struct {
 	fail func(method string, body map[string]any) (int, string)
 	// hold, when set, is called before a call is handled (a slow Telegram).
 	hold func(method string)
+	// members answers getChatMember about people (not the bot itself) by
+	// user id: a status, "restricted+member" for restricted with
+	// is_member, or "error" for a 500. Unknown ids are "left".
+	members map[int64]string
 }
 
 func newBotTG(t *testing.T, clk *botClock) *botTG {
@@ -203,6 +207,22 @@ func (f *botTG) handle(w http.ResponseWriter, r *http.Request) {
 	status, answer := 0, ""
 	if f.fail != nil {
 		status, answer = f.fail(method, body)
+	}
+	if user := botInt(body["user_id"]); answer == "" && method == "getChatMember" && user != botSelfID && f.members != nil {
+		st, member := f.members[user], false
+		switch st {
+		case "":
+			st = "left"
+		case "restricted+member":
+			st, member = "restricted", true
+		}
+		if st == "error" {
+			status, answer = tgFail(500, "Internal Server Error")
+		} else {
+			b, _ := json.Marshal(map[string]any{"ok": true, "result": map[string]any{
+				"status": st, "is_member": member, "user": map[string]any{"id": user}}})
+			status, answer = 200, string(b)
+		}
 	}
 	if answer == "" {
 		status = http.StatusOK
@@ -890,7 +910,11 @@ func TestIgnoresOtherChatsAndTopics(t *testing.T) {
 	add("other chat", func(m *Message) { m.Chat.ID = -100777 })
 	add("other topic", func(m *Message) { m.Thread = 1 })
 	add("general topic", func(m *Message) { m.Thread = 0 })
-	add("private chat", func(m *Message) { m.Chat.ID = botAlice.ID; m.Thread = 0 })
+	add("someone else's private chat", func(m *Message) { m.Chat.ID = botBob.ID; m.Thread = 0 })
+	add("a group that is not the bot's, id like a user's", func(m *Message) {
+		m.Chat = Chat{ID: botAlice.ID, Type: "group"}
+		m.Thread = 0
+	})
 	add("from a bot", func(m *Message) { m.From = &User{ID: 99, Username: "other_bot", IsBot: true} })
 	add("no sender", func(m *Message) { m.From = nil })
 	add("another bot mentioned", func(m *Message) {
@@ -1021,29 +1045,36 @@ func TestReplyWithMention(t *testing.T) {
 
 func TestHelpOnEmptyMention(t *testing.T) {
 	h := newBotH(t)
+	var want []int // what goes after a minute: each help, then the mention it answers
 	for _, text := range []string{testBot, testBot + " привет, что умеешь?", "проверь " + testBot + " пожалуйста"} {
 		n := h.tg.count()
 		m := h.say(botAlice, text, nil)
 		got := h.tg.since(n)
 		botWant(t, got, "sendRichMessage")
-		botWantSent(t, got[0], m.ID, "<h3>🤖 Что я умею</h3>")
+		botWantSent(t, got[0], m.ID, "<h3>🤖 Что я умею</h3>", helpLead)
 		if botKB(got[0]) != "<none>" {
 			t.Errorf("help has a keyboard: %s", botKB(got[0]))
 		}
+		want = append(want, got[0].ID, m.ID)
 	}
 	// A reply to a message without anything to check.
 	plain := h.say(botBob, "у меня ничего не работает", nil)
 	n := h.tg.count()
-	h.say(botAlice, testBot, plain)
+	ask := h.say(botAlice, testBot, plain)
 	botWant(t, h.tg.since(n), "sendRichMessage")
+	want = append(want, h.tg.since(n)[0].ID, ask.ID)
 	if len(h.hub.all()) != 0 {
 		t.Errorf("the hub was called: %v", h.hub.paths())
 	}
-	// Help stays.
+	// Help goes after a minute with the mention; Bob's message stays.
 	n = h.tg.count()
-	h.clk.Advance(10 * time.Minute)
+	h.clk.Advance(errorTTL - time.Second)
 	if got := h.tg.since(n); len(got) != 0 {
-		t.Errorf("help was touched later: %v", botMethods(got))
+		t.Errorf("help was touched early: %v", botMethods(got))
+	}
+	h.clk.Advance(time.Second)
+	if d := botDeleted(h.tg.since(n)); !slices.Equal(d, want) {
+		t.Errorf("deleted %v, want %v", d, want)
 	}
 }
 
@@ -1117,9 +1148,16 @@ func TestPickerExpires(t *testing.T) {
 	botWantToast(t, h.tg.since(n), toastStale)
 }
 
+// TestResultButtonsExpire: in a private chat (in the group the result is
+// deleted after a minute) a result keeps its buttons for half an hour.
 func TestResultButtonsExpire(t *testing.T) {
 	h := newBotH(t)
-	card := h.runToEnd(botAlice, 0)
+	h.tg.setMembers(map[int64]string{botAlice.ID: "member"})
+	h.dm(botAlice, vlessR)
+	card := h.tg.all()[1].ID
+	h.dmPress(botAlice, card, "p:pk1:t:0")
+	h.dmPress(botAlice, card, "p:pk1:go")
+	h.settle()
 	calls := h.tg.all()
 	final := calls[len(calls)-1]
 
@@ -1134,12 +1172,12 @@ func TestResultButtonsExpire(t *testing.T) {
 	h.b.Sweep(h.clk.Now())
 	got := h.tg.since(n)
 	botWant(t, got, "editMessageText")
-	botWantEdit(t, got[0], card, "")
+	botWantEdit2(t, got[0], botAlice.ID, card, "")
 	if botHTML(got[0]) != botHTML(final) {
 		t.Errorf("the closed result differs from the final card:\n got: %s\nwant: %s", botHTML(got[0]), botHTML(final))
 	}
 	n = h.tg.count()
-	h.press(botAlice, card, "p:pk1:again")
+	h.dmPress(botAlice, card, "p:pk1:again")
 	botWantToast(t, h.tg.since(n), toastStale)
 }
 
@@ -1183,16 +1221,16 @@ func TestAPIDownReply(t *testing.T) {
 			if botKB(got[0]) != "<none>" {
 				t.Errorf("error with a keyboard: %s", botKB(got[0]))
 			}
-			// Gone after 60 s.
+			// Gone after 60 s, with the request it answered.
 			h.clk.Advance(errorTTL - 2*time.Second)
 			if n := h.tg.count(); n != 1 {
 				t.Fatalf("error deleted early: %v", botMethods(h.tg.all()))
 			}
 			h.clk.Advance(2 * time.Second)
 			del := h.tg.since(1)
-			botWant(t, del, "deleteMessage")
-			if int(botInt(del[0].Body["message_id"])) != got[0].ID {
-				t.Errorf("deleted %v, want the error card %d", del[0].Body["message_id"], got[0].ID)
+			botWant(t, del, "deleteMessage", "deleteMessage")
+			if d := botDeleted(del); !slices.Equal(d, []int{got[0].ID, m.ID}) {
+				t.Errorf("deleted %v, want the error card %d and the request %d", d, got[0].ID, m.ID)
 			}
 		})
 	}
@@ -1262,10 +1300,15 @@ func TestHysteriaReply(t *testing.T) {
 		t.Errorf("the hub was asked about a SOCKS link: %v", h.hub.paths())
 	}
 
-	// The refusals go away after a minute.
+	// The refusals go away after a minute, and the last request with its
+	// (the other two were deleted at once).
+	refusals := botMethodsOf(h.tg.all(), "sendRichMessage")
 	n = h.tg.count()
 	h.clk.Advance(errorTTL)
-	botWant(t, h.tg.since(n), "deleteMessage", "deleteMessage", "deleteMessage")
+	want := []int{refusals[0].ID, refusals[1].ID, refusals[2].ID, m.ID}
+	if d := botDeleted(h.tg.since(n)); !slices.Equal(d, want) {
+		t.Errorf("deleted %v, want %v", d, want)
+	}
 }
 
 // TestCredentialsDeletedWhenDetectFails: a key or an MTProxy link always
@@ -1346,11 +1389,21 @@ func TestRateLimitedReply(t *testing.T) {
 	botWant(t, got, "answerCallbackQuery", "editMessageText", "editMessageText")
 	botWantEdit(t, got[2], card, botResultKB, "✅ Доступно с 1 точки")
 
-	// The rate-limit reply goes away after a minute.
+	// The rate-limit reply goes away after a minute, the picker it answered
+	// with it only as the finished result (the key went at once).
+	reply := h.tg.since(0)
+	var replyID int
+	for _, c := range reply {
+		if strings.Contains(botHTML(c), "Слишком часто") {
+			replyID = c.ID
+		}
+	}
 	n = h.tg.count()
 	h.clk.Advance(errorTTL)
 	got = h.tg.since(n)
-	botWant(t, got, "deleteMessage")
+	if d := botDeleted(got); !slices.Equal(d, []int{replyID, card}) {
+		t.Errorf("deleted %v, want the reply %d, then the result %d", d, replyID, card)
+	}
 }
 
 func TestDeleteRightsNoticeOnce(t *testing.T) {
@@ -1740,6 +1793,14 @@ func TestNoSecretsInLogs(t *testing.T) {
 	h.press(botBob, card, "p:pk1:again")
 	h.say(botAlice, testBot+" проверь хистерию "+hy2Link, nil)
 	h.say(botBob, testBot+" "+tgProxy, nil)
+	// A host in a private chat: its chat id is Alice's user id.
+	h.tg.setMembers(map[int64]string{botAlice.ID: "member", botBob.ID: "left"})
+	h.dm(botAlice, "203.0.113.77:8443")
+	dmCard := h.tg.all()[len(h.tg.all())-1].ID
+	h.dmPress(botAlice, dmCard, "p:pk3:t:0")
+	h.dmPress(botAlice, dmCard, "p:pk3:go")
+	h.settle()
+	h.dm(botBob, "вопрос")
 	h.tg.setFail(func(method string, _ map[string]any) (int, string) {
 		switch method {
 		case "deleteMessage":
@@ -1759,13 +1820,15 @@ func TestNoSecretsInLogs(t *testing.T) {
 	h.settle()
 
 	logs := h.logs.String()
-	if !strings.Contains(logs, "outcome=picker") || !strings.Contains(logs, "outcome=not_understood") {
+	if !strings.Contains(logs, "outcome=picker") || !strings.Contains(logs, "outcome=not_understood") ||
+		!strings.Contains(logs, "kind=host") || !strings.Contains(logs, "outcome=not_member") {
 		t.Fatalf("the logs do not say what happened:\n%s", logs)
 	}
 	for _, secret := range []string{
 		uuidR, uuidWS, "194.26.229.27", "Zr9kQe3vW1x", "de1.shadowq.cc", hy2Pass, "91.108.4.10", mtSecret, "149.154.167.50",
 		trojanPass, "pl.videofinder.link", "alice", "bob", testBotToken, testToken, "проверь", "хистерию", "второй",
-		"vless", "trojan", "VLESS", "Reality",
+		"vless", "trojan", "VLESS", "Reality", "203.0.113.77", "8443", "вопрос",
+		strconv.FormatInt(botAlice.ID, 10), strconv.FormatInt(botBob.ID, 10),
 	} {
 		if strings.Contains(logs, secret) {
 			t.Errorf("the logs contain %q:\n%s", secret, logs)

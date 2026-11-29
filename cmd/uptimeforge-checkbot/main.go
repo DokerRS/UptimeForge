@@ -1,6 +1,6 @@
-// Command uptimeforge-checkbot is a Telegram bot that checks a proxy, key or
-// site through the UptimeForge hub's checks API and answers in one topic of
-// one group.
+// Command uptimeforge-checkbot is a Telegram bot that checks a proxy, key,
+// site or host through the UptimeForge hub's checks API and answers in one
+// topic of one group and in private chats with that group's members.
 package main
 
 import (

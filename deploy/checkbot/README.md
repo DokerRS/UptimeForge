@@ -2,13 +2,31 @@
 
 ## По-русски
 
-Telegram-бот проверяет прокси, ключ или сайт с нескольких точек через API
+Telegram-бот проверяет прокси, ключ, сайт или хост с нескольких точек через API
 проверок хаба UptimeForge. Участник группы упоминает бота (`@бот`) в одном
 сообщении с ключом или ссылкой (или отвечает на такое сообщение), выбирает точки
-кнопками и получает таблицу результатов. Бот отвечает только в одной теме одной
-группы; всё остальное игнорирует. Сообщения с секретами (ссылки с ключами,
-секреты MTProxy) бот удаляет; если удалить не вышло (нет права, сообщение
-старше 48 часов), карточка предупреждает, что ключ остался виден.
+кнопками и получает таблицу результатов. В группе бот отвечает только в одной
+теме; всё остальное в группах игнорирует. Сообщения с секретами (ссылки с
+ключами, секреты MTProxy) бот удаляет; если удалить не вышло (нет права,
+сообщение старше 48 часов), карточка предупреждает, что ключ остался виден.
+
+В группе через минуту после готового результата бот удаляет карточку и
+сообщение-запрос; справка и ошибки тоже удаляются через минуту вместе с
+сообщением, на которое отвечали. Таймеры в памяти: после рестарта бота
+то, что не успело удалиться, остаётся.
+
+**Личка.** Участник группы (`getChatMember` в `TG_CHAT_ID`: создатель, админ,
+участник, ограниченный с `is_member`; ответ кэшируется на 5 минут; админы из
+`TG_ADMIN_IDS` — без проверки) может писать боту в личку: любое сообщение с
+ключом или ссылкой — запрос, без упоминания; `/start` и всё прочее — справка.
+В личке ничего не удаляется. Остальным бот отвечает «🔒 Бот доступен только
+участникам чата».
+
+**Хосты.** IP или домен без схемы (`1.2.3.4`, `example.com`, `1.2.3.4:8443`)
+проверяются как хост: ICMP, TCP 22/80/443, TLS-рукопожатие на 443 и порт из
+сообщения, если он другой. Это 5–6 прогонов на один запрос, по два за раз:
+поднимите токену хаба `per_hour` (по умолчанию 60 — это ~10 проверок хоста в
+час) и `concurrent` (≥ 2 на одновременную проверку хоста).
 
 ### Настройка
 
@@ -67,13 +85,30 @@ docker compose up -d --build
 
 ## English
 
-A Telegram bot that checks a proxy, key or site from several vantage points
-through the UptimeForge hub's checks API. A group member mentions the bot in a
-message carrying the target (or replies to one), picks points with buttons and
-gets a results table. The bot answers only in one topic of one group and
-ignores everything else. Messages carrying secrets (share links with keys,
+A Telegram bot that checks a proxy, key, site or host from several vantage
+points through the UptimeForge hub's checks API. A group member mentions the
+bot in a message carrying the target (or replies to one), picks points with
+buttons and gets a results table. In groups the bot answers only in one topic
+and ignores everything else. Messages carrying secrets (share links with keys,
 MTProxy secrets) are deleted; when that fails (no right, a message older than
 48 hours) the card warns that the key stayed visible.
+
+In the group, a minute after a result is final the bot deletes the card and
+the request; help and error replies go after a minute too, with the message
+they answered. The timers live in memory: a restart leaves what was due.
+
+**Private chats.** A member of the group (`getChatMember` in `TG_CHAT_ID`:
+creator, admin, member, or restricted with `is_member`; cached for 5 minutes;
+`TG_ADMIN_IDS` without the call) may write to the bot directly: any message
+with a target is a request, no mention needed; `/start` and anything else get
+the help card. Nothing is deleted there. Everyone else gets "🔒 Бот доступен
+только участникам чата".
+
+**Hosts.** An IP or a domain without a scheme (`1.2.3.4`, `example.com`,
+`1.2.3.4:8443`) is checked as a host: ICMP, TCP 22/80/443, a TLS handshake on
+443 and the message's port if it is another one. That is 5–6 runs per request,
+two at a time: raise the hub token's `per_hour` (60 by default, about ten host
+checks an hour) and `concurrent` (≥ 2 per host check at once).
 
 ### Setup
 

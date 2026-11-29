@@ -107,7 +107,9 @@ func (b *Bot) panicked(s *session, p *Picker, final func() (Card, *Keyboard)) {
 	s.phase = phaseDone
 	s.touched = b.clock()
 	b.release(p.Author.ID)
+	runs := s.runs
 	b.mu.Unlock()
+	b.dropLater(s, runs)
 	defer b.guard("run cleanup")
 	card, kb := final()
 	b.mu.Lock()
@@ -123,7 +125,7 @@ func (b *Bot) panicked(s *session, p *Picker, final func() (Card, *Keyboard)) {
 func (b *Bot) refused(ctx context.Context, lg *slog.Logger, s *session, p *Picker, err error) {
 	kind, n := errKind(err)
 	logAPIError(lg, "checks", kind, err)
-	b.fail(ctx, lg, kind, n, addressee{msg: s.replyTo, who: &p.Author})
+	b.fail(ctx, lg, kind, n, addressee{pl: s.pl, msg: s.replyTo, who: &p.Author})
 	card, kb, seq := func() (Card, *Keyboard, uint64) {
 		b.mu.Lock()
 		defer b.mu.Unlock()
@@ -141,11 +143,36 @@ func (b *Bot) refused(ctx context.Context, lg *slog.Logger, s *session, p *Picke
 // finished: the final card shows; the run is over.
 func (b *Bot) finished(s *session, p *Picker, card Card) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	s.phase = phaseDone
 	s.touched = b.clock()
 	s.result = card
 	b.release(p.Author.ID)
+	runs := s.runs
+	b.mu.Unlock()
+	b.dropLater(s, runs)
+}
+
+// dropLater deletes, in the group, a finished result and its request after
+// groupTTL, unless the card was used again by then (another run, or the
+// picker back) or is already gone. In a private chat it stays.
+func (b *Bot) dropLater(s *session, runs int) {
+	if s.pl.dm {
+		return
+	}
+	b.after(groupTTL, func() {
+		b.mu.Lock()
+		due := b.sessions[s.p.ID] == s && s.phase == phaseDone && s.runs == runs
+		if due {
+			delete(b.sessions, s.p.ID)
+		}
+		b.mu.Unlock()
+		if !due {
+			return
+		}
+		s.ed.close()
+		b.deleteLater("result", s.ref.Chat, s.ref.ID, s.request)
+		b.log.Info("checkbot: result deleted", "outcome", "result_deleted", "picker", s.p.ID, "chat", logChat(s.ref.Chat))
+	})
 }
 
 // hostRetryMax: a host check refused with a 429 asking to wait at most this
@@ -448,7 +475,7 @@ func (e *editor) flush() {
 		start := e.schedule()
 		e.mu.Unlock()
 		if err != nil {
-			e.b.log.Warn("checkbot: card not edited", "chat", e.ref.Chat, "msg", e.ref.ID, "retry", retry, "err", err)
+			e.b.log.Warn("checkbot: card not edited", "chat", logChat(e.ref.Chat), "msg", e.ref.ID, "retry", retry, "err", err)
 		}
 		if !retry {
 			ed.done()
