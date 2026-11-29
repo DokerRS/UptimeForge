@@ -8,10 +8,12 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/wh3r3ar3you/uptimeforge/internal/app"
 	"github.com/wh3r3ar3you/uptimeforge/internal/statusrelay"
+	"github.com/wh3r3ar3you/uptimeforge/internal/store/pgtest"
 )
 
 // The relay serves the very JSON the hub's own public route answers: the
@@ -135,4 +137,48 @@ func TestStatusRelayBodyEqualsPublicRoute(t *testing.T) {
 	if code := newClient(t, srv.URL).do("GET", "/api/v1/status-relay/state", nil, nil); code != 401 {
 		t.Fatalf("anonymous state: %d", code)
 	}
+}
+
+// A slug outside the slug rule never reaches the store: anyone may ask, and
+// bytes the database refuses (%FF, %00) must be a plain 404, not a 500 and
+// an error in the log.
+func TestPublicStatusBadSlug(t *testing.T) {
+	logs := &syncLog{}
+	a, err := app.New(app.Options{DatabaseURL: pgtest.URL(t), DataDir: t.TempDir()}, slog.New(slog.NewTextHandler(logs, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Store.Close()
+	srv := httptest.NewServer(New(a, Options{SetupToken: testSetupToken}).Handler())
+	defer srv.Close()
+	for _, slug := range []string{"%FF", "%00", "a%00b", "Main", "-x", strings.Repeat("a", 64)} {
+		resp, err := http.Get(srv.URL + "/api/public/status/" + slug)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 404 {
+			t.Errorf("%s: %d", slug, resp.StatusCode)
+		}
+	}
+	if s := logs.String(); strings.Contains(s, "level=ERROR") {
+		t.Fatalf("a bad slug logged an error:\n%s", s)
+	}
+}
+
+type syncLog struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *syncLog) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncLog) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
 }

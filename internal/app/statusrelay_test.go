@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wh3r3ar3you/uptimeforge/internal/checks"
 	"github.com/wh3r3ar3you/uptimeforge/internal/hub"
 	"github.com/wh3r3ar3you/uptimeforge/internal/statusrelay"
 	"github.com/wh3r3ar3you/uptimeforge/internal/store/pgtest"
@@ -90,6 +92,7 @@ type relayEnv struct {
 	dbURL string
 
 	mu    sync.Mutex
+	tick  time.Duration // the clock moves this much per push (the network)
 	reqs  []relayReq
 	pages map[string]string // slug -> title the builder answers
 }
@@ -97,13 +100,19 @@ type relayEnv struct {
 func newRelayEnv(t *testing.T, relaySecretOnRelay string) *relayEnv {
 	t.Helper()
 	e := &relayEnv{t: t, ctx: context.Background(), clk: &fakeClock{t: time.Unix(1_800_000_000, 0)}, logs: &syncBuf{},
-		dbURL: pgtest.URL(t), pages: map[string]string{}}
+		dbURL: pgtest.URL(t), pages: map[string]string{}, tick: time.Second}
 	rl, err := statusrelay.New(statusrelay.Config{Secret: []byte(relaySecretOnRelay), Logger: slog.New(slog.NewTextHandler(e.logs, nil))}, e.clk.now)
 	if err != nil {
 		t.Fatal(err)
 	}
 	h := rl.Handler(nil)
 	e.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/relay/") {
+			e.mu.Lock()
+			tick := e.tick
+			e.mu.Unlock()
+			e.clk.add(tick)
+		}
 		sw := &statusWriter{ResponseWriter: w, code: http.StatusOK}
 		h.ServeHTTP(sw, r)
 		if slug, ok := strings.CutPrefix(r.URL.Path, "/api/relay/status/"); ok {
@@ -308,13 +317,13 @@ func TestStatusRelayDeletesRemovedPages(t *testing.T) {
 	e.addPage("extra", "Extra")
 	e.round(e.a, 0, false)
 	e.removePage("extra")
-	if got := summary(e.round(e.a, 30*time.Second, false)); got != "DELETE extra 204" {
+	if got := summary(e.round(e.a, 10*time.Second, false)); got != "DELETE extra 204" {
 		t.Fatalf("after removing a page: %s", got)
 	}
 	if code, _ := e.relayed("extra"); code != 404 {
 		t.Fatalf("the relay still serves a removed page: %d", code)
 	}
-	if got := e.round(e.a, 30*time.Second, false); len(got) != 0 {
+	if got := e.round(e.a, 10*time.Second, false); len(got) != 0 {
 		t.Fatalf("the DELETE must go once: %s", summary(got))
 	}
 	// Dropped from the list of pages to publish (saved from the form,
@@ -323,7 +332,7 @@ func TestStatusRelayDeletesRemovedPages(t *testing.T) {
 	if got := e.a.Hub.Config().StatusRelay.Secret; got != relaySecret {
 		t.Fatal("a masked secret saved back must keep the saved one")
 	}
-	if got := summary(e.round(e.a, 30*time.Second, false)); got != "DELETE vpn 204" {
+	if got := summary(e.round(e.a, 10*time.Second, false)); got != "DELETE vpn 204" {
 		t.Fatalf("after dropping a page from the list: %s", got)
 	}
 	if code, _ := e.relayed("vpn"); code != 404 {
@@ -352,6 +361,9 @@ func TestStatusRelayDeletesRemovedPages(t *testing.T) {
 // never signs two of a slug in one second, even when pushed in a burst.
 func TestStatusRelayTimeStrictlyIncreases(t *testing.T) {
 	e := newRelayEnv(t, relaySecret)
+	e.mu.Lock()
+	e.tick = 0
+	e.mu.Unlock()
 	e.addPage("main", "Main")
 	var all []relayReq
 	for range 3 {
@@ -539,6 +551,12 @@ func TestStatusRelayNothingToSend(t *testing.T) {
 	if n := strings.Count(e.logs.String(), "status relay: nothing pushed"); n != 1 {
 		t.Fatalf("%d warnings", n)
 	}
+	// A build that fails (the database, say) is retried: not the admin's to fix.
+	e.a.SetStatusBuilder(func(context.Context, string) (map[string]any, error) { return nil, errors.New("db down") })
+	e.round(e.a, 30*time.Second, false)
+	if st := e.a.StatusRelayState(); len(st.Results) != 1 || st.Results[0].State != RelayTransient || st.Results[0].LastError == "" {
+		t.Fatalf("a failed build: %+v", st.Results)
+	}
 	e.a.SetStatusBuilder(func(context.Context, string) (map[string]any, error) {
 		return map[string]any{"title": strings.Repeat("x", statusrelay.MaxBody)}, nil
 	})
@@ -597,5 +615,87 @@ func TestStatusRelayPinnedByConfigFile(t *testing.T) {
 	}
 	if got := a.Hub.Config().StatusRelay; got == nil || got.Secret != relaySecret || got.URL != "https://status.example.com" {
 		t.Fatal("the file's section is lost")
+	}
+}
+
+// A quiet page is pushed again before the relay calls it stale (3 min by
+// default), at any allowed interval, though every push takes time and the
+// next round starts an interval after the last one ended.
+func TestStatusRelayHeartbeatKeepsPagesFresh(t *testing.T) {
+	for _, iv := range []time.Duration{10 * time.Second, 30 * time.Second, time.Minute, 90 * time.Second, 2 * time.Minute} {
+		t.Run(iv.String(), func(t *testing.T) {
+			e := newRelayEnv(t, relaySecret)
+			e.configure(&hub.StatusRelay{URL: e.srv.URL, Secret: relaySecret, Interval: checks.Duration(iv)})
+			for _, s := range []string{"a", "b", "c"} {
+				e.addPage(s, s)
+			}
+			e.round(e.a, 0, false)
+			for i := 0; i < int(15*time.Minute/iv); i++ {
+				e.clk.add(iv) // the moment just before the next round
+				for _, s := range []string{"a", "b", "c"} {
+					if code, m := e.relayed(s); code != 200 || m["relay"].(map[string]any)["stale"] != false {
+						t.Fatalf("round %d: page %s is stale on the relay: %v", i, s, m["relay"])
+					}
+				}
+				e.round(e.a, 0, false)
+			}
+		})
+	}
+}
+
+// Saving the relay settings wakes the loop: a new URL, list or interval
+// applies at once, not after the old interval.
+func TestStatusRelayConfigChangeWakesLoop(t *testing.T) {
+	e := newRelayEnv(t, relaySecret)
+	e.addPage("main", "Main")
+	e.a.relay.first = time.Hour
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { e.a.pollStatusRelay(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+	time.Sleep(100 * time.Millisecond) // the loop waits for its first round
+	e.configure(&hub.StatusRelay{URL: e.srv.URL, Secret: relaySecret, Pages: []string{"main"}, Interval: checks.Duration(2 * time.Minute)})
+	var got string
+	if !eventually(10*time.Second, func() bool {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		got = summary(e.reqs)
+		return got == "PUT main 204"
+	}) {
+		t.Fatalf("after a settings change: %q", got)
+	}
+}
+
+// When the stored set of pushed pages cannot be read, nothing is pushed or
+// deleted and the set is not overwritten; the next round reads it again.
+func TestStatusRelayKnownReadFailure(t *testing.T) {
+	e := newRelayEnv(t, relaySecret)
+	e.addPage("main", "Main")
+	if err := e.a.Store.PutSetting(e.ctx, relayKnownKey, "not a set"); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.round(e.a, 0, false); len(got) != 0 {
+		t.Fatalf("pushed with an unreadable set: %s", summary(got))
+	}
+	if st := e.a.StatusRelayState(); st.Error == "" || st.LastRound == nil {
+		t.Fatalf("state: %+v", st)
+	}
+	var s string
+	if _, err := e.a.Store.GetSetting(e.ctx, relayKnownKey, &s); err != nil || s != "not a set" {
+		t.Fatalf("the stored set was overwritten: %q %v", s, err)
+	}
+	if err := e.a.Store.PutSetting(e.ctx, relayKnownKey, relayKnown{URL: e.srv.URL, Slugs: []string{"gone", "main"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := summary(e.round(e.a, 30*time.Second, false)); got != "PUT main 204, DELETE gone 204" {
+		t.Fatalf("once readable: %s", got)
+	}
+	if st := e.a.StatusRelayState(); st.Error != "" {
+		t.Fatalf("state: %+v", st)
+	}
+	var k relayKnown
+	e.a.Store.GetSetting(e.ctx, relayKnownKey, &k)
+	if strings.Join(k.Slugs, ",") != "main" {
+		t.Fatalf("stored set: %+v", k)
 	}
 }

@@ -15,8 +15,9 @@ func (s *Server) statusRelayState(w http.ResponseWriter, r *http.Request) {
 // statusRelayTest pushes every published page now and answers the state
 // with each page's result.
 func (s *Server) statusRelayTest(w http.ResponseWriter, r *http.Request) {
-	// Pages go one by one, each within the pusher's 10 s.
-	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	// A browser that gives up must not cut a round short halfway through
+	// the pages; the round has its own deadline.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 60*time.Second)
 	defer cancel()
 	st, err := s.app.TestStatusRelay(ctx)
 	if err != nil {

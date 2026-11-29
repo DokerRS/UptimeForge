@@ -89,6 +89,7 @@ type relayRun struct {
 	client *http.Client
 	now    func() time.Time // tests
 	first  time.Duration    // tests; 0 = relayFirst
+	wake   chan struct{}    // a settings change: run a round now (made by New)
 
 	url       string // the relay the state is about; "" = not loaded
 	pages     map[string]*relayPage
@@ -135,7 +136,8 @@ func (r *relayRun) clock() time.Time {
 }
 
 // pollStatusRelay runs a round relayFirst after start, then every
-// status_relay.interval (read again each time).
+// status_relay.interval (read again each time), and at once when the
+// section is saved (wakeStatusRelay).
 func (a *App) pollStatusRelay(ctx context.Context) {
 	a.relay.mu.Lock()
 	wait := a.relay.first
@@ -144,8 +146,14 @@ func (a *App) pollStatusRelay(ctx context.Context) {
 		wait = relayFirst
 	}
 	for {
-		if !sleepCtx(ctx, wait) {
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
 			return
+		case <-t.C:
+		case <-a.relay.wake:
+			t.Stop()
 		}
 		a.relayRound(ctx, false)
 		wait = hub.StatusRelayDefaultInterval
@@ -177,7 +185,7 @@ func (a *App) StatusRelayState() StatusRelayState {
 	r := &a.relay
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.url != cfg.URL { // nothing pushed to this relay yet
+	if r.url != cfg.URL && r.url != "" { // the state is of the relay before: no round since the change
 		return out
 	}
 	if !r.lastRound.IsZero() {
@@ -232,15 +240,26 @@ func (a *App) relayRound(ctx context.Context, force bool) {
 	r.mu.Unlock()
 
 	if reload {
-		known := map[string]bool{}
+		// Until the stored set is read, nothing goes out: a push would add
+		// to a set that the next save would then write over the stored one.
+		r.mu.Lock()
+		r.url, r.pages, r.known, r.lastRound = "", map[string]*relayPage{}, nil, now
+		r.mu.Unlock()
 		var k relayKnown
-		if found, err := a.Store.GetSetting(ctx, relayKnownKey, &k); err == nil && found && k.URL == cfg.URL {
+		found, err := a.Store.GetSetting(ctx, relayKnownKey, &k)
+		if err != nil {
+			a.Log.Debug("status relay: reading the pushed pages failed", "err", err)
+			a.relayRoundError("the list of pages pushed before could not be read")
+			return
+		}
+		known := map[string]bool{}
+		if found && k.URL == cfg.URL {
 			for _, s := range k.Slugs {
 				known[s] = true
 			}
 		}
 		r.mu.Lock()
-		r.url, r.pages, r.known, r.err, r.errLogged = cfg.URL, map[string]*relayPage{}, known, "", ""
+		r.url, r.known, r.err, r.errLogged = cfg.URL, known, "", ""
 		r.mu.Unlock()
 	}
 	r.mu.Lock()
@@ -349,7 +368,7 @@ func (a *App) relayPush(ctx context.Context, cfg *hub.StatusRelay, slug string, 
 		r.mu.Lock()
 		p := r.page(slug)
 		p.removing = false
-		a.relayOutcome(p, slug, http.MethodPut, -1, "the page could not be built", now)
+		a.relayOutcome(p, slug, http.MethodPut, relayBuildFailed, "the page could not be built", now)
 		r.mu.Unlock()
 		a.Log.Debug("status relay: building a page failed", "slug", slug, "err", err)
 		return
@@ -357,9 +376,12 @@ func (a *App) relayPush(ctx context.Context, cfg *hub.StatusRelay, slug string, 
 	r.mu.Lock()
 	p := r.page(slug)
 	p.removing = false
-	due := force || p.okAt.IsZero() || p.hash != sum || now.Sub(p.okAt) >= relayHeartbeat
+	// The heartbeat goes a round early rather than late: the next round
+	// comes an interval (and the pushes) later, and okAt is when the
+	// relay answered, after this round began.
+	due := force || p.okAt.IsZero() || p.hash != sum || now.Sub(p.okAt)+cfg.Interval.D() > relayHeartbeat
 	if due && len(raw) > statusrelay.MaxBody {
-		a.relayOutcome(p, slug, http.MethodPut, -1, "the page is over 1 MiB, the relay would refuse it", now)
+		a.relayOutcome(p, slug, http.MethodPut, relayRefused, "the page is over 1 MiB, the relay would refuse it", now)
 		due = false
 	}
 	if due {
@@ -447,10 +469,17 @@ func (a *App) relaySend(ctx context.Context, cfg *hub.StatusRelay, method, slug 
 	return resp.StatusCode, msg
 }
 
-// relayClass sorts an answer: 0 is no answer, -1 a page the hub could not
-// send at all.
+// Pseudo statuses of pushes that never went out.
+const (
+	relayRefused     = -1 // the relay would refuse the page (too big)
+	relayBuildFailed = -2 // the page could not be built (the database, say)
+)
+
+// relayClass sorts an answer: 0 is no answer.
 func relayClass(status int) string {
 	switch {
+	case status == relayBuildFailed:
+		return RelayTransient
 	case status == http.StatusNoContent:
 		return RelayOK
 	case status == http.StatusConflict:
@@ -547,4 +576,13 @@ func cleanText(s string) string {
 		s = s[:i] + "…"
 	}
 	return strings.TrimSpace(s)
+}
+
+// wakeStatusRelay runs the pusher's next round now: a saved URL, page list
+// or interval applies at once.
+func (a *App) wakeStatusRelay() {
+	select {
+	case a.relay.wake <- struct{}{}:
+	default: // a wake is pending already
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -486,7 +487,14 @@ func (a *App) SaveSettings(ctx context.Context, in hub.Config) error {
 		return err
 	}
 	a.settings = in
-	return a.reload(ctx)
+	before, _ := json.Marshal(a.Hub.Config().StatusRelay)
+	if err := a.reload(ctx); err != nil {
+		return err
+	}
+	if after, _ := json.Marshal(a.Hub.Config().StatusRelay); string(after) != string(before) {
+		a.wakeStatusRelay()
+	}
+	return nil
 }
 
 // BulkAction is one change applied to many checks from the checks page.

@@ -358,6 +358,11 @@ func (s *Server) publicStatus(w http.ResponseWriter, r *http.Request) {
 // the relay shows what the hub would. It is cached for 30 seconds: anyone
 // can ask, and it costs queries per item. A missing page is ErrNotFound.
 func (s *Server) statusBody(ctx context.Context, slug string) (map[string]any, error) {
+	if !slugRe.MatchString(slug) {
+		// Never a page, and bytes the database refuses (%FF, %00) would
+		// be a 500 for anyone who asks.
+		return nil, fmt.Errorf("bad status page slug: %w", app.ErrNotFound)
+	}
 	if body, ok := s.public.get(slug); ok {
 		return body, nil
 	}

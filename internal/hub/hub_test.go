@@ -6169,7 +6169,7 @@ func TestPublicRunsCappedPerPoint(t *testing.T) {
 }
 
 // status_relay is checked with the rest of the config: https (http only to
-// this machine), a long secret, an interval of 10s..10m (30s by default),
+// this machine), a long secret, an interval of 10s..2m (the heartbeat is 2m) (30s by default),
 // slugs for pages. No refusal carries the secret.
 func TestStatusRelayConfig(t *testing.T) {
 	const secret = "relay-secret-0123456789abcdef-0123456789"
@@ -6201,7 +6201,7 @@ func TestStatusRelayConfig(t *testing.T) {
 		"short secret":     {URL: "https://status.example.com", Secret: secret[:31]},
 		"no secret":        {URL: "https://status.example.com"},
 		"fast":             {URL: "https://status.example.com", Secret: secret, Interval: checks.Duration(9 * time.Second)},
-		"slow":             {URL: "https://status.example.com", Secret: secret, Interval: checks.Duration(11 * time.Minute)},
+		"slow":             {URL: "https://status.example.com", Secret: secret, Interval: checks.Duration(2*time.Minute + time.Second)},
 		"bad page slug":    {URL: "https://status.example.com", Secret: secret, Pages: []string{"Main"}},
 		"empty page slug":  {URL: "https://status.example.com", Secret: secret, Pages: []string{""}},
 		"secret as a page": {URL: "https://status.example.com", Secret: secret, Pages: []string{secret + "/"}},
@@ -6216,7 +6216,7 @@ func TestStatusRelayConfig(t *testing.T) {
 		}
 	}
 	// The edges of the interval are allowed.
-	for _, d := range []time.Duration{10 * time.Second, 10 * time.Minute} {
+	for _, d := range []time.Duration{10 * time.Second, 2 * time.Minute} {
 		if err := base(StatusRelay{URL: "https://status.example.com", Secret: secret, Interval: checks.Duration(d)}).normalize(); err != nil {
 			t.Errorf("%s: %v", d, err)
 		}

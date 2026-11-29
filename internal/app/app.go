@@ -96,6 +96,7 @@ func New(opt Options, log *slog.Logger) (*App, error) {
 	}
 	a := &App{Opt: opt, Log: log, Store: st, rec: newRecorder(), geo: &geoip.DB{Dir: filepath.Join(opt.DataDir, "geoip"), LookupOnly: true},
 		geoNeed: make(chan struct{}, 1)}
+	a.relay.wake = make(chan struct{}, 1)
 	a.managed.probes, a.managed.checks, a.managed.sections = map[string]bool{}, map[string]bool{}, map[string]bool{}
 
 	if opt.ConfigPath != "" {

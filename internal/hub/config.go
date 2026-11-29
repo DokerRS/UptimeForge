@@ -67,7 +67,7 @@ type StatusRelay struct {
 	Secret string `yaml:"secret" json:"secret"`
 	// Pages are the slugs to publish; empty: every status page.
 	Pages []string `yaml:"pages" json:"pages,omitempty"`
-	// Interval is how often the hub looks for changes (10s..10m, 30s).
+	// Interval is how often the hub looks for changes (10s..2m, 30s).
 	Interval checks.Duration `yaml:"interval" json:"interval,omitempty"`
 }
 
@@ -76,7 +76,9 @@ const (
 	StatusRelayMinSecret       = 32
 	StatusRelayDefaultInterval = 30 * time.Second
 	StatusRelayMinInterval     = 10 * time.Second
-	StatusRelayMaxInterval     = 10 * time.Minute
+	// StatusRelayMaxInterval is the pusher's heartbeat: a longer interval
+	// would let the relay call quiet pages stale between rounds.
+	StatusRelayMaxInterval = 2 * time.Minute
 )
 
 // statusSlugRe is the status page slug rule (internal/api, statusrelay).
