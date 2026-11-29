@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/wh3r3ar3you/uptimeforge/internal/app"
 	"net/http"
 	"os"
@@ -340,30 +341,50 @@ type publicItem struct {
 }
 
 // publicStatus shows names and status only: no targets, probes or errors.
-// The answer is cached for 30 seconds: anyone can ask, and it costs
-// queries per item.
 func (s *Server) publicStatus(w http.ResponseWriter, r *http.Request) {
-	slug := r.PathValue("slug")
-	if body, ok := s.public.get(slug); ok {
+	body, err := s.statusBody(r.Context(), r.PathValue("slug"))
+	switch {
+	case errors.Is(err, app.ErrNotFound):
+		writeError(w, http.StatusNotFound, errors.New("no such status page"))
+	case err != nil:
+		s.fail(w, err)
+	default:
 		writeJSON(w, http.StatusOK, body)
-		return
+	}
+}
+
+// statusBody is the public answer of a status page: the hub's own public
+// route and the status relay pusher both serve it (app.StatusBuilder), so
+// the relay shows what the hub would. It is cached for 30 seconds: anyone
+// can ask, and it costs queries per item. A missing page is ErrNotFound.
+func (s *Server) statusBody(ctx context.Context, slug string) (map[string]any, error) {
+	if body, ok := s.public.get(slug); ok {
+		return body, nil
 	}
 	var p StatusPage
-	if err := s.app.Store.GetObject(r.Context(), "status_page", slug, &p); err != nil {
-		writeError(w, http.StatusNotFound, errors.New("no such status page"))
-		return
+	if err := s.app.Store.GetObject(ctx, "status_page", slug, &p); err != nil {
+		if errors.Is(err, app.ErrNotFound) || isJSONError(err) {
+			return nil, fmt.Errorf("status page %q: %w", slug, app.ErrNotFound)
+		}
+		return nil, err
 	}
 	build := s.publicGroups
 	if p.Kind == "locations" {
 		build = s.publicLocations
 	}
-	body, err := build(r.Context(), p)
+	body, err := build(ctx, p)
 	if err != nil {
-		s.fail(w, err)
-		return
+		return nil, err
 	}
 	s.public.put(slug, body)
-	writeJSON(w, http.StatusOK, body)
+	return body, nil
+}
+
+// isJSONError is a stored object that does not decode.
+func isJSONError(err error) bool {
+	var se *json.SyntaxError
+	var te *json.UnmarshalTypeError
+	return errors.As(err, &se) || errors.As(err, &te)
 }
 
 // publicGroups is the public answer of a page of checks.
