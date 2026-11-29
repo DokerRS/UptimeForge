@@ -79,6 +79,11 @@ func TestPublicRunRefusesPrivateDial(t *testing.T) {
 		t.Fatalf("a public run connected %d times to loopback", n)
 	}
 	wantUp(t, runSpec(t, spec()))
+	// The check is up once its connect returns; the listener counts the
+	// accept on its own goroutine, possibly a moment later.
+	for deadline := time.Now().Add(5 * time.Second); hits.Load() == 0 && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+	}
 	if hits.Load() == 0 {
 		t.Fatal("an admin run did not connect")
 	}
