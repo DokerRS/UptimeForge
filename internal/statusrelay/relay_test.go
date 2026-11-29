@@ -359,7 +359,7 @@ func TestFailureLimitClientIP(t *testing.T) {
 		t.Fatalf("XFF untrusted: %d, want 429", c)
 	}
 	// With TrustProxy the last hop counts (the proxy appends the real peer).
-	e = newEnv(t, Config{TrustProxy: true})
+	e = newEnv(t, Config{TrustProxy: true, TrustedProxies: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}})
 	for i := 0; i < 10; i++ {
 		fail(e, "10.0.0.1:1", "1.1.1.1, 203.0.113.9")
 	}
@@ -1358,5 +1358,103 @@ func TestFailedSaveIsRetried(t *testing.T) {
 	}
 	if !strings.Contains(e.logs.String(), "pages saved again") {
 		t.Fatal("the recovery is not logged")
+	}
+}
+
+func TestPushFromMappedPrefixIsNormalised(t *testing.T) {
+	e := newEnv(t, Config{PushFrom: []netip.Prefix{netip.MustParsePrefix("::ffff:198.51.100.0/120")}})
+	if got := e.relay.cfg.PushFrom; len(got) != 1 || got[0] != netip.MustParsePrefix("198.51.100.0/24") {
+		t.Fatalf("PushFrom = %v, want [198.51.100.0/24]", got)
+	}
+	now := e.clock.Now()
+	for i, tc := range []struct {
+		remote string
+		want   int
+	}{
+		{"[::ffff:198.51.100.7]:1", http.StatusNoContent},
+		{"198.51.100.8:1", http.StatusNoContent},
+		{"[::ffff:203.0.113.1]:1", http.StatusForbidden},
+		{"203.0.113.1:1", http.StatusForbidden},
+	} {
+		at := now.Add(time.Duration(i) * time.Second)
+		if w := e.push(http.MethodPut, "main", []byte(pageBody), at, func(r *http.Request) { r.RemoteAddr = tc.remote }); w.Code != tc.want {
+			t.Errorf("push from %s: %d, want %d", tc.remote, w.Code, tc.want)
+		}
+	}
+}
+
+func TestTrustedProxiesNormalised(t *testing.T) {
+	e := newEnv(t, Config{TrustProxy: true, TrustedProxies: []netip.Prefix{netip.MustParsePrefix("::ffff:10.0.0.0/104")}})
+	if got := e.relay.cfg.TrustedProxies; len(got) != 1 || got[0] != netip.MustParsePrefix("10.0.0.0/8") {
+		t.Fatalf("TrustedProxies = %v, want [10.0.0.0/8]", got)
+	}
+}
+
+// X-Forwarded-For names the client only when the peer is a trusted proxy:
+// a client reaching the relay directly cannot pick its own address.
+func TestForwardedForOnlyFromTrustedProxies(t *testing.T) {
+	hub := []netip.Prefix{netip.MustParsePrefix("198.51.100.1/32")}
+	push := func(e *env, at time.Time, remote, xff string) int {
+		return e.push(http.MethodPut, "main", []byte(pageBody), at, func(r *http.Request) {
+			r.RemoteAddr = remote
+			if xff != "" {
+				r.Header.Set("X-Forwarded-For", xff)
+			}
+		}).Code
+	}
+
+	// Default trusted proxies: loopback only.
+	e := newEnv(t, Config{TrustProxy: true, PushFrom: hub})
+	now := e.clock.Now()
+	for i, tc := range []struct {
+		remote, xff string
+		want        int
+	}{
+		{"127.0.0.1:1", "198.51.100.1", http.StatusNoContent},              // through the local proxy
+		{"[::1]:1", "198.51.100.1", http.StatusNoContent},                  // the same over v6
+		{"127.0.0.1:1", "198.51.100.1, 127.0.0.2", http.StatusNoContent},   // past a second local proxy
+		{"127.0.0.1:1", "203.0.113.5", http.StatusForbidden},               // an outsider through the proxy
+		{"127.0.0.1:1", "198.51.100.1, 203.0.113.5", http.StatusForbidden}, // a spoofed left hop does not count
+		{"203.0.113.5:1", "198.51.100.1", http.StatusForbidden},            // direct, spoofing the hub
+		{"198.51.100.1:1", "203.0.113.5", http.StatusNoContent},            // the hub direct, XFF ignored
+		{"10.0.0.1:1", "198.51.100.1", http.StatusForbidden},               // a private peer is not trusted by default
+	} {
+		if got := push(e, now.Add(time.Duration(i)*time.Second), tc.remote, tc.xff); got != tc.want {
+			t.Errorf("default: from %s with XFF %q: %d, want %d", tc.remote, tc.xff, got, tc.want)
+		}
+	}
+
+	// An explicit list replaces the default.
+	e = newEnv(t, Config{TrustProxy: true, PushFrom: hub, TrustedProxies: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}})
+	now = e.clock.Now()
+	if got := push(e, now, "10.1.2.3:1", "198.51.100.1"); got != http.StatusNoContent {
+		t.Errorf("through a listed proxy: %d, want 204", got)
+	}
+	if got := push(e, now.Add(time.Second), "127.0.0.1:1", "198.51.100.1"); got != http.StatusForbidden {
+		t.Errorf("through loopback, not listed: %d, want 403", got)
+	}
+
+	// The failure limit is keyed by the same client address: a direct
+	// client rotating X-Forwarded-For stays one client.
+	e = newEnv(t, Config{TrustProxy: true})
+	now = e.clock.Now()
+	for i := 0; i < failLimit; i++ {
+		e.push(http.MethodPut, "main", []byte(pageBody), now, func(r *http.Request) {
+			r.RemoteAddr = "203.0.113.9:1"
+			r.Header.Set("X-Forwarded-For", "192.0.2."+strconv.Itoa(i))
+			r.Header.Set("X-UF-Signature", "00")
+		})
+	}
+	if n := e.relay.lim.count("203.0.113.9", now); n != failLimit {
+		t.Fatalf("failures of the direct client: %d, want %d", n, failLimit)
+	}
+}
+
+func TestNewRejectsBadTrustedProxies(t *testing.T) {
+	if _, err := New(Config{Secret: testSecret, TrustProxy: true, TrustedProxies: []netip.Prefix{{}}}, newClock().Now); err == nil {
+		t.Fatal("an invalid trusted proxy accepted")
+	}
+	if _, err := New(Config{Secret: testSecret, TrustedProxies: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}}, newClock().Now); err == nil {
+		t.Fatal("trusted proxies without TrustProxy accepted")
 	}
 }

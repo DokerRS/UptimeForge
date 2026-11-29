@@ -19,8 +19,9 @@
 // public IP, say): any other source is refused with 403 before its body is
 // read, before it takes a read slot and before it counts against the
 // failure limit, so nobody outside can use up what the hub needs. With
-// TrustProxy the source is the last X-Forwarded-For hop, which is only
-// trustworthy when the relay is reachable through the proxy alone.
+// TrustProxy the source is taken from X-Forwarded-For, but only on a
+// request whose peer is one of Config.TrustedProxies (loopback by default):
+// a client reaching the relay directly is judged by its own address.
 package statusrelay
 
 import (
@@ -89,10 +90,14 @@ type Config struct {
 	DataFile string        // where pages are kept across restarts; "" = memory only
 	Stale    time.Duration // a page older than this is stale; 0 = DefaultStale
 	Default  string        // slug "/" redirects to; "" = 404
-	// TrustProxy takes the client IP of the failure limit from the last
-	// X-Forwarded-For hop (set by the operator's reverse proxy) instead of
-	// the connection's peer.
+	// TrustProxy takes the client IP from X-Forwarded-For (set by the
+	// operator's reverse proxy) instead of the connection's peer, when the
+	// peer is a trusted proxy: the header is walked from the right past
+	// trusted proxies, and the first other hop is the client.
 	TrustProxy bool
+	// TrustedProxies are the peers whose X-Forwarded-For counts; empty =
+	// loopback (127.0.0.0/8, ::1). Needs TrustProxy.
+	TrustedProxies []netip.Prefix
 	// PushFrom, when not empty, is where pushes may come from (the client
 	// IP as above): any other source gets 403 before anything else is
 	// done for it. Reads are open to all.
@@ -182,14 +187,22 @@ func New(cfg Config, clock func() time.Time) (*Relay, error) {
 	if cfg.Default != "" && !slugRe.MatchString(cfg.Default) {
 		return nil, errors.New("statusrelay: the default page is not a valid slug")
 	}
-	allow := make([]netip.Prefix, 0, len(cfg.PushFrom))
-	for _, p := range cfg.PushFrom {
-		if !p.IsValid() {
-			return nil, errors.New("statusrelay: an invalid address in the push allowlist")
-		}
-		allow = append(allow, p.Masked())
+	allow, err := normPrefixes(cfg.PushFrom)
+	if err != nil {
+		return nil, fmt.Errorf("statusrelay: the push allowlist: %w", err)
 	}
 	cfg.PushFrom = allow
+	if len(cfg.TrustedProxies) > 0 && !cfg.TrustProxy {
+		return nil, errors.New("statusrelay: trusted proxies are set but TrustProxy is off")
+	}
+	proxies, err := normPrefixes(cfg.TrustedProxies)
+	if err != nil {
+		return nil, fmt.Errorf("statusrelay: the trusted proxies: %w", err)
+	}
+	if len(proxies) == 0 && cfg.TrustProxy {
+		proxies = []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8"), netip.MustParsePrefix("::1/128")}
+	}
+	cfg.TrustedProxies = proxies
 	if clock == nil {
 		clock = time.Now
 	}
@@ -220,6 +233,25 @@ func New(cfg Config, clock func() time.Time) (*Relay, error) {
 		}
 	}
 	return r, nil
+}
+
+// normPrefixes masks ps and turns IPv4-mapped IPv6 prefixes
+// (::ffff:198.51.100.0/120) into their IPv4 form: client addresses are
+// unmapped before they are matched, so a mapped prefix would match nothing.
+func normPrefixes(ps []netip.Prefix) ([]netip.Prefix, error) {
+	out := make([]netip.Prefix, 0, len(ps))
+	for _, p := range ps {
+		if !p.IsValid() {
+			return nil, errors.New("an invalid address or prefix")
+		}
+		p = p.Masked()
+		// Masked keeps the mapping only for /96 and longer.
+		if a := p.Addr(); a.Is4In6() {
+			p = netip.PrefixFrom(a.Unmap(), p.Bits()-96)
+		}
+		out = append(out, p)
+	}
+	return out, nil
 }
 
 func checkWritable(dir string) error {
@@ -643,6 +675,9 @@ func (r *Relay) acquire(ctx context.Context, ip string, limited bool) (release f
 	select {
 	case r.reads <- struct{}{}:
 	default:
+		// On HTTP/1.1 the request context is cancelled only once the
+		// server notices the connection closed, which it rarely does while
+		// the body is unread: the timer is what usually ends the wait.
 		t := time.NewTimer(r.slotWait)
 		defer t.Stop()
 		select {
@@ -837,25 +872,45 @@ func (r *Relay) client(req *http.Request) (netip.Addr, string) {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
-	if r.cfg.TrustProxy {
-		if xff := req.Header.Values("X-Forwarded-For"); len(xff) > 0 {
-			hops := strings.Split(xff[len(xff)-1], ",")
-			if a, err := netip.ParseAddr(strings.TrimSpace(hops[len(hops)-1])); err == nil {
-				host = a.String()
-			}
-		}
-	}
 	a, err := netip.ParseAddr(host)
 	if err != nil {
 		return netip.Addr{}, host
 	}
 	a = a.Unmap().WithZone("")
+	if r.cfg.TrustProxy && r.trustedProxy(a) {
+		// From the right, past the trusted proxies: the first hop no
+		// trusted proxy vouches for is the client; what is left of it is
+		// whatever the client sent.
+		var hops []string
+		for _, v := range req.Header.Values("X-Forwarded-For") {
+			hops = append(hops, strings.Split(v, ",")...)
+		}
+		for i := len(hops) - 1; i >= 0; i-- {
+			h, err := netip.ParseAddr(strings.TrimSpace(hops[i]))
+			if err != nil {
+				break
+			}
+			a = h.Unmap().WithZone("")
+			if !r.trustedProxy(a) {
+				break
+			}
+		}
+	}
 	if a.Is6() {
 		if pfx, err := a.Prefix(64); err == nil {
 			return a, pfx.String()
 		}
 	}
 	return a, a.String()
+}
+
+func (r *Relay) trustedProxy(a netip.Addr) bool {
+	for _, p := range r.cfg.TrustedProxies {
+		if p.Contains(a) {
+			return true
+		}
+	}
+	return false
 }
 
 // limiter counts failed pushes per IP in fixed one-minute windows. It
