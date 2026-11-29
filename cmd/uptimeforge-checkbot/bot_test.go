@@ -890,10 +890,15 @@ func TestIgnoresOtherChatsAndTopics(t *testing.T) {
 	})
 	add("no mention", func(m *Message) { m.Text = "вот ключ " + vlessR; m.Entities = nil })
 	add("bot name without an entity", func(m *Message) { m.Entities = nil })
-	add("reply to the bot's card", func(m *Message) {
-		m.Text = "спасибо, " + vlessR
+	add("reply to the bot's card without a target", func(m *Message) {
+		m.Text = "спасибо!"
 		m.Entities = nil
 		m.ReplyTo = &Message{ID: 501, Chat: m.Chat, Thread: botThread, From: &User{ID: botSelfID, Username: botName, IsBot: true}}
+	})
+	add("reply to another bot's message", func(m *Message) {
+		m.Text = "вот " + vlessR
+		m.Entities = nil
+		m.ReplyTo = &Message{ID: 502, Chat: m.Chat, Thread: botThread, From: &User{ID: 99, Username: "other_bot", IsBot: true}}
 	})
 	for name, m := range msgs {
 		h.handle(Update{Message: m})
@@ -2430,4 +2435,21 @@ func TestErrorRepliesNameTheAuthor(t *testing.T) {
 	if strings.Contains(ErrorCard(ErrNoDeleteRights, 0, nil, false).Rich, "👤") {
 		t.Error("the rights notice names someone")
 	}
+}
+
+// A reply to one of the bot's messages is a request without a mention: the
+// key in it is taken, its message deleted, and the picker answers the author.
+func TestReplyToBotIsARequest(t *testing.T) {
+	h := newBotH(t)
+	bot := &Message{ID: 501, Chat: Chat{ID: botChat}, Thread: botThread, From: &User{ID: botSelfID, Username: botName, IsBot: true}}
+	m := h.say(botAlice, "а этот?"+"\n"+vlessR, bot)
+	if got := h.hub.all(); len(got) == 0 || got[0].Body["target"] != vlessR {
+		t.Fatalf("hub calls %v, want detect of the key in the reply", h.hub.paths())
+	}
+	calls := h.tg.all()
+	botWant(t, calls, "deleteMessage", "sendRichMessage")
+	if int(botInt(calls[0].Body["message_id"])) != m.ID {
+		t.Errorf("deleted %v, want the reply with the key %d", calls[0].Body["message_id"], m.ID)
+	}
+	botWantSent(t, calls[1], 0, "@alice", pickerDeleted)
 }
