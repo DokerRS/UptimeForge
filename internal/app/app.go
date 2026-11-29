@@ -242,6 +242,9 @@ func (a *App) compose(ctx context.Context, ov *override) (*hub.Config, error) {
 		if f.Webhook != nil {
 			c.Webhook = f.Webhook
 		}
+		if f.PublicAPI != nil {
+			c.PublicAPI = f.PublicAPI // the file is its only source
+		}
 		if f.Remnawave != nil {
 			c.Remnawave = f.Remnawave
 		}

@@ -50,14 +50,20 @@ var (
 // authenticate resolves the admin bearer token (scripts) or the session
 // cookie. A request carrying a bearer token is judged by it alone; wrong
 // ones count per address, and past the limit even the right one waits.
-// An API token (uf_…) is never the admin token, whatever UF_ADMIN_TOKEN is.
+// An API token (uf_…) is never the admin token, whatever UF_ADMIN_TOKEN is
+// (the hub refuses to start with one in that shape), and it does not count
+// as a wrong one: a client pointed at the wrong route is no guess at the
+// admin token, and a misconfigured bot must not lock the admin out.
 func (s *Server) authenticate(r *http.Request) (store.User, error) {
 	if tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && tok != "" {
+		if strings.HasPrefix(tok, apiTokenPrefix) {
+			return store.User{}, errBadBearer
+		}
 		key := limitKey(s.clientIP(r))
 		if s.bearerLimit.blocked(key) {
 			return store.User{}, errThrottled
 		}
-		if strings.HasPrefix(tok, apiTokenPrefix) || !tokenEqual(tok, s.app.Opt.AdminToken) {
+		if !tokenEqual(tok, s.app.Opt.AdminToken) {
 			s.bearerLimit.hit(key)
 			s.log.Warn("wrong bearer token", "ip", s.clientIP(r))
 			return store.User{}, errBadBearer

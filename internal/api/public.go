@@ -66,12 +66,20 @@ func apiTokenFrom(ctx context.Context) app.APIToken {
 
 // apiToken lets through requests that carry a valid API token in
 // Authorization: Bearer, and puts the token in the context. A cookie or the
-// admin token is no API token.
+// admin token is no API token. Unknown uf_ tokens count per address
+// (apiTokenLimit): past the limit every token from there waits, as wrong
+// admin tokens do.
 func (s *Server) apiToken(next http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		if !ok || !strings.HasPrefix(raw, apiTokenPrefix) {
 			writeError(w, http.StatusUnauthorized, errNoAPIToken)
+			return
+		}
+		key := limitKey(s.clientIP(r))
+		if s.apiTokenLimit.blocked(key) {
+			w.Header().Set("Retry-After", strconv.Itoa(int(s.apiTokenLimit.window.Seconds())))
+			writeError(w, http.StatusTooManyRequests, errThrottled)
 			return
 		}
 		tok, found, err := s.app.AuthAPIToken(r.Context(), raw)
@@ -81,6 +89,7 @@ func (s *Server) apiToken(next http.HandlerFunc) http.Handler {
 			return
 		}
 		if !found {
+			s.apiTokenLimit.hit(key)
 			writeError(w, http.StatusUnauthorized, errNoAPIToken)
 			return
 		}
@@ -280,19 +289,39 @@ type publicLine struct {
 // the client's business.
 var localAddrRe = regexp.MustCompile(`(?:\[[0-9A-Za-z:.%_-]*\]|[0-9]{1,3}(?:\.[0-9]{1,3}){3}):[0-9]{1,5}->`)
 
+// resolverRe matches the resolver a Go lookup error names ("lookup x on
+// 192.168.1.1:53: …"): the checker's own network, as its address is.
+var resolverRe = regexp.MustCompile(`(lookup \S+) on ((?:\[[0-9A-Za-z:.%_-]*\]|[0-9]{1,3}(?:\.[0-9]{1,3}){3}):[0-9]{1,5})`)
+
+// dropResolver takes the resolver out of text: " on <resolver>" goes, and
+// any other mention of it ("read udp …-><resolver>") says "resolver".
+func dropResolver(text string) string {
+	var seen []string
+	text = resolverRe.ReplaceAllStringFunc(text, func(m string) string {
+		sub := resolverRe.FindStringSubmatch(m)
+		seen = append(seen, sub[2])
+		return sub[1]
+	})
+	for _, r := range seen {
+		text = strings.ReplaceAll(text, r, "resolver")
+	}
+	return text
+}
+
 // publicDetail is a short, secret-free account of a failure.
 func publicDetail(text string, spec *checks.Spec) string {
 	return publicText(text, spec, publicDetailLen)
 }
 
-// publicText is text with the check's secrets and the checker's own address
-// taken out, clipped to n runes.
+// publicText is text with the check's secrets, the checker's own address and
+// its resolver taken out, clipped to n runes.
 func publicText(text string, spec *checks.Spec, n int) string {
 	if text == "" {
 		return ""
 	}
 	text = checks.ScrubText(text, spec)
 	text = localAddrRe.ReplaceAllString(text, "")
+	text = dropResolver(text)
 	text = strings.Join(strings.Fields(text), " ")
 	return clipRunes(text, n)
 }
@@ -314,6 +343,8 @@ func publicLineOf(id string, o hub.RunOutcome, spec *checks.Spec) publicLine {
 			l.Reason = "offline"
 		case "timeout":
 			l.Reason = "timeout"
+		case "busy":
+			l.Reason = "busy"
 		default:
 			l.Reason = "unavailable"
 		}
@@ -372,7 +403,10 @@ func (s *Server) publicAPIChecks(w http.ResponseWriter, r *http.Request) {
 	defer release()
 
 	rctx, cancel := context.WithTimeout(r.Context(), publicResolveTimeout)
-	err = checks.PublicTarget(rctx, &spec, s.resolve)
+	// Besides private addresses: the chosen points' own, the hub's own (its
+	// interfaces, its public URL's) and the operator's deny list.
+	nets := append(s.app.Hub.PublicDeny(probes), s.hubURLAddrs(rctx)...)
+	err = checks.PublicTargetFor(rctx, &spec, s.resolve, nets)
 	cancel()
 	if err != nil {
 		// PublicTarget's refusals carry no part of the target.
@@ -395,12 +429,7 @@ func (s *Server) publicAPIChecks(w http.ResponseWriter, r *http.Request) {
 
 	ctx, stop := context.WithCancel(r.Context())
 	defer stop()
-	enc := json.NewEncoder(w)
-	send := func(v any) {
-		if ctx.Err() == nil && (enc.Encode(v) != nil || rc.Flush() != nil) {
-			stop() // the client is gone: so is the run
-		}
-	}
+	send := newLineStream(ctx, stop, w).send
 	send(map[string]any{"check": map[string]string{"type": spec.Type, "display": publicDisplay(&spec)}, "locations": ids})
 
 	locOf := make(map[string]string, len(ids))
@@ -425,6 +454,61 @@ func (s *Server) publicAPIChecks(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	send(map[string]bool{"done": true})
+}
+
+// publicLineTimeout is how long one line of a run's stream may take to reach
+// the client.
+var publicLineTimeout = 30 * time.Second
+
+// lineStream writes a run's NDJSON lines. A client that is gone, or reads
+// none of a line within publicLineTimeout, ends the run (stop): a reader
+// that stalls does not hold the run and its token's slot.
+type lineStream struct {
+	ctx  context.Context
+	stop context.CancelFunc
+	enc  *json.Encoder
+	rc   *http.ResponseController
+}
+
+func newLineStream(ctx context.Context, stop context.CancelFunc, w http.ResponseWriter) *lineStream {
+	return &lineStream{ctx: ctx, stop: stop, enc: json.NewEncoder(w), rc: http.NewResponseController(w)}
+}
+
+func (l *lineStream) send(v any) {
+	if l.ctx.Err() != nil {
+		return
+	}
+	// The deadline covers this line only: none is left on the connection,
+	// which may serve the client's next request.
+	_ = l.rc.SetWriteDeadline(time.Now().Add(publicLineTimeout))
+	if l.enc.Encode(v) != nil || l.rc.Flush() != nil {
+		l.stop() // the client is gone or stalled: so is the run
+	}
+	_ = l.rc.SetWriteDeadline(time.Time{})
+}
+
+// hubURLAddrs is where the hub's public URL leads: the hub host's public
+// address, which its interfaces need not show (behind NAT or in a
+// container). A URL that does not resolve adds nothing.
+func (s *Server) hubURLAddrs(ctx context.Context) []netip.Prefix {
+	u, err := url.Parse(s.app.Hub.Config().PublicURL)
+	if err != nil || u.Hostname() == "" {
+		return nil
+	}
+	host := u.Hostname()
+	var list []netip.Addr
+	if a, err := netip.ParseAddr(host); err == nil {
+		list = []netip.Addr{a}
+	} else if list, err = s.resolve(ctx, host); err != nil {
+		return nil
+	}
+	var out []netip.Prefix
+	for _, a := range list {
+		if a = a.Unmap(); a.IsValid() {
+			out = append(out, netip.PrefixFrom(a, a.BitLen()))
+		}
+	}
+	return out
 }
 
 // tokenLimiter holds each API token to its limits: runs at once

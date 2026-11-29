@@ -2,6 +2,10 @@ package app
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -152,14 +156,13 @@ func TestAPITokenLastUsedThrottle(t *testing.T) {
 	if !l2[0].LastUsed.Equal(l1[0].LastUsed) {
 		t.Fatal("second auth within a minute rewrote last_used")
 	}
-	// a minute later the write happens again
-	a.apiTokens.mu.Lock()
-	old := time.Now().Add(-2 * time.Minute).UTC()
-	a.Store.PutSetting(ctx, settingTokensUsed, map[string]time.Time{l1[0].ID: old})
-	a.apiTokens.mu.Unlock()
+	// a minute later the write happens again (the clock moves: lookups are
+	// answered from memory, so the stored time alone would not tell)
+	old := l1[0].LastUsed
+	a.apiTokens.now = func() time.Time { return time.Now().Add(2 * time.Minute) }
 	a.AuthAPIToken(ctx, raw)
 	l3, _ := a.APITokens(ctx)
-	if !l3[0].LastUsed.After(old) {
+	if !l3[0].LastUsed.After(old.Add(time.Minute)) {
 		t.Fatal("last_used not refreshed after a minute")
 	}
 }
@@ -195,5 +198,85 @@ func TestRevokedTokenStaysRevokedAfterUsedWrite(t *testing.T) {
 	a.Store.GetSetting(ctx, settingTokensUsed, &used)
 	if _, ok := used[tok.ID]; ok {
 		t.Fatal("revoked id left in last-used times")
+	}
+}
+
+// public_api comes from config.yaml only: the running hub has it, and a UI
+// settings save keeps it.
+func TestConfigFilePublicAPI(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	os.WriteFile(path, []byte("public_api:\n  deny: [\"185.71.64.0/22\"]\n  point_runs: 1\n"), 0o600)
+	a := newApp(t, Options{DatabaseURL: pgtest.URL(t), DataDir: dir, ConfigPath: path})
+	defer a.Store.Close()
+	check := func(when string) {
+		t.Helper()
+		pa := a.Hub.Config().PublicAPI
+		if pa == nil || !slices.Equal(pa.Deny, []string{"185.71.64.0/22"}) || pa.PointRuns != 1 {
+			t.Fatalf("%s: public_api %+v", when, pa)
+		}
+	}
+	check("at start")
+	if err := a.SaveSettings(context.Background(), a.Settings().Config); err != nil {
+		t.Fatal(err)
+	}
+	check("after a UI save")
+}
+
+// After the first lookup tokens and the location key are answered from
+// memory: a flood of made-up tokens reads nothing from the database (here:
+// a closed one), and the real token still works.
+func TestAPITokenLookupCached(t *testing.T) {
+	ctx := context.Background()
+	a := newApp(t, Options{DatabaseURL: pgtest.URL(t), DataDir: t.TempDir()})
+	raw, _, err := a.CreateAPIToken(ctx, APIToken{Name: "c"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := a.AuthAPIToken(ctx, raw); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	key, err := a.LocationKey(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Store.Close() // from here on any read fails
+	for i := range 200 {
+		if _, ok, err := a.AuthAPIToken(ctx, fmt.Sprintf("uf_junk%040d", i)); ok || err != nil {
+			t.Fatalf("junk token %d: ok=%v err=%v (a database read)", i, ok, err)
+		}
+	}
+	if got, ok, err := a.AuthAPIToken(ctx, raw); !ok || err != nil || got.Name != "c" {
+		t.Fatalf("the real token after warm-up: %+v ok=%v err=%v", got, ok, err)
+	}
+	if k, err := a.LocationKey(ctx); err != nil || string(k) != string(key) {
+		t.Fatalf("location key after warm-up: %v", err)
+	}
+}
+
+// Creating and revoking change what the cache answers at once.
+func TestAPITokenCacheFollowsChanges(t *testing.T) {
+	ctx := context.Background()
+	a := newApp(t, Options{DatabaseURL: pgtest.URL(t), DataDir: t.TempDir()})
+	t.Cleanup(func() { a.Store.Close() })
+	keep, _, _ := a.CreateAPIToken(ctx, APIToken{Name: "keep"})
+	gone, tok, _ := a.CreateAPIToken(ctx, APIToken{Name: "gone"})
+	for _, raw := range []string{keep, gone} {
+		if _, ok, err := a.AuthAPIToken(ctx, raw); !ok || err != nil {
+			t.Fatal(ok, err)
+		}
+	}
+	if err := a.RevokeAPIToken(ctx, tok.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := a.AuthAPIToken(ctx, gone); ok || err != nil {
+		t.Fatalf("a revoked token still authenticates from the cache: ok=%v err=%v", ok, err)
+	}
+	if _, ok, _ := a.AuthAPIToken(ctx, keep); !ok {
+		t.Fatal("revoking one token dropped another")
+	}
+	fresh, _, _ := a.CreateAPIToken(ctx, APIToken{Name: "fresh"})
+	if _, ok, err := a.AuthAPIToken(ctx, fresh); !ok || err != nil {
+		t.Fatalf("a new token is unknown to the cache: ok=%v err=%v", ok, err)
 	}
 }

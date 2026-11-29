@@ -25,15 +25,16 @@ type Server struct {
 	agentDir string
 	limiter  *limiter
 
-	setupToken   string
-	setupLimit   *limiter
-	userLimit    *limiter // login attempts per username
-	bearerLimit  *limiter // wrong admin bearer tokens per address
-	joinLimit    *limiter // invite exchanges per address
-	trust        trust    // which proxies' X-Forwarded-* count
-	metricsToken string
-	agentSums    agentSums // sha256 of the agent binaries, for checksums.txt
-	rollout      rolloutControl
+	setupToken    string
+	setupLimit    *limiter
+	userLimit     *limiter // login attempts per username
+	bearerLimit   *limiter // wrong admin bearer tokens per address
+	apiTokenLimit *limiter // unknown API tokens per address
+	joinLimit     *limiter // invite exchanges per address
+	trust         trust    // which proxies' X-Forwarded-* count
+	metricsToken  string
+	agentSums     agentSums // sha256 of the agent binaries, for checksums.txt
+	rollout       rolloutControl
 
 	trafficMu sync.Mutex
 	traffic   map[string]store.Traffic // last 24h per probe, cached for a minute
@@ -64,7 +65,7 @@ type Options struct {
 
 func New(a *app.App, opt Options) *Server {
 	s := &Server{app: a, log: a.Log, ui: opt.UI, agentDir: opt.AgentDir, limiter: newLimiter(10, time.Minute),
-		setupToken: opt.SetupToken, setupLimit: newLimiter(10, time.Minute), userLimit: newLimiter(10, 5*time.Minute), bearerLimit: newLimiter(10, time.Minute),
+		setupToken: opt.SetupToken, setupLimit: newLimiter(10, time.Minute), userLimit: newLimiter(10, 5*time.Minute), bearerLimit: newLimiter(10, time.Minute), apiTokenLimit: newLimiter(10, time.Minute),
 		joinLimit: newLimiter(10, time.Minute), trust: newTrust(opt.TrustedProxies), metricsToken: opt.MetricsToken, rollout: a.Hub,
 		resolve: defaultResolve, apiLimits: newTokenLimiter()}
 	if opt.AgentDir != "" {

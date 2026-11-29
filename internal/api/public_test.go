@@ -6,12 +6,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -40,6 +43,10 @@ var fakeNames = map[string][]netip.Addr{
 	// The API is told localhost is public; the system resolver of whoever
 	// dials it says loopback: a DNS rebinding answer.
 	"localhost": {netip.MustParseAddr("93.184.215.15")},
+	// The hub's public URL, a point's own address, the operator's panel.
+	"hub.example":   {netip.MustParseAddr("93.184.215.20")},
+	"point.example": {netip.MustParseAddr("95.24.1.2")},
+	"panel.example": {netip.MustParseAddr("185.71.64.9")},
 }
 
 func fakeResolve(_ context.Context, host string) ([]netip.Addr, error) {
@@ -52,8 +59,22 @@ func fakeResolve(_ context.Context, host string) ([]netip.Addr, error) {
 // startPublicHub is startHub with an admin token and the fake resolver.
 func startPublicHub(t *testing.T, adminToken string) (*app.App, *httptest.Server) {
 	t.Helper()
+	return startPublicHubConfig(t, adminToken, "")
+}
+
+// startPublicHubConfig is startPublicHub with this config.yaml (none when
+// empty).
+func startPublicHubConfig(t *testing.T, adminToken, config string) (*app.App, *httptest.Server) {
+	t.Helper()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	a, err := app.New(app.Options{DatabaseURL: pgtest.URL(t), DataDir: t.TempDir(), AdminToken: adminToken}, log)
+	opt := app.Options{DatabaseURL: pgtest.URL(t), DataDir: t.TempDir(), AdminToken: adminToken}
+	if config != "" {
+		opt.ConfigPath = filepath.Join(opt.DataDir, "config.yaml")
+		if err := os.WriteFile(opt.ConfigPath, []byte(config), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, err := app.New(opt, log)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,6 +119,12 @@ func addChecker(t *testing.T, a *app.App, base string, p hub.ProbeConfig, reply 
 // addCheckerCaps is addChecker for an agent with these caps in its hello.
 func addCheckerCaps(t *testing.T, a *app.App, base string, p hub.ProbeConfig, reply func(proto.Run) *checks.Result, caps []string) *fakeChecker {
 	t.Helper()
+	return addCheckerHello(t, a, base, p, reply, proto.Hello{Proto: proto.Version, Version: "test", Caps: caps})
+}
+
+// addCheckerHello is addChecker for an agent that says hello.
+func addCheckerHello(t *testing.T, a *app.App, base string, p hub.ProbeConfig, reply func(proto.Run) *checks.Result, hello proto.Hello) *fakeChecker {
+	t.Helper()
 	token, err := a.SaveProbe(context.Background(), p, true)
 	if err != nil {
 		t.Fatal(err)
@@ -114,8 +141,8 @@ func addCheckerCaps(t *testing.T, a *app.App, base string, p hub.ProbeConfig, re
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { cancel(); conn.CloseNow() })
-	hello, _ := proto.Encode(proto.TypeHello, proto.Hello{Proto: proto.Version, Version: "test", Caps: caps})
-	if err := conn.Write(ctx, websocket.MessageText, hello); err != nil {
+	msg, _ := proto.Encode(proto.TypeHello, hello)
+	if err := conn.Write(ctx, websocket.MessageText, msg); err != nil {
 		t.Fatal(err)
 	}
 	go func() {
@@ -821,5 +848,207 @@ func TestPublicLineScrubsReason(t *testing.T) {
 	l = publicLineOf("p_x", hub.RunOutcome{Result: &checks.Result{Status: checks.Down, Reason: "read tcp 95.24.1.2:5123->1.2.3.4:443"}}, &spec)
 	if strings.Contains(l.Reason, "95.24.1.2") {
 		t.Fatalf("line %+v", l)
+	}
+}
+
+// A target on a chosen point's own address (where the hub sees it, what its
+// services answered), on the hub's own (its public URL) or in the operator's
+// deny list is refused like a private one, before anything runs. Each point
+// is sent the deny list and its own addresses, never another point's.
+func TestPublicTargetOnOwnAddressRefused(t *testing.T) {
+	a, srv := startPublicHubConfig(t, testAdminToken,
+		"public_url: https://hub.example\npublic_api:\n  deny: [\"185.71.64.0/22\"]\n")
+	var vasyaDeny, petyaDeny atomic.Pointer[[]string]
+	addCheckerHello(t, a, srv.URL, hub.ProbeConfig{ID: "chk-vasya", Name: "Vasya Home", Role: hub.RoleChecker, Trusted: true,
+		Labels: map[string]string{"country": "ru"}}, func(r proto.Run) *checks.Result {
+		vasyaDeny.Store(&r.Deny)
+		return &checks.Result{Status: checks.Up, LatencyMS: 3, At: time.Now()}
+	}, proto.Hello{Proto: proto.Version, Version: "test", Caps: []string{proto.CapPublicDial}, PublicIP: "95.24.1.2",
+		PublicIPs: []proto.PublicIP{{IP: "176.59.1.1", Group: proto.PublicIPLocal}, {IP: "95.24.1.2", Group: proto.PublicIPGlobal}}})
+	addChecker(t, a, srv.URL, hub.ProbeConfig{ID: "chk-petya", Name: "Petya Flat", Role: hub.RoleChecker,
+		Labels: map[string]string{"country": "ru"}}, func(r proto.Run) *checks.Result {
+		petyaDeny.Store(&r.Deny)
+		return &checks.Result{Status: checks.Up, LatencyMS: 3, At: time.Now()}
+	})
+	tok := apiToken(t, a, app.APIToken{})
+	for _, target := range []string{
+		"95.24.1.2:22", "http://point.example/", "176.59.1.1:80", // the point's own
+		"185.71.64.9:443", "https://panel.example/", // the deny list
+		"93.184.215.20:22", "hub.example:443", // the hub's public URL
+	} {
+		code, raw := pubJSON(t, srv.URL, tok, "POST", "/api/v1/public/checks", map[string]any{"target": target, "locations": "all"}, nil)
+		if code != 400 || !strings.Contains(raw, errPublicAddr.Error()) {
+			t.Errorf("%s: %d %s, want the address refusal", target, code, raw)
+		}
+	}
+	if vasyaDeny.Load() != nil || petyaDeny.Load() != nil {
+		t.Fatal("a refused target reached a checker")
+	}
+	resp := pubReq(t, context.Background(), srv.URL, "Bearer "+tok, "POST", "/api/v1/public/checks", map[string]any{"target": "1.2.3.4:443", "locations": "all"})
+	lines := readLines(t, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || len(lines) != 4 {
+		t.Fatalf("a public target: %d %v", resp.StatusCode, lines)
+	}
+	v, p := vasyaDeny.Load(), petyaDeny.Load()
+	if v == nil || p == nil {
+		t.Fatal("the checkers were not asked")
+	}
+	for _, want := range []string{"185.71.64.0/22", "95.24.1.2/32", "176.59.1.1/32"} {
+		if !slices.Contains(*v, want) {
+			t.Errorf("vasya was sent deny %v, missing %s", *v, want)
+		}
+	}
+	if !slices.Contains(*p, "185.71.64.0/22") || slices.Contains(*p, "95.24.1.2/32") || slices.Contains(*p, "176.59.1.1/32") {
+		t.Errorf("petya was sent deny %v: the deny list, never vasya's addresses", *p)
+	}
+}
+
+// A point takes two public runs at once: a third is answered busy without
+// reaching it, so the owner's own runs keep the rest of its slots.
+func TestPublicPointBusy(t *testing.T) {
+	w := newPubWorld(t)
+	trusted, _, _, _ := w.ids(t)
+	w.trusted.set(func(proto.Run) *checks.Result { return nil }) // never answers
+	tok := apiToken(t, w.a, app.APIToken{Concurrent: 5})
+	body := map[string]any{"target": "1.2.3.4:443", "locations": []string{trusted}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	for range hub.DefaultPublicPointRuns {
+		resp := pubReq(t, ctx, w.srv.URL, "Bearer "+tok, "POST", "/api/v1/public/checks", body)
+		defer resp.Body.Close()
+		if _, err := bufio.NewReader(resp.Body).ReadString('\n'); err != nil || resp.StatusCode != 200 {
+			t.Fatalf("run within the cap: %d %v", resp.StatusCode, err)
+		}
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for w.trusted.runs.Load() < hub.DefaultPublicPointRuns && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	resp := pubReq(t, context.Background(), w.srv.URL, "Bearer "+tok, "POST", "/api/v1/public/checks", body)
+	lines := readLines(t, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || len(lines) != 3 || string(lines[1]["reason"]) != `"busy"` {
+		t.Fatalf("a run past the point's cap: %d %v", resp.StatusCode, lines)
+	}
+	if n := w.trusted.runs.Load(); n != hub.DefaultPublicPointRuns {
+		t.Fatalf("the point got %d public runs, want %d", n, hub.DefaultPublicPointRuns)
+	}
+}
+
+// stalledWriter is a client that stopped reading: a write blocks until the
+// write deadline (or 3 s without one) and fails.
+type stalledWriter struct {
+	mu       sync.Mutex
+	deadline time.Time
+	header   http.Header
+}
+
+func (s *stalledWriter) Header() http.Header {
+	if s.header == nil {
+		s.header = http.Header{}
+	}
+	return s.header
+}
+func (s *stalledWriter) WriteHeader(int) {}
+func (s *stalledWriter) Write([]byte) (int, error) {
+	s.mu.Lock()
+	d := s.deadline
+	s.mu.Unlock()
+	if d.IsZero() {
+		d = time.Now().Add(3 * time.Second)
+	}
+	time.Sleep(time.Until(d))
+	return 0, os.ErrDeadlineExceeded
+}
+func (s *stalledWriter) Flush() {}
+func (s *stalledWriter) SetWriteDeadline(t time.Time) error {
+	s.mu.Lock()
+	s.deadline = t
+	s.mu.Unlock()
+	return nil
+}
+
+// A client that stops reading does not hold its run (and the token's slot)
+// forever: each line has publicLineTimeout to go out, then the run ends. No
+// deadline is left on the connection after a line.
+func TestPublicStreamDropsStalledClient(t *testing.T) {
+	old := publicLineTimeout
+	publicLineTimeout = 100 * time.Millisecond
+	defer func() { publicLineTimeout = old }()
+	w := &stalledWriter{}
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	st := newLineStream(ctx, stop, w)
+	start := time.Now()
+	st.send(map[string]bool{"done": true})
+	if ctx.Err() == nil || time.Since(start) > 2*time.Second {
+		t.Fatalf("a stalled client: run cancelled %v after %v", ctx.Err() != nil, time.Since(start))
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.deadline.IsZero() {
+		t.Fatal("a write deadline was left on the connection")
+	}
+}
+
+// The checker's resolver is where it sits: "lookup x on 192.168.1.1:53"
+// loses the "on …" part, and the resolver is not named elsewhere either.
+func TestPublicDetailDropsResolver(t *testing.T) {
+	spec := checks.Spec{Type: "http", HTTP: &checks.HTTPParams{URL: "https://example.com/"}}
+	for in, want := range map[string]string{
+		"dial tcp: lookup example.com on 192.168.1.1:53: no such host":                              "dial tcp: lookup example.com: no such host",
+		"dial tcp: lookup example.com on [fe80::1%eth0]:53: server misbehaving":                     "dial tcp: lookup example.com: server misbehaving",
+		"lookup example.com on 127.0.0.53:53: read udp 127.0.0.1:41234->127.0.0.53:53: i/o timeout": "lookup example.com: read udp resolver: i/o timeout",
+	} {
+		if got := publicDetail(in, &spec); got != want {
+			t.Errorf("%q:\n got %q\nwant %q", in, got, want)
+		}
+	}
+}
+
+// Made-up API tokens count per address: past the limit the public routes
+// answer 429 for a while, and the admin's bearer token is not held to it.
+func TestJunkAPITokensThrottled(t *testing.T) {
+	a, srv := startPublicHub(t, testAdminToken)
+	real := apiToken(t, a, app.APIToken{})
+	var last *http.Response
+	for i := range 11 {
+		last = pubReq(t, context.Background(), srv.URL, fmt.Sprintf("Bearer uf_junk%040d", i), "GET", "/api/v1/public/locations", nil)
+		last.Body.Close()
+		if i < 10 && last.StatusCode != 401 {
+			t.Fatalf("junk token %d: %d", i, last.StatusCode)
+		}
+	}
+	if last.StatusCode != 429 || last.Header.Get("Retry-After") == "" {
+		t.Fatalf("junk tokens past the limit: %d, Retry-After %q", last.StatusCode, last.Header.Get("Retry-After"))
+	}
+	resp := pubReq(t, context.Background(), srv.URL, "Bearer "+real, "GET", "/api/v1/public/locations", nil)
+	resp.Body.Close()
+	if resp.StatusCode != 429 {
+		t.Fatalf("a real token from the throttled address: %d, want 429", resp.StatusCode)
+	}
+	resp = pubReq(t, context.Background(), srv.URL, "Bearer "+testAdminToken, "GET", "/api/v1/checks", nil)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("the admin token after a junk API token flood: %d", resp.StatusCode)
+	}
+}
+
+// An API-token-shaped bearer on an admin route is refused without counting
+// against the address: a misconfigured bot must not lock the admin out.
+func TestAPITokenOnAdminRouteDoesNotThrottle(t *testing.T) {
+	_, srv := startPublicHub(t, testAdminToken)
+	for i := range 15 {
+		resp := pubReq(t, context.Background(), srv.URL, fmt.Sprintf("Bearer uf_bot%040d", i), "GET", "/api/v1/checks", nil)
+		resp.Body.Close()
+		if resp.StatusCode != 401 {
+			t.Fatalf("uf_ bearer %d on an admin route: %d, want 401", i, resp.StatusCode)
+		}
+	}
+	resp := pubReq(t, context.Background(), srv.URL, "Bearer "+testAdminToken, "GET", "/api/v1/checks", nil)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("the admin token after uf_ bearers: %d", resp.StatusCode)
 	}
 }
