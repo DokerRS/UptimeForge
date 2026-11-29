@@ -188,13 +188,20 @@ func (b *Bot) inTopic(m *Message) bool {
 	return m != nil && m.Chat.ID == b.cfg.Chat && m.Thread == b.cfg.Thread
 }
 
-// wanted: a person's message in the topic that mentions the bot.
+// wanted: a person's message in the topic that mentions the bot or replies
+// to one of the bot's own messages.
 func (b *Bot) wanted(m *Message) bool {
 	if !b.inTopic(m) || m.From == nil || m.From.IsBot {
 		return false
 	}
 	text, ents := content(m)
-	return b.mentioned(text, ents)
+	return b.mentioned(text, ents) || b.repliesToBot(m)
+}
+
+// repliesToBot: the message answers one of the bot's messages (a card), so it
+// is addressed to the bot without a mention.
+func (b *Bot) repliesToBot(m *Message) bool {
+	return m.ReplyTo != nil && b.isSelf(m.ReplyTo.From)
 }
 
 // content is a message's text, or the caption of a photo or file.
@@ -258,8 +265,9 @@ func credentialed(t Target) bool {
 	return false
 }
 
-// onMessage: a mention in the topic. The target comes from the message, else
-// from the one it replies to; then detect, the target's message deleted when
+// onMessage: a mention in the topic, or a reply to the bot's message. The
+// target comes from the message, else from the one it replies to (not the
+// bot's own); then detect, the target's message deleted when
 // it carries a secret, the points, and the picker.
 func (b *Bot) onMessage(ctx context.Context, upd int, m *Message) {
 	lg := b.log.With("update", upd, "chat", m.Chat.ID, "thread", m.Thread)
@@ -273,6 +281,12 @@ func (b *Bot) onMessage(ctx context.Context, upd int, m *Message) {
 		}
 	}
 	if !ok {
+		// A reply to a card without a target ("спасибо") is talk, not a
+		// request: the help card is for a mention only.
+		if !b.mentioned(text, ents) {
+			lg.Debug("reply to the bot without a target, ignored")
+			return
+		}
 		b.reply(ctx, lg, "help", HelpCard(), m.ID, false)
 		return
 	}
