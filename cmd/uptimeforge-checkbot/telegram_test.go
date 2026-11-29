@@ -160,17 +160,19 @@ func TestUpdates(t *testing.T) {
 	              {"type":"text_mention","offset":0,"length":1,"user":{"id":9,"is_bot":false}}],
 	  "reply_to_message":{"message_id":4,"chat":{"id":-1003820944879},"caption":"key","caption_entities":[{"type":"code","offset":0,"length":3}]}}},
 	{"update_id":11,"callback_query":{"id":"cb1","data":"p:1:go","from":{"id":7,"is_bot":false,"username":"alice"},
-	  "message":{"message_id":6,"message_thread_id":8611,"chat":{"id":-1003820944879}}}}]}`
+	  "message":{"message_id":6,"message_thread_id":8611,"chat":{"id":-1003820944879}}}},
+	{"update_id":12,"inline_query":{"id":"iq1","from":{"id":7,"is_bot":false,"username":"alice"},"query":"1.2.3.4","offset":"","chat_type":"sender"}},
+	{"update_id":13,"message":{"message_id":7,"chat":{"id":7,"type":"private"},"from":{"id":7,"is_bot":false},"text":"x","via_bot":{"id":9,"is_bot":true,"username":"uf_check_bot"}}}]}`
 	f := newFakeBotAPI(t, func(string, int) (int, string) { return 200, answer })
 	ups, err := f.client().Updates(context.Background(), 10)
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantCalls(t, f.Calls(), call(t, "getUpdates", `{"offset":10,"timeout":50,"allowed_updates":["message","callback_query"]}`))
+	wantCalls(t, f.Calls(), call(t, "getUpdates", `{"offset":10,"timeout":50,"allowed_updates":["message","callback_query","inline_query"]}`))
 
 	want := []Update{
 		{ID: 10, Message: &Message{
-			ID: 5, Thread: 8611, Chat: Chat{ID: -1003820944879},
+			ID: 5, Thread: 8611, Chat: Chat{ID: -1003820944879, Type: "supergroup"},
 			From: &User{ID: 7, Username: "alice"},
 			Text: "@uf_check_bot vless://x",
 			Entities: []Entity{
@@ -183,6 +185,9 @@ func TestUpdates(t *testing.T) {
 		}},
 		{ID: 11, Callback: &Callback{ID: "cb1", Data: "p:1:go", From: User{ID: 7, Username: "alice"},
 			Message: &Message{ID: 6, Thread: 8611, Chat: Chat{ID: -1003820944879}}}},
+		{ID: 12, Inline: &InlineQuery{ID: "iq1", From: User{ID: 7, Username: "alice"}, Query: "1.2.3.4"}},
+		{ID: 13, Message: &Message{ID: 7, Chat: Chat{ID: 7, Type: "private"}, From: &User{ID: 7}, Text: "x",
+			ViaBot: &User{ID: 9, IsBot: true, Username: "uf_check_bot"}}},
 	}
 	if !reflect.DeepEqual(ups, want) {
 		g, _ := json.Marshal(ups)
@@ -973,5 +978,88 @@ func TestCanDelete(t *testing.T) {
 			t.Errorf("%s: CanDelete = %v, %v; want %v", c.result, got, err, c.want)
 		}
 		wantCalls(t, f.Calls(), call(t, "getChatMember", `{"chat_id":-100500,"user_id":7}`))
+	}
+}
+
+// TestMember: who counts as being in the group for a private chat.
+func TestMember(t *testing.T) {
+	for _, c := range []struct {
+		status int
+		answer string
+		want   bool
+		err    bool
+	}{
+		{200, `{"ok":true,"result":{"status":"creator","user":{"id":7}}}`, true, false},
+		{200, `{"ok":true,"result":{"status":"administrator","user":{"id":7}}}`, true, false},
+		{200, `{"ok":true,"result":{"status":"member","user":{"id":7}}}`, true, false},
+		{200, `{"ok":true,"result":{"status":"restricted","user":{"id":7},"is_member":true}}`, true, false},
+		{200, `{"ok":true,"result":{"status":"restricted","user":{"id":7},"is_member":false}}`, false, false},
+		{200, `{"ok":true,"result":{"status":"left","user":{"id":7}}}`, false, false},
+		{200, `{"ok":true,"result":{"status":"kicked","user":{"id":7}}}`, false, false},
+		{400, `{"ok":false,"error_code":400,"description":"Bad Request: user not found"}`, false, false},
+		{400, `{"ok":false,"error_code":400,"description":"Bad Request: PARTICIPANT_ID_INVALID"}`, false, false},
+		{400, `{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}`, false, true},
+		{500, `{"ok":false,"error_code":500,"description":"Internal Server Error"}`, false, true},
+		{403, `{"ok":false,"error_code":403,"description":"Forbidden: bot was kicked"}`, false, true},
+	} {
+		f := newFakeBotAPI(t, func(string, int) (int, string) { return c.status, c.answer })
+		got, err := f.client().Member(context.Background(), -100500, 7)
+		if got != c.want || (err != nil) != c.err {
+			t.Errorf("%s: Member = %v, %v; want %v, error %v", c.answer, got, err, c.want, c.err)
+		}
+		wantCalls(t, f.Calls(), call(t, "getChatMember", `{"chat_id":-100500,"user_id":7}`))
+	}
+}
+
+// TestAnswerInline: personal, not cached, articles posting HTML, and the
+// button when there is one.
+func TestAnswerInline(t *testing.T) {
+	f := newFakeBotAPI(t, func(string, int) (int, string) { return 200, `{"ok":true,"result":true}` })
+	err := f.client().AnswerInline(context.Background(), "iq1",
+		[]InlineArticle{{ID: "r1", Title: "T", Description: "D", Text: "<b>x</b>"}, {ID: "r2", Title: "U", Text: "y"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.client().AnswerInline(context.Background(), "iq2", nil, &InlineButton{Text: "B", Start: "members"}); err != nil {
+		t.Fatal(err)
+	}
+	wantCalls(t, f.Calls(),
+		call(t, "answerInlineQuery", `{"inline_query_id":"iq1","cache_time":0,"is_personal":true,"results":[`+
+			`{"type":"article","id":"r1","title":"T","description":"D","input_message_content":{"message_text":"<b>x</b>","parse_mode":"HTML","link_preview_options":{"is_disabled":true}}},`+
+			`{"type":"article","id":"r2","title":"U","input_message_content":{"message_text":"y","parse_mode":"HTML","link_preview_options":{"is_disabled":true}}}]}`),
+		call(t, "answerInlineQuery", `{"inline_query_id":"iq2","cache_time":0,"is_personal":true,"results":[],"button":{"text":"B","start_parameter":"members"}}`))
+}
+
+// TestMemberOwnFloodGate: a 429 on getChatMember (many private chats asking
+// at once) holds membership lookups only, not the group's cards.
+func TestMemberOwnFloodGate(t *testing.T) {
+	f := newFakeBotAPI(t, func(method string, n int) (int, string) {
+		if method == "getChatMember" {
+			return 429, tg429After2
+		}
+		return 200, `{"ok":true,"result":true}`
+	})
+	tg := f.client()
+	ft := useFakeTime(tg)
+	if _, err := tg.Member(context.Background(), -100500, 7); asTG(err) == nil {
+		t.Fatalf("err = %v, want the 429", err)
+	}
+	before := len(ft.sleeps())
+	if err := tg.Delete(context.Background(), -100500, 9); err != nil {
+		t.Fatal(err)
+	}
+	if got := ft.sleeps(); len(got) != before {
+		t.Fatalf("the group waited for a membership lookup's 429: %v", got)
+	}
+	if err := tg.Delete(context.Background(), 0, 9); err != nil { // getMe/getUpdates' gate
+		t.Fatal(err)
+	}
+	if got := ft.sleeps(); len(got) != before {
+		t.Fatalf("polling waited for a membership lookup's 429: %v", got)
+	}
+	// The next lookup waits it out.
+	tg.Member(context.Background(), -100500, 8)
+	if got := ft.sleeps(); len(got) == before {
+		t.Fatal("the next lookup did not wait for its gate")
 	}
 }

@@ -2,11 +2,14 @@ package main
 
 import (
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
+
+	"golang.org/x/net/idna"
 )
 
 // Finding what to check in a free-form message: people mention the bot and
@@ -101,7 +104,7 @@ func Extract(text string, entities []Entity) (Target, bool) {
 	for _, c := range cands {
 		// The same key with another remark is the same check.
 		if c.kind.tier() == b.kind.tier() && c.refused() == b.refused() &&
-			(Target{Raw: c.raw, Kind: c.kind}).APITarget() != t.APITarget() {
+			!t.sameCheck(Target{Raw: c.raw, Kind: c.kind}) {
 			t.Note = noteFirst
 			break
 		}
@@ -536,11 +539,85 @@ func isDomain(host string) bool {
 	return true
 }
 
-// APITarget is what the Checks API is sent: a bare domain becomes a site, a
-// bare IP its port 443, a proxy link the t.me form the API knows. A share
-// link loses its #remark: the API does not need the name, and a remark with
-// a stray "%" would make the link unreadable.
+// Host is the host (and the port, if the message gave one) of a target that
+// is checked as a host: an IP or a domain without a scheme. A domain with a
+// path ("example.com/page") is a site, not a host. An IPv6 host comes
+// without brackets.
+func (t Target) Host() (host, port string, ok bool) {
+	switch t.Kind {
+	case KindHostPort:
+		h, p, err := net.SplitHostPort(t.Raw)
+		if err != nil || h == "" || !validPort(p) {
+			return "", "", false
+		}
+		n, _ := strconv.Atoi(p)
+		return h, strconv.Itoa(n), true // "0443" is 443
+	case KindBareHost:
+		if strings.Contains(t.Raw, "/") {
+			return "", "", false
+		}
+		return strings.Trim(t.Raw, "[]"), "", true
+	}
+	return "", "", false
+}
+
+// asciiHost is a host as the hub's resolver takes it: a Cyrillic domain in
+// punycode. One that cannot be converted goes as it is (the hub refuses it).
+func asciiHost(h string) string {
+	if a, err := idna.Lookup.ToASCII(h); err == nil && a != "" {
+		return a
+	}
+	return h
+}
+
+// HostCheck is one check of a host: the column it fills in the result and
+// the target /checks is sent.
+type HostCheck struct {
+	Name   string // "ICMP", "22", "TLS", "8443"
+	Target string
+}
+
+// hostPorts are the TCP ports every host is checked on.
+var hostPorts = []string{"22", "80", "443"}
+
+// hostChecks is what a host target runs, in the result's column order: the
+// ping of the host, TCP 22, 80 and 443, a TLS handshake on 443, and the
+// message's own port when it is not one of those. nil: not a host.
+func hostChecks(t Target) []HostCheck {
+	host, port, ok := t.Host()
+	if !ok {
+		return nil
+	}
+	h := asciiHost(host)
+	cs := []HostCheck{{Name: "ICMP", Target: h}}
+	for _, p := range hostPorts {
+		cs = append(cs, HostCheck{Name: p, Target: net.JoinHostPort(h, p)})
+	}
+	cs = append(cs, HostCheck{Name: "TLS", Target: "tls://" + net.JoinHostPort(h, "443")})
+	if port != "" && !slices.Contains(hostPorts, port) {
+		cs = append(cs, HostCheck{Name: port, Target: net.JoinHostPort(h, port)})
+	}
+	return cs
+}
+
+// sameCheck: two targets of one rank would run the same check. For a host
+// the port matters (it adds a column), for the rest the API target decides.
+func (t Target) sameCheck(u Target) bool {
+	if _, _, ok := t.Host(); ok {
+		return strings.EqualFold(t.Raw, u.Raw)
+	}
+	return t.APITarget() == u.APITarget()
+}
+
+// APITarget is what the Checks API is sent to detect the target: a host
+// (hostChecks) is its bare host, a domain with a path becomes a site, a
+// proxy link the t.me form the API knows. A share link loses its #remark:
+// the API does not need the name, and a remark with a stray "%" would make
+// the link unreadable.
 func (t Target) APITarget() string {
+	if host, _, ok := t.Host(); ok {
+		return asciiHost(host)
+	}
 	switch t.Kind {
 	case KindShare:
 		if i := strings.IndexByte(t.Raw, '#'); i >= 0 {
@@ -557,9 +634,6 @@ func (t Target) APITarget() string {
 		_, query, _ := strings.Cut(t.Raw, "?")
 		return "https://t.me" + path + "?" + query
 	case KindBareHost:
-		if h := strings.Trim(t.Raw, "[]"); net.ParseIP(h) != nil {
-			return net.JoinHostPort(h, "443")
-		}
 		return "https://" + t.Raw
 	}
 	return t.Raw

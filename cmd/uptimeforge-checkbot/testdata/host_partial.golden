@@ -1,0 +1,20 @@
+== rich ==
+<h3>🖥 Хост example.com</h3>
+<table bordered striped compact>
+<tr><th>Точка</th><th>Оператор</th><th>ICMP</th><th>22</th><th>80</th><th>443</th><th>TLS</th></tr>
+<tr><td>🇷🇺 Россия</td><td>Ростелеком<br><i>AS12389</i></td><td>✅</td><td>✅</td><td>—</td><td>✅</td><td>—</td></tr>
+</table>
+<blockquote>⚠️ Не проверено: 80, TLS — слишком часто, попробуйте через 7 с</blockquote>
+<footer>29.11 12:41 МСК</footer>
+
+== plain ==
+<b>🖥 Хост example.com</b>
+
+🇷🇺 Россия · Ростелеком — ICMP ✅ · 22 ✅ · 80 — · 443 ✅ · TLS —
+
+⚠️ Не проверено: 80, TLS — слишком часто, попробуйте через 7 с
+
+<i>29.11 12:41 МСК</i>
+
+== keyboard ==
+[🔁 Ещё раз | p:k7Qm2xV9:again] [📍 Другие точки | p:k7Qm2xV9:more]

@@ -1,6 +1,6 @@
-// Command uptimeforge-checkbot is a Telegram bot that checks a proxy, key or
-// site through the UptimeForge hub's checks API and answers in one topic of
-// one group.
+// Command uptimeforge-checkbot is a Telegram bot that checks a proxy, key,
+// site or host through the UptimeForge hub's checks API and answers in one
+// topic of one group and in private chats with that group's members.
 package main
 
 import (
@@ -33,6 +33,9 @@ type envConfig struct {
 	Admins   map[int64]bool
 	TZName   string
 	HubLabel string
+	// HostParallel: how many of a host's checks run at once, 1 or 2; 1 when
+	// the hub's public_api.point_runs is 1.
+	HostParallel int
 }
 
 // secretVar reads NAME, or the file named by NAME_FILE (trimmed). Errors name
@@ -104,6 +107,14 @@ func configFromEnv(getenv func(string) string, readFile func(string) ([]byte, er
 	c.HubLabel = truncate(strings.Join(strings.Fields(getenv("HUB_LABEL")), " "), maxHeading)
 	if c.HubLabel == "" {
 		c.HubLabel = defaultHubLabel
+	}
+	switch hp := strings.TrimSpace(getenv("HOST_PARALLEL")); hp {
+	case "":
+		c.HostParallel = defaultHostPair
+	case "1", "2":
+		c.HostParallel, _ = strconv.Atoi(hp)
+	default:
+		return c, errors.New("HOST_PARALLEL must be 1 or 2")
 	}
 	return c, nil
 }
@@ -182,7 +193,7 @@ func main() {
 
 	b := New(Config{
 		Chat: ec.Chat, Thread: ec.Thread, Admins: ec.Admins,
-		Username: me.Username, BotID: me.ID, Zone: zone,
+		Username: me.Username, BotID: me.ID, Zone: zone, HostParallel: ec.HostParallel,
 	}, api, tg, time.Now)
 
 	sweepDone := make(chan struct{})

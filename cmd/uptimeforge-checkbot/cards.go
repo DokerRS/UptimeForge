@@ -49,6 +49,8 @@ const (
 	ErrNoPoints                          // no point can run the check now
 	ErrBusy                              // the author already has a check running
 	ErrNoDeleteRights                    // the bot may not delete the message with a key
+	ErrNotMember                         // a private chat with someone not in the group
+	ErrMemberUnknown                     // ... whose membership could not be asked
 )
 
 // Toasts (callback answers) are plain text.
@@ -336,13 +338,32 @@ func pointMeta(l Location) string {
 
 // ---- labels of the target ----
 
-func what(p *Picker) string { return Describe(p.Target.Raw, p.Det.Type) }
+func what(p *Picker) string {
+	if _, _, ok := p.Target.Host(); ok {
+		return "Хост"
+	}
+	return Describe(p.Target.Raw, p.Det.Type)
+}
 
+// where is the "📍 Куда" line; for a host the host alone, as its ports are
+// columns of the result.
 func where(p *Picker) string {
+	if host, _, ok := p.Target.Host(); ok {
+		return host
+	}
 	if w := Where(p.Target.Raw, p.Det.Display); w != "" {
 		return w
 	}
 	return "—"
+}
+
+// checksLine lists what a host is checked on: "ICMP · 22 · 80 · 443 · TLS".
+func checksLine(p *Picker) string {
+	var names []string
+	for _, c := range hostChecks(p.Target) {
+		names = append(names, c.Name)
+	}
+	return strings.Join(names, " · ")
 }
 
 // maxFirstName cuts a long first name (Telegram allows 64 characters).
@@ -365,16 +386,22 @@ func factsRich(b *strings.Builder, p *Picker) {
 	b.WriteString("<table bordered compact>")
 	b.WriteString("<tr><td>🎯 Что</td><td><b>" + esc(what(p)) + "</b></td></tr>")
 	b.WriteString("<tr><td>📍 Куда</td><td><code>" + esc(where(p)) + "</code></td></tr>")
+	if cl := checksLine(p); cl != "" {
+		b.WriteString("<tr><td>🧪 Проверки</td><td>" + esc(cl) + "</td></tr>")
+	}
 	b.WriteString("<tr><td>👤 Кто</td><td>" + author(p.Author) + "</td></tr>")
 	b.WriteString("</table>")
 }
 
 func factsPlain(p *Picker) []string {
-	return []string{
+	out := []string{
 		"🎯 <b>Что:</b> " + esc(what(p)),
 		"📍 <b>Куда:</b> <code>" + esc(where(p)) + "</code>",
-		"👤 <b>Кто:</b> " + author(p.Author),
 	}
+	if cl := checksLine(p); cl != "" {
+		out = append(out, "🧪 <b>Проверки:</b> "+esc(cl))
+	}
+	return append(out, "👤 <b>Кто:</b> "+author(p.Author))
 }
 
 // ---- picker ----
@@ -652,10 +679,15 @@ func ResultCard(p *Picker, lines map[string]Line, done bool, now time.Time) (Car
 			break
 		}
 	}
+	return card, resultKeyboard(p, done)
+}
+
+// resultKeyboard: «Ещё раз» and «Другие точки» once the run is over.
+func resultKeyboard(p *Picker, done bool) *Keyboard {
 	if !done {
-		return card, nil
+		return nil
 	}
-	return card, &Keyboard{Rows: [][]Button{{
+	return &Keyboard{Rows: [][]Button{{
 		{Text: "🔁 Ещё раз", Data: cbData(p.ID, cbAgain)},
 		{Text: "📍 Другие точки", Data: cbData(p.ID, cbMore)},
 	}}}
@@ -715,6 +747,194 @@ func resultPlain(rows []resultRow, layout int, title, target, stamp string) stri
 	return strings.Join(plain, "\n")
 }
 
+// ---- host result ----
+
+// HostResult is a host's run so far: one column per check (hostChecks),
+// each with the answers by point id. Skipped: the hub refused that check, so
+// it was not run; Note (HTML) says why. Started: the check was sent;
+// Finished: its stream is over, so a point without an answer will not get
+// one.
+type HostResult struct {
+	Checks   []HostCheck
+	Lines    []map[string]Line
+	Skipped  []bool
+	Started  []bool
+	Finished []bool
+	Note     string
+}
+
+func isSet(fs []bool, i int) bool { return i < len(fs) && fs[i] }
+
+// hostCell is one check of one point: ✅ up, ❌ down, ⏳ not answered yet,
+// ⚠️ when the point could not check or its check ended without its answer,
+// "—" when the check was not run (refused, or the run stopped before it).
+func hostCell(r HostResult, i int, id string, done bool) string {
+	if isSet(r.Skipped, i) {
+		return "—"
+	}
+	var l Line
+	ok := false
+	if i < len(r.Lines) {
+		l, ok = r.Lines[i][id]
+	}
+	switch {
+	case !ok && isSet(r.Finished, i):
+		return "⚠️"
+	case !ok && !done:
+		return "⏳"
+	case !ok && !isSet(r.Started, i):
+		return "—"
+	case !ok:
+		return "⚠️"
+	case l.Status == "up":
+		return "✅"
+	}
+	if x, known := reasons[l.Reason]; known && x.warn {
+		return "⚠️"
+	}
+	return "❌"
+}
+
+// maxHostTitle caps the host in a result's title.
+const maxHostTitle = 64
+
+// Host layouts, fullest first, as for ResultCard, and one more: the
+// operator cut short too.
+const (
+	hostLayoutTiny   = layoutCount // flag, operator cut to maxTinyOperator
+	hostLayoutCount  = layoutCount + 1
+	maxTinyOperator  = 10
+	hostSkippedTitle = "⚠️ Не проверено: "
+)
+
+// HostResultCard is the result of a host: a row per picked point with a
+// column per check. now is shown in the footer.
+func HostResultCard(p *Picker, r HostResult, done bool, now time.Time) (Card, *Keyboard) {
+	var locs []Location
+	for i, l := range p.Locs {
+		if p.picked(i) {
+			locs = append(locs, l)
+		}
+	}
+	host := esc(truncate(where(p), maxHostTitle))
+	title := "🖥 Хост " + host
+	if !done {
+		title = "⏳ Хост " + host + " · проверяю с " + pointsGen(len(locs)) + "…"
+	}
+	at := now.In(cardZone)
+	stamp := at.Format("02.01 15:04") + " " + zoneLabel(at)
+
+	var card Card
+	for layout := range hostLayoutCount {
+		card.Rich = hostRich(r, locs, layout, done, title, stamp)
+		if utf8.RuneCountInString(card.Rich) <= maxCardText {
+			break
+		}
+	}
+	for layout := range hostLayoutCount {
+		card.Plain = hostPlain(r, locs, layout, done, title, stamp)
+		if utf8.RuneCountInString(card.Plain) <= maxCardText {
+			break
+		}
+	}
+	return card, resultKeyboard(p, done)
+}
+
+// hostPlace and hostOperator name a point's row in a layout (plain text).
+func hostPlace(l Location, layout int) string {
+	if layout >= layoutCompact {
+		return shortLabel(l)
+	}
+	return groupLabel(l)
+}
+
+func hostOperator(l Location, layout int) string {
+	op := resultOperator(l)
+	if layout >= hostLayoutTiny && op != "—" {
+		op = truncate(op, maxTinyOperator)
+	}
+	return op
+}
+
+func hostRich(r HostResult, locs []Location, layout int, done bool, title, stamp string) string {
+	var b strings.Builder
+	b.WriteString("<h3>" + title + "</h3>")
+	b.WriteString("<table bordered striped compact><tr><th>Точка</th><th>Оператор</th>")
+	for _, c := range r.Checks {
+		b.WriteString("<th>" + esc(c.Name) + "</th>")
+	}
+	b.WriteString("</tr>")
+	for _, l := range locs {
+		op := esc(hostOperator(l, layout))
+		if m := pointMeta(l); m != "" && layout == layoutFull {
+			op += "<br><i>" + m + "</i>"
+		}
+		b.WriteString("<tr><td>" + esc(hostPlace(l, layout)) + "</td><td>" + op + "</td>")
+		for i := range r.Checks {
+			b.WriteString("<td>" + hostCell(r, i, l.ID, done) + "</td>")
+		}
+		b.WriteString("</tr>")
+	}
+	b.WriteString("</table>")
+	if r.Note != "" {
+		b.WriteString("<blockquote>" + r.Note + "</blockquote>")
+	}
+	b.WriteString("<footer>" + stamp + "</footer>")
+	return b.String()
+}
+
+// hostPlain: one line per point,
+// "🇷🇺 Иркутск · Ростелеком — ICMP ✅ · 22 ❌ · 80 ✅ · 443 ✅ · TLS ✅".
+func hostPlain(r HostResult, locs []Location, layout int, done bool, title, stamp string) string {
+	plain := []string{"<b>" + title + "</b>", ""}
+	for _, l := range locs {
+		name := hostPlace(l, layout)
+		op := hostOperator(l, layout)
+		if op == "—" && !isHub(l) && l.ASN != "" {
+			op = strings.ToUpper(l.ASN)
+		}
+		if op != "—" {
+			name += " · " + op
+		}
+		cells := make([]string, len(r.Checks))
+		for i, c := range r.Checks {
+			cells[i] = c.Name + " " + hostCell(r, i, l.ID, done)
+		}
+		plain = append(plain, esc(name)+" — "+esc(strings.Join(cells, " · ")))
+	}
+	if r.Note != "" {
+		plain = append(plain, "", r.Note)
+	}
+	plain = append(plain, "", "<i>"+stamp+"</i>")
+	return strings.Join(plain, "\n")
+}
+
+// hostSkippedNote says which checks were not run and why (HTML); kind and
+// n are what errKind made of the hub's refusal.
+func hostSkippedNote(r HostResult, kind ErrKind, n int) string {
+	var names []string
+	for i, c := range r.Checks {
+		if isSet(r.Skipped, i) {
+			names = append(names, esc(c.Name))
+		}
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	why := "проверка не запустилась"
+	switch kind {
+	case ErrRateLimited:
+		why = "слишком часто, попробуйте через " + waitText(n)
+	case ErrServiceDown:
+		why = "сервис проверок недоступен"
+	case ErrNoPoints:
+		why = "нет доступных точек"
+	case ErrRefusedAddr:
+		why = "этот адрес проверить нельзя"
+	}
+	return hostSkippedTitle + strings.Join(names, ", ") + " — " + why
+}
+
 // ---- expired, help, errors ----
 
 const expiredTitle = "⌛ Запрос истёк"
@@ -732,33 +952,43 @@ func ExpiredCard(p *Picker) Card {
 }
 
 const (
-	helpTitle = "🤖 Что я умею"
-	helpLead  = "Упомяните меня и пришлите, что проверить:"
-	helpReply = "Можно ответить на сообщение с ключом и упомянуть меня, или прислать ключ ответом на любое моё сообщение."
+	helpTitle   = "🤖 Что я умею"
+	helpLead    = "Упомяните меня и пришлите, что проверить:"
+	helpReply   = "Можно ответить на сообщение с ключом и упомянуть меня, или прислать ключ ответом на любое моё сообщение."
+	helpLeadDM  = "Пришлите, что проверить:"
+	helpReplyDM = "Можно переслать сюда сообщение с ключом. Здесь ничего не удаляется."
 )
 
 var helpRows = [][2]string{
 	{"🔑", "Ключ VLESS / VMess / Trojan / Shadowsocks"},
 	{"✈️", "Прокси Telegram: tg://proxy… или t.me/proxy…"},
 	{"🌐", "Сайт: https://…"},
-	{"🔌", "Адрес и порт: 1.2.3.4:443"},
+	{"🖥", "Хост или IP: 1.2.3.4, example.com — ICMP, порты 22, 80, 443 и TLS"},
+	{"🔌", "С портом: 1.2.3.4:8443 — и этот порт"},
 }
 
-func helpWith(title string) Card {
+func helpWith(title string, dm bool) Card {
+	lead, foot := helpLead, helpReply
+	if dm {
+		lead, foot = helpLeadDM, helpReplyDM
+	}
 	var b strings.Builder
-	b.WriteString("<h3>" + title + "</h3><p>" + helpLead + "</p><table bordered compact>")
-	plain := []string{"<b>" + title + "</b>", "", helpLead}
+	b.WriteString("<h3>" + title + "</h3><p>" + lead + "</p><table bordered compact>")
+	plain := []string{"<b>" + title + "</b>", "", lead}
 	for _, r := range helpRows {
 		b.WriteString("<tr><td>" + r[0] + "</td><td>" + r[1] + "</td></tr>")
 		plain = append(plain, r[0]+" "+r[1])
 	}
-	b.WriteString("</table><blockquote>" + helpReply + "</blockquote>")
-	plain = append(plain, "", "<blockquote>"+helpReply+"</blockquote>")
+	b.WriteString("</table><blockquote>" + foot + "</blockquote>")
+	plain = append(plain, "", "<blockquote>"+foot+"</blockquote>")
 	return Card{Rich: b.String(), Plain: strings.Join(plain, "\n")}
 }
 
 // HelpCard answers a mention without anything to check.
-func HelpCard() Card { return helpWith(helpTitle) }
+func HelpCard() Card { return helpWith(helpTitle, false) }
+
+// HelpCardDM answers /start and a private message without anything to check.
+func HelpCardDM() Card { return helpWith(helpTitle, true) }
 
 var errTexts = map[ErrKind]string{
 	ErrHysteria:       "🚫 Hysteria через бота пока не проверяем",
@@ -768,17 +998,27 @@ var errTexts = map[ErrKind]string{
 	ErrNoPoints:       "😴 Сейчас нет доступных точек проверки",
 	ErrBusy:           toastBusy,
 	ErrNoDeleteRights: "🔐 Дайте боту право удалять сообщения",
+	ErrNotMember:      "🔒 Бот доступен только участникам чата",
+	ErrMemberUnknown:  "⚠️ Не удалось проверить, что вы в чате, попробуйте позже",
 }
 
-// ErrorCard is a short reply; n is the wait in seconds for ErrRateLimited.
-// An unknown kind reads as the service being unavailable. who is the author
-// it answers (nil: no one, as for the rights notice): their message may be
-// gone, so the card names them. undeleted adds the warning that their key
-// could not be deleted.
+// ErrorCard is a short reply in the group; n is the wait in seconds for
+// ErrRateLimited. An unknown kind reads as the service being unavailable.
+// who is the author it answers (nil: no one, as for the rights notice):
+// their message may be gone, so the card names them. undeleted adds the
+// warning that their key could not be deleted.
 func ErrorCard(kind ErrKind, n int, who *User, undeleted bool) Card {
+	return errorCard(kind, n, who, undeleted, false)
+}
+
+// DMErrorCard is a short reply in a private chat: nobody to name, nothing
+// deleted, no mention to ask for.
+func DMErrorCard(kind ErrKind, n int) Card { return errorCard(kind, n, nil, false, true) }
+
+func errorCard(kind ErrKind, n int, who *User, undeleted, dm bool) Card {
 	var c Card
 	if kind == ErrNotUnderstood {
-		c = helpWith("🤔 Не понял, что проверить")
+		c = helpWith("🤔 Не понял, что проверить", dm)
 	} else {
 		text, ok := errTexts[kind]
 		if kind == ErrRateLimited {

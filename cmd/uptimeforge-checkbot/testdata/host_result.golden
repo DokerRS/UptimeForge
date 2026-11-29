@@ -1,0 +1,23 @@
+== rich ==
+<h3>🖥 Хост 194.26.229.27</h3>
+<table bordered striped compact>
+<tr><th>Точка</th><th>Оператор</th><th>ICMP</th><th>22</th><th>80</th><th>443</th><th>TLS</th><th>8443</th></tr>
+<tr><td>🇷🇺 Россия</td><td>Дом.ру<br><i>AS9049</i></td><td>⚠️</td><td>⚠️</td><td>⚠️</td><td>⚠️</td><td>⚠️</td><td>⚠️</td></tr>
+<tr><td>🇷🇺 Россия</td><td>МТС<br><i>AS8359</i></td><td>⚠️</td><td>❌</td><td>❌</td><td>✅</td><td>❌</td><td>✅</td></tr>
+<tr><td>🇷🇺 Россия</td><td>Ростелеком<br><i>AS12389</i></td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>❌</td></tr>
+<tr><td>🏠 Хаб</td><td>—</td><td>✅</td><td>⚠️</td><td>✅</td><td>✅</td><td>✅</td><td>❌</td></tr>
+</table>
+<footer>29.11 12:41 МСК</footer>
+
+== plain ==
+<b>🖥 Хост 194.26.229.27</b>
+
+🇷🇺 Россия · Дом.ру — ICMP ⚠️ · 22 ⚠️ · 80 ⚠️ · 443 ⚠️ · TLS ⚠️ · 8443 ⚠️
+🇷🇺 Россия · МТС — ICMP ⚠️ · 22 ❌ · 80 ❌ · 443 ✅ · TLS ❌ · 8443 ✅
+🇷🇺 Россия · Ростелеком — ICMP ✅ · 22 ✅ · 80 ✅ · 443 ✅ · TLS ✅ · 8443 ❌
+🏠 Хаб — ICMP ✅ · 22 ⚠️ · 80 ✅ · 443 ✅ · TLS ✅ · 8443 ❌
+
+<i>29.11 12:41 МСК</i>
+
+== keyboard ==
+[🔁 Ещё раз | p:k7Qm2xV9:again] [📍 Другие точки | p:k7Qm2xV9:more]

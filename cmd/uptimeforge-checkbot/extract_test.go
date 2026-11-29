@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/base64"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf16"
@@ -184,37 +185,41 @@ func TestExtract(t *testing.T) {
 
 		// host:port.
 		{name: "ipv4 host:port", text: testBot + " 194.26.229.27:443 порт открыт?", ents: []es{mention},
-			raw: "194.26.229.27:443", kind: KindHostPort, api: "194.26.229.27:443"},
+			raw: "194.26.229.27:443", kind: KindHostPort, api: "194.26.229.27"},
 		{name: "ipv6 host:port", text: testBot + " [2a00:1450:4010:c0e::64]:443", ents: []es{mention},
-			raw: "[2a00:1450:4010:c0e::64]:443", kind: KindHostPort, api: "[2a00:1450:4010:c0e::64]:443"},
+			raw: "[2a00:1450:4010:c0e::64]:443", kind: KindHostPort, api: "2a00:1450:4010:c0e::64"},
 		{name: "label glued before a domain host:port", text: testBot + " IP:msk.shadowq.cc:8443", ents: []es{mention},
-			raw: "msk.shadowq.cc:8443", kind: KindHostPort, api: "msk.shadowq.cc:8443"},
+			raw: "msk.shadowq.cc:8443", kind: KindHostPort, api: "msk.shadowq.cc"},
 		{name: "private ip is still extracted", text: testBot + " 192.168.1.1:8080 с роутера", ents: []es{mention},
-			raw: "192.168.1.1:8080", kind: KindHostPort, api: "192.168.1.1:8080"},
+			raw: "192.168.1.1:8080", kind: KindHostPort, api: "192.168.1.1"},
 		{name: "host:port beats an earlier bare domain", text: testBot + " example.org и 1.1.1.1:53", ents: []es{mention},
-			raw: "1.1.1.1:53", kind: KindHostPort, api: "1.1.1.1:53"},
+			raw: "1.1.1.1:53", kind: KindHostPort, api: "1.1.1.1"},
+		{name: "one host on two ports: the first, with a note", text: testBot + " 1.2.3.4:22 и 1.2.3.4:8443", ents: []es{mention},
+			raw: "1.2.3.4:22", kind: KindHostPort, note: two, api: "1.2.3.4"},
 		{name: "port out of range", text: testBot + " 1.2.3.4:70000", ents: []es{mention}},
 		{name: "port zero", text: testBot + " 1.2.3.4:0", ents: []es{mention}},
 
 		// Bare hosts.
 		{name: "domain with a trailing dot", text: testBot + " example.com.", ents: []es{mention},
-			raw: "example.com", kind: KindBareHost, api: "https://example.com"},
+			raw: "example.com", kind: KindBareHost, api: "example.com"},
 		{name: "domain in a sentence", text: testBot + " не открывается rutracker.org, проверь", ents: []es{mention},
-			raw: "rutracker.org", kind: KindBareHost, api: "https://rutracker.org"},
+			raw: "rutracker.org", kind: KindBareHost, api: "rutracker.org"},
 		{name: "domain with a path and no scheme", text: testBot + " rutracker.org/forum/index.php", ents: []es{mention},
 			raw: "rutracker.org/forum/index.php", kind: KindBareHost, api: "https://rutracker.org/forum/index.php"},
 		{name: "cyrillic domain", text: testBot + " госуслуги.рф не грузится", ents: []es{mention},
-			raw: "госуслуги.рф", kind: KindBareHost, api: "https://госуслуги.рф"},
+			raw: "госуслуги.рф", kind: KindBareHost, api: "xn--c1aapkosapc.xn--p1ai"},
 		{name: "bare public ip", text: testBot + " 8.8.8.8?", ents: []es{mention},
-			raw: "8.8.8.8", kind: KindBareHost, api: "8.8.8.8:443"},
+			raw: "8.8.8.8", kind: KindBareHost, api: "8.8.8.8"},
 		{name: "bare private ip", text: testBot + " 10.0.0.1", ents: []es{mention},
-			raw: "10.0.0.1", kind: KindBareHost, api: "10.0.0.1:443"},
+			raw: "10.0.0.1", kind: KindBareHost, api: "10.0.0.1"},
 		{name: "bare ipv6", text: testBot + " 2a00:1450:4010:c0e::64", ents: []es{mention},
-			raw: "2a00:1450:4010:c0e::64", kind: KindBareHost, api: "[2a00:1450:4010:c0e::64]:443"},
+			raw: "2a00:1450:4010:c0e::64", kind: KindBareHost, api: "2a00:1450:4010:c0e::64"},
+		{name: "bracketed bare ipv6", text: testBot + " [2a00:1450:4010:c0e::64]", ents: []es{mention},
+			raw: "[2a00:1450:4010:c0e::64]", kind: KindBareHost, api: "2a00:1450:4010:c0e::64"},
 		{name: "two bare ips separated by a comma", text: testBot + " 1.1.1.1,8.8.8.8", ents: []es{mention},
-			raw: "1.1.1.1", kind: KindBareHost, note: two, api: "1.1.1.1:443"},
+			raw: "1.1.1.1", kind: KindBareHost, note: two, api: "1.1.1.1"},
 		{name: "bot command with a domain", text: "/check" + testBot + " example.com",
-			ents: []es{{typ: "bot_command", sub: "/check" + testBot}}, raw: "example.com", kind: KindBareHost, api: "https://example.com"},
+			ents: []es{{typ: "bot_command", sub: "/check" + testBot}}, raw: "example.com", kind: KindBareHost, api: "example.com"},
 
 		// Nothing to check.
 		{name: "asks only", text: testBot + " проверь пожалуйста", ents: []es{mention}},
@@ -235,7 +240,7 @@ func TestExtract(t *testing.T) {
 		{name: "Hiddify.next is an app, not a site", text: testBot + " через Hiddify.next тоже", ents: []es{mention}},
 		{name: "ok.thanks is not a site", text: testBot + " ok.thanks", ents: []es{mention}},
 		{name: "subdomain under a ccTLD", text: testBot + " vpn.shadowq.cc лежит?", ents: []es{mention},
-			raw: "vpn.shadowq.cc", kind: KindBareHost, api: "https://vpn.shadowq.cc"},
+			raw: "vpn.shadowq.cc", kind: KindBareHost, api: "vpn.shadowq.cc"},
 		{name: "hy2 first: the checkable key wins, no note", text: testBot + "\n" + hy2Link + "\n" + vlessR, ents: []es{mention},
 			raw: vlessR, kind: KindShare, api: vlessR},
 		{name: "hy2 first and two checkable keys: note", text: testBot + "\n" + hy2Link + "\n" + vlessR + "\n" + trojanG,
@@ -247,9 +252,9 @@ func TestExtract(t *testing.T) {
 		{name: "key in a spoiler glued to a word", text: testBot + " " + vlessR + "thx",
 			ents: []es{mention, {typ: "spoiler", sub: vlessR}}, raw: vlessR, kind: KindShare, api: vlessR},
 		{name: "ip:port with a path is the port", text: testBot + " 1.2.3.4:8080/admin", ents: []es{mention},
-			raw: "1.2.3.4:8080", kind: KindHostPort, api: "1.2.3.4:8080"},
+			raw: "1.2.3.4:8080", kind: KindHostPort, api: "1.2.3.4"},
 		{name: "[v6]:port with a path is the port", text: testBot + " [2a00::1]:443/path", ents: []es{mention},
-			raw: "[2a00::1]:443", kind: KindHostPort, api: "[2a00::1]:443"},
+			raw: "[2a00::1]:443", kind: KindHostPort, api: "2a00::1"},
 		{name: "beef::dead is a word, not an address", text: testBot + " beef::dead", ents: []es{mention}},
 	}
 	if len(cases) < 30 {
@@ -275,6 +280,38 @@ func TestExtract(t *testing.T) {
 				t.Fatalf("APITarget = %q, want %q", a, c.api)
 			}
 		})
+	}
+}
+
+// TestHostChecks: a host without a scheme is ICMP, TCP 22/80/443 and TLS on
+// 443, plus the port the message gave when it is another one.
+func TestHostChecks(t *testing.T) {
+	base := func(h, hp string) []HostCheck {
+		return []HostCheck{{"ICMP", h}, {"22", hp + ":22"}, {"80", hp + ":80"}, {"443", hp + ":443"}, {"TLS", "tls://" + hp + ":443"}}
+	}
+	cases := []struct {
+		raw  string
+		kind TargetKind
+		want []HostCheck
+	}{
+		{"8.8.8.8", KindBareHost, base("8.8.8.8", "8.8.8.8")},
+		{"example.com", KindBareHost, base("example.com", "example.com")},
+		{"2a00:1450::64", KindBareHost, base("2a00:1450::64", "[2a00:1450::64]")},
+		{"[2a00:1450::64]", KindBareHost, base("2a00:1450::64", "[2a00:1450::64]")},
+		{"госуслуги.рф", KindBareHost, base("xn--c1aapkosapc.xn--p1ai", "xn--c1aapkosapc.xn--p1ai")},
+		{"1.2.3.4:22", KindHostPort, base("1.2.3.4", "1.2.3.4")},
+		{"1.2.3.4:0443", KindHostPort, base("1.2.3.4", "1.2.3.4")},
+		{"example.com:8443", KindHostPort, append(base("example.com", "example.com"), HostCheck{"8443", "example.com:8443"})},
+		{"[2a00::1]:8443", KindHostPort, append(base("2a00::1", "[2a00::1]"), HostCheck{"8443", "[2a00::1]:8443"})},
+		{"example.com/path", KindBareHost, nil},
+		{"https://example.com/", KindURL, nil},
+		{vlessR, KindShare, nil},
+	}
+	for _, c := range cases {
+		got := hostChecks(Target{Raw: c.raw, Kind: c.kind})
+		if !slices.Equal(got, c.want) {
+			t.Errorf("hostChecks(%q) =\n %v\nwant\n %v", c.raw, got, c.want)
+		}
 	}
 }
 
@@ -326,9 +363,12 @@ func TestDescribe(t *testing.T) {
 		{vlessR, "", "VLESS · Reality · TCP"},
 		{tmeProxy, "", "MTProxy"},
 		{"https://example.com/", "", "Сайт"},
-		{"example.com", "", "Сайт"},
-		{"1.2.3.4:443", "", "TCP-порт"},
-		{"8.8.8.8", "", "TCP-порт"},
+		{"example.com", "", "Хост"},
+		{"example.com/path", "", "Сайт"},
+		{"1.2.3.4:443", "", "Хост"},
+		{"8.8.8.8", "", "Хост"},
+		{"8.8.8.8", "ping", "Хост"},
+		{"example.com", "ping", "Хост"},
 		// The API knows better than a link it could not have parsed this way.
 		{"vless://broken", "xray", "VLESS"},
 		{"garbage", "xray", "VPN-ключ"},
@@ -391,8 +431,9 @@ func TestWhere(t *testing.T) {
 		{"http proxy form", "http://user:Pa55@203.0.113.7:3128", "", "203.0.113.7:3128", []string{"Pa55", "user"}},
 		{"host:port", "194.26.229.27:443", "", "194.26.229.27:443", nil},
 		{"ipv6 host:port", "[2a00:1450:4010:c0e::64]:443", "", "[2a00:1450:4010:c0e::64]:443", nil},
-		{"bare ip checks :443", "8.8.8.8", "", "8.8.8.8:443", nil},
-		{"bare ipv6", "2a00:1450::64", "", "[2a00:1450::64]:443", nil},
+		{"bare ip is the host", "8.8.8.8", "", "8.8.8.8", nil},
+		{"bare ipv6", "2a00:1450::64", "", "2a00:1450::64", nil},
+		{"bracketed bare ipv6", "[2a00:1450::64]", "", "2a00:1450::64", nil},
 		{"bare domain", "example.com", "", "example.com", nil},
 		{"bare domain with path", "rutracker.org/forum/index.php", "", "rutracker.org/forum/index.php", nil},
 		{"raw not understood: the API's display", "vless://" + uuidR, "VLESS · 1.2.3.4:443", "1.2.3.4:443", []string{uuidR}},

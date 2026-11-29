@@ -27,8 +27,9 @@ import (
 // a press answered within seconds, and the poll loop must not queue presses
 // behind a slow hub. Everything else runs in goroutines that Wait covers.
 //
-// Logs carry update ids, chat and thread ids, picker ids and outcome codes,
-// never the message text, the target, its labels or who wrote it.
+// Logs carry update ids, chat and thread ids (a private chat, whose id is
+// its user's, as "private"), picker ids and outcome codes, never the
+// message text, the target, its labels or who wrote it.
 
 type Config struct {
 	Chat     int64
@@ -37,13 +38,22 @@ type Config struct {
 	Username string         // the bot's own, from getMe; a leading "@" is dropped
 	BotID    int64          // the bot's user id, from getMe: text_mention and own cards
 	Zone     *time.Location // time zone of the result footer; nil keeps cardZone
+	// HostParallel: a host's checks run this many at a time (1 or 2; 0 is 2).
+	HostParallel int
 }
 
 const (
 	pickerTTL = 10 * time.Minute // a picker nobody presses expires
-	resultTTL = 30 * time.Minute // a result keeps its buttons this long
-	errorTTL  = 60 * time.Second // short error replies are deleted after this
+	resultTTL = 30 * time.Minute // a result keeps its buttons this long (private chats)
+	// groupTTL: in the group, a finished result and its request, and a
+	// help or error reply with the message it answers, are deleted after
+	// this. Timers are in memory: a restart leaves what was due.
+	groupTTL  = 60 * time.Second
+	errorTTL  = groupTTL
 	rightsTTL = 10 * time.Minute // the bot's own delete right, once asked, is trusted this long
+	memberTTL = 5 * time.Minute  // whether someone is in the group, once asked, is trusted this long
+	// maxMembers bounds the membership cache; expired answers go first.
+	maxMembers = 4096
 	// deleteTimeout bounds the delete of a message with a key, which goes
 	// out even while the process stops.
 	deleteTimeout = 15 * time.Second
@@ -57,16 +67,49 @@ const (
 	phaseDone                 // the result with «Ещё раз» / «Другие точки»
 )
 
+// place is where the bot answers: the group's topic, or someone's private
+// chat with the bot (chat id = their user id), where nothing is deleted.
+type place struct {
+	chat   int64
+	thread int
+	dm     bool
+}
+
+// logChat is a chat for the logs: a private chat's id is its user's id,
+// and the logs never say who wrote.
+func logChat(chat int64) any {
+	if chat > 0 {
+		return "private"
+	}
+	return chat
+}
+
 // session is one picker card and what became of it. Its fields are guarded by
-// Bot.mu; ref and ed never change, and ed has its own lock.
+// Bot.mu; ref, pl, request and ed never change, and ed has its own lock.
 type session struct {
 	p       *Picker
 	ref     Ref
+	pl      place
 	replyTo int // what short replies answer: the author's message, or the card when that was deleted
+	request int // the request message deleted with the result in the group; 0: none (gone already)
 	phase   phase
+	runs    int       // runs started: a later one cancels the deletion due after an earlier one
 	touched time.Time // the last press, or the end of the last run
 	result  Card      // the last result, kept to take its buttons off later
 	ed      *editor
+}
+
+// membership is a cached answer of getChatMember.
+type membership struct {
+	ok bool
+	at time.Time
+}
+
+// lookup is a getChatMember going; ok and err are set before done closes.
+type lookup struct {
+	done chan struct{}
+	ok   bool
+	err  error
 }
 
 type Bot struct {
@@ -76,9 +119,10 @@ type Bot struct {
 	clock func() time.Time
 
 	// Seams for tests: timers (auto-delete, paced edits), picker ids, logs.
-	after func(time.Duration, func())
-	newID func() string
-	log   *slog.Logger
+	after  func(time.Duration, func())
+	newID  func() string
+	newRef func() string // inline references
+	log    *slog.Logger
 	// onPanic, if set, hears every recovered panic (tests).
 	onPanic func(where string, r any)
 
@@ -89,10 +133,17 @@ type Bot struct {
 	noticing bool          // ... is being sent
 	rightsAt time.Time     // when the bot's delete right was last asked (zero: never)
 	rightsOK bool          // ... and the answer
+	members  map[int64]membership
+	locked   map[int64]time.Time  // non-members last told "🔒"
+	lookups  map[int64]*lookup    // membership lookups going, per person
+	refs     map[string]inlineRef // inline mode: what a posted reference stands for
+	refOrder []string             // ... oldest first
 
-	seq   atomic.Uint64  // orders the states of the cards (editor.push)
-	work  sync.WaitGroup // handlers and runs
-	tasks atomic.Int64   // handlers going (runs not counted)
+	seq      atomic.Uint64  // orders the states of the cards (editor.push)
+	work     sync.WaitGroup // handlers and runs
+	tasks    atomic.Int64   // handlers going (runs not counted)
+	retrying atomic.Int32   // host runs waiting out a Retry-After (tests move the clock)
+	hostPair int            // host checks at once (Config.HostParallel)
 }
 
 // New makes the bot. clock nil means time.Now.
@@ -107,9 +158,18 @@ func New(cfg Config, api *API, tg *TG, clock func() time.Time) *Bot {
 	b := &Bot{
 		cfg: cfg, api: api, tg: tg, clock: clock,
 		newID:    randomID,
+		newRef:   randomRef,
+		refs:     make(map[string]inlineRef),
 		log:      slog.Default(),
 		sessions: make(map[string]*session),
 		running:  make(map[int64]int),
+		members:  make(map[int64]membership),
+		locked:   make(map[int64]time.Time),
+		lookups:  make(map[int64]*lookup),
+		hostPair: cfg.HostParallel,
+	}
+	if b.hostPair != 1 {
+		b.hostPair = defaultHostPair
 	}
 	b.after = func(d time.Duration, f func()) {
 		time.AfterFunc(d, func() {
@@ -181,6 +241,9 @@ func (b *Bot) Handle(ctx context.Context, u Update) {
 	case u.Message != nil && b.wanted(u.Message):
 		m := u.Message
 		b.spawn(func() { b.onMessage(ctx, u.ID, m) })
+	case u.Inline != nil:
+		q := u.Inline
+		b.spawn(func() { b.onInline(ctx, u.ID, q) })
 	}
 }
 
@@ -188,14 +251,88 @@ func (b *Bot) inTopic(m *Message) bool {
 	return m != nil && m.Chat.ID == b.cfg.Chat && m.Thread == b.cfg.Thread
 }
 
-// wanted: a person's message in the topic that mentions the bot or replies
-// to one of the bot's own messages.
+// private: a message in someone's private chat with the bot, whose id is
+// that person's user id.
+func private(m *Message) bool {
+	return m != nil && m.From != nil && m.Chat.ID > 0 && m.Chat.ID == m.From.ID &&
+		(m.Chat.Type == "" || m.Chat.Type == "private")
+}
+
+// group is the topic the bot works in.
+func (b *Bot) group() place { return place{chat: b.cfg.Chat, thread: b.cfg.Thread} }
+
+// wanted: a person's message in their private chat with the bot, or one in
+// the topic that mentions the bot or replies to one of the bot's own
+// messages.
 func (b *Bot) wanted(m *Message) bool {
-	if !b.inTopic(m) || m.From == nil || m.From.IsBot {
+	if m == nil || m.From == nil || m.From.IsBot {
+		return false
+	}
+	if private(m) {
+		return true
+	}
+	if !b.inTopic(m) {
 		return false
 	}
 	text, ents := content(m)
-	return b.mentioned(text, ents) || b.repliesToBot(m)
+	return b.mentioned(text, ents) || b.repliesToBot(m) || viaSelf(b, m)
+}
+
+// viaSelf: the message was posted through the bot's inline mode.
+func viaSelf(b *Bot, m *Message) bool { return m.ViaBot != nil && b.isSelf(m.ViaBot) }
+
+// member reports whether uid may use the bot in a private chat: an admin of
+// the bot, or someone in the group now. Answers are cached for memberTTL;
+// an error is not, and is never a yes.
+func (b *Bot) member(ctx context.Context, uid int64) (bool, error) {
+	if b.cfg.Admins[uid] {
+		return true, nil
+	}
+	now := b.clock()
+	b.mu.Lock()
+	if a, ok := b.members[uid]; ok && now.Sub(a.at) < memberTTL {
+		b.mu.Unlock()
+		return a.ok, nil
+	}
+	// One lookup per person at a time: inline queries come per keystroke.
+	if c := b.lookups[uid]; c != nil {
+		b.mu.Unlock()
+		select {
+		case <-c.done:
+			return c.ok, c.err
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+	}
+	c := &lookup{done: make(chan struct{}), err: errors.New("checkbot: membership lookup failed")}
+	b.lookups[uid] = c
+	b.mu.Unlock()
+	// Whatever happens (a panic too), the waiting ones are let go.
+	defer close(c.done)
+	defer func() {
+		b.mu.Lock()
+		delete(b.lookups, uid)
+		b.mu.Unlock()
+	}()
+	ok, err := b.tg.Member(ctx, b.cfg.Chat, uid)
+	c.ok, c.err = ok, err
+	if err != nil {
+		return false, err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.members) >= maxMembers {
+		for id, a := range b.members {
+			if now.Sub(a.at) >= memberTTL {
+				delete(b.members, id)
+			}
+		}
+		if len(b.members) >= maxMembers {
+			clear(b.members) // a flood of strangers: asking again is cheap
+		}
+	}
+	b.members[uid] = membership{ok: ok, at: now}
+	return ok, nil
 }
 
 // repliesToBot: the message answers one of the bot's messages (a card), so it
@@ -265,46 +402,125 @@ func credentialed(t Target) bool {
 	return false
 }
 
-// onMessage: a mention in the topic, or a reply to the bot's message. The
-// target comes from the message, else from the one it replies to (not the
-// bot's own); then detect, the target's message deleted when
-// it carries a secret, the points, and the picker.
+// tellLocked reports whether uid, not in the group, should hear "🔒" now:
+// once per memberTTL, so writing on does not make the bot write back.
+func (b *Bot) tellLocked(uid int64) bool {
+	now := b.clock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if at, ok := b.locked[uid]; ok && now.Sub(at) < memberTTL {
+		return false
+	}
+	if len(b.locked) >= maxMembers {
+		for id, at := range b.locked {
+			if now.Sub(at) >= memberTTL {
+				delete(b.locked, id)
+			}
+		}
+		if len(b.locked) >= maxMembers {
+			clear(b.locked)
+		}
+	}
+	b.locked[uid] = now
+	return true
+}
+
+// onMessage: a mention in the topic, a reply to the bot's message, or any
+// message in a private chat (from a member of the group only). The target
+// comes from the message, else from the one it replies to (not the bot's
+// own); then detect, the target's message deleted when it carries a secret
+// (in the group), the points, and the picker.
 func (b *Bot) onMessage(ctx context.Context, upd int, m *Message) {
-	lg := b.log.With("update", upd, "chat", m.Chat.ID, "thread", m.Thread)
+	pl := b.group()
+	if private(m) {
+		pl = place{chat: m.Chat.ID, dm: true}
+	}
+	lg := b.log.With("update", upd, "chat", logChat(m.Chat.ID), "thread", m.Thread)
+	author := *m.From
+	// to is whom replies answer; in the group a reply goes after groupTTL
+	// with the message it answers (to.del).
+	to := addressee{pl: pl, msg: m.ID, who: &author, del: m.ID}
+	if pl.dm {
+		ok, err := b.member(ctx, author.ID)
+		if err != nil {
+			if ctx.Err() == nil {
+				lg.Warn("checkbot: membership not checked", "outcome", kindNames[ErrMemberUnknown], "err", err)
+				b.fail(ctx, lg, ErrMemberUnknown, 0, to)
+			}
+			return
+		}
+		if !ok {
+			if b.tellLocked(author.ID) {
+				b.fail(ctx, lg, ErrNotMember, 0, to)
+			} else {
+				lg.Debug("checkbot: not a member, told already", "outcome", kindNames[ErrNotMember])
+			}
+			return
+		}
+	}
 	text, ents := content(m)
 	src := m // the message with the target
-	t, ok := Extract(text, ents)
-	if !ok && m.ReplyTo != nil && !b.isSelf(m.ReplyTo.From) {
-		rt, re := content(m.ReplyTo)
-		if t, ok = Extract(rt, re); ok {
-			src = m.ReplyTo
+	var t Target
+	ok, inline := false, false
+	inRef, hasRef := b.refIn(m, text)
+	if hasRef {
+		// Posted from inline mode: the target was kept when the query was
+		// answered, and the key never appeared in the chat.
+		t, inline = b.takeRef(inRef, author.ID)
+		ok = inline
+	}
+	switch {
+	case inline:
+	case hasRef && viaSelf(b, m):
+		// Someone else's, unknown or expired. Typed text that only looks
+		// like an inline message is read as any other below.
+		lg.Info("checkbot: inline reference unknown", "outcome", "ref_unknown")
+		b.fail(ctx, lg, ErrNotUnderstood, 0, to)
+		return
+	case viaSelf(b, m):
+		// The inline hint or refusal, posted: the bot's own text. In the
+		// group it goes after a minute like any reply.
+		lg.Debug("inline message without a reference, ignored")
+		if !pl.dm {
+			b.after(groupTTL, func() { b.deleteLater("inline_echo", pl.chat, m.ID) })
+		}
+		return
+	default:
+		t, ok = Extract(text, ents)
+		if !ok && m.ReplyTo != nil && !b.isSelf(m.ReplyTo.From) {
+			rt, re := content(m.ReplyTo)
+			if t, ok = Extract(rt, re); ok {
+				src = m.ReplyTo
+			}
 		}
 	}
 	if !ok {
-		// A reply to a card without a target ("спасибо") is talk, not a
-		// request: the help card is for a mention only.
-		if !b.mentioned(text, ents) {
+		switch {
+		case pl.dm: // /start, a greeting, a sticker
+			b.reply(ctx, lg, pl, "help", HelpCardDM(), m.ID, false, 0)
+		case b.mentioned(text, ents):
+			b.reply(ctx, lg, pl, "help", HelpCard(), m.ID, true, m.ID)
+		default:
+			// A reply to a card without a target ("спасибо") is talk, not
+			// a request: the help card is for a mention only.
 			lg.Debug("reply to the bot without a target, ignored")
-			return
 		}
-		b.reply(ctx, lg, "help", HelpCard(), m.ID, false)
 		return
 	}
-	// hide deletes the target's message (once); replies then answer the
-	// mention, or nothing when the mention itself was deleted. A delete that
-	// fails leaves the key visible, and the cards say so.
-	author := *m.From
-	to := addressee{msg: m.ID, who: &author}
+	// hide deletes the target's message (once, in the group only); replies
+	// then answer the mention, or nothing when the mention itself was
+	// deleted. A delete that fails leaves the key visible, and the cards
+	// say so.
 	deleted, tried := false, false
 	hide := func() {
-		if tried {
+		if tried || pl.dm || inline {
 			return
 		}
 		tried = true
 		deleted = b.deleteSecret(ctx, lg, src)
 		to.undeleted = !deleted
 		if deleted && src == m {
-			to.msg = 0
+			to.msg, to.del = 0, 0
 		}
 	}
 	// Credentials are known from the target itself: they go before anything
@@ -347,7 +563,7 @@ func (b *Bot) onMessage(ctx context.Context, upd int, m *Message) {
 		Note: t.Note, At: b.clock(),
 	}
 	card, kb := PickerCard(p)
-	ref, err := b.tg.SendCard(ctx, b.cfg.Chat, b.cfg.Thread, card, kb, to.msg)
+	ref, err := b.tg.SendCard(ctx, pl.chat, pl.thread, card, kb, to.msg)
 	if err != nil {
 		lg.Warn("checkbot: picker not sent", "outcome", "send_failed", "err", err)
 		if deleted && ctx.Err() == nil {
@@ -356,7 +572,8 @@ func (b *Bot) onMessage(ctx context.Context, upd int, m *Message) {
 		}
 		return
 	}
-	s := &session{p: p, ref: ref, replyTo: to.msg, phase: phasePicking, touched: b.clock(), ed: newEditor(b, ref)}
+	s := &session{p: p, ref: ref, pl: pl, replyTo: to.msg, request: to.del, phase: phasePicking,
+		touched: b.clock(), ed: newEditor(b, ref)}
 	if s.replyTo == 0 {
 		s.replyTo = ref.ID
 	}
@@ -392,7 +609,8 @@ func (b *Bot) deleteSecret(ctx context.Context, lg *slog.Logger, m *Message) boo
 		b.noticing = b.noticing || show
 		b.mu.Unlock()
 		if show {
-			sent := b.reply(ctx, lg, kindNames[ErrNoDeleteRights], ErrorCard(ErrNoDeleteRights, 0, nil, false), m.ID, false)
+			// For the admins: it stays.
+			sent := b.reply(ctx, lg, b.group(), kindNames[ErrNoDeleteRights], ErrorCard(ErrNoDeleteRights, 0, nil, false), m.ID, false, 0)
 			b.mu.Lock()
 			b.noticing = false
 			b.noticed = b.noticed || sent
@@ -429,35 +647,60 @@ func (b *Bot) mayDelete(ctx context.Context, lg *slog.Logger) bool {
 	return ok
 }
 
-// addressee is whom a short reply answers: the message (0: none), its
-// author (nil: no one), and whether the author's key could not be deleted.
+// addressee is whom a short reply answers: where, the message (0: none),
+// its author (nil: no one), whether the author's key could not be deleted,
+// and the message deleted with the reply in the group (0: none; a request
+// whose picker is still there goes with its result instead).
 type addressee struct {
+	pl        place
 	msg       int
 	who       *User
 	undeleted bool
+	del       int
 }
 
-// reply posts a short card answering replyTo (0: none). A temporary one is
-// deleted after errorTTL. It reports whether the card went out.
-func (b *Bot) reply(ctx context.Context, lg *slog.Logger, outcome string, card Card, replyTo int, temporary bool) bool {
-	ref, err := b.tg.SendCard(ctx, b.cfg.Chat, b.cfg.Thread, card, nil, replyTo)
+// reply posts a short card in pl answering replyTo (0: none). In the group
+// a temporary one is deleted after groupTTL, and with it the message del
+// (0: none). It reports whether the card went out.
+func (b *Bot) reply(ctx context.Context, lg *slog.Logger, pl place, outcome string, card Card, replyTo int, temporary bool, del int) bool {
+	ref, err := b.tg.SendCard(ctx, pl.chat, pl.thread, card, nil, replyTo)
 	if err != nil {
 		lg.Warn("checkbot: reply not sent", "outcome", outcome, "err", err)
 		return false
 	}
 	lg.Info("checkbot: replied", "outcome", outcome)
-	if temporary {
-		b.after(errorTTL, func() {
-			if err := b.tg.Delete(context.Background(), ref.Chat, ref.ID); err != nil {
-				b.log.Warn("checkbot: error reply not deleted", "chat", ref.Chat, "msg", ref.ID, "err", err)
-			}
-		})
+	if temporary && !pl.dm {
+		b.after(groupTTL, func() { b.deleteLater("reply", ref.Chat, ref.ID, del) })
 	}
 	return true
 }
 
+// deleteLater deletes the bot's message and then the one it answered (0:
+// none), for the group's clean-up. A failure is a warning, without text; it
+// reports whether all of them went.
+func (b *Bot) deleteLater(what string, chat int64, ids ...int) bool {
+	all := true
+	for _, id := range ids {
+		if id == 0 {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), deleteTimeout)
+		err := b.tg.Delete(ctx, chat, id)
+		cancel()
+		if err != nil {
+			all = false
+			b.log.Warn("checkbot: message not deleted", "what", what, "chat", logChat(chat), "msg", id, "err", err)
+		}
+	}
+	return all
+}
+
 func (b *Bot) fail(ctx context.Context, lg *slog.Logger, kind ErrKind, n int, to addressee) {
-	b.reply(ctx, lg, kindNames[kind], ErrorCard(kind, n, to.who, to.undeleted), to.msg, true)
+	card := ErrorCard(kind, n, to.who, to.undeleted)
+	if to.pl.dm {
+		card = DMErrorCard(kind, n)
+	}
+	b.reply(ctx, lg, to.pl, kindNames[kind], card, to.msg, true, to.del)
 }
 
 // apiFailed answers a failed API call, unless the process is stopping.
@@ -522,6 +765,8 @@ var kindNames = map[ErrKind]string{
 	ErrNoPoints:       "no_points",
 	ErrBusy:           "busy",
 	ErrNoDeleteRights: "no_delete_rights_notice",
+	ErrNotMember:      "not_member",
+	ErrMemberUnknown:  "member_check_failed",
 }
 
 // ---- buttons ----
@@ -562,7 +807,9 @@ type press struct {
 
 // onPress answers a press at once and leaves the rest to a handler.
 func (b *Bot) onPress(ctx context.Context, upd int, cb *Callback) {
-	if !b.inTopic(cb.Message) {
+	// The presser's own private chat with the bot is theirs.
+	own := cb.Message != nil && cb.From.ID > 0 && cb.Message.Chat.ID == cb.From.ID
+	if !b.inTopic(cb.Message) && !own {
 		// One of the bot's buttons on a message out of reach (older than
 		// 48 hours, so Telegram sends it without its topic) still gets an
 		// answer, so no spinner stays; anything else is not ours.
@@ -574,7 +821,7 @@ func (b *Bot) onPress(ctx context.Context, upd int, cb *Callback) {
 		}
 		return
 	}
-	lg := b.log.With("update", upd, "chat", cb.Message.Chat.ID, "thread", cb.Message.Thread)
+	lg := b.log.With("update", upd, "chat", logChat(cb.Message.Chat.ID), "thread", cb.Message.Thread)
 	id, action, idx, ok := parseData(cb.Data)
 
 	var s *session
@@ -584,7 +831,7 @@ func (b *Bot) onPress(ctx context.Context, upd int, cb *Callback) {
 		defer b.mu.Unlock()
 		s = b.sessions[id]
 		switch {
-		case !ok || s == nil || s.ref.ID != cb.Message.ID:
+		case !ok || s == nil || s.ref.ID != cb.Message.ID || s.ref.Chat != cb.Message.Chat.ID:
 			pr = press{toast: toastStale, outcome: "stale"}
 		case cb.From.ID != s.p.Author.ID:
 			pr = press{toast: toastNotYours, outcome: "not_author"}
@@ -655,6 +902,7 @@ func (b *Bot) decide(s *session, action string, idx int) press {
 		}
 		b.running[uid]++
 		s.phase = phaseRunning
+		s.runs++
 		return press{outcome: "run", run: p.clone()}
 
 	case action == cbMore && s.phase == phaseDone:
@@ -693,7 +941,7 @@ func (b *Bot) reopen(ctx context.Context, lg *slog.Logger, s *session) {
 				s.phase = phaseDone
 				s.touched = b.clock()
 				author := s.p.Author
-				noPoints, to = true, addressee{msg: s.replyTo, who: &author}
+				noPoints, to = true, addressee{pl: s.pl, msg: s.replyTo, who: &author}
 				return
 			}
 			picked := map[string]bool{}
@@ -747,6 +995,7 @@ func (b *Bot) Sweep(now time.Time) {
 	func() {
 		b.mu.Lock()
 		defer b.mu.Unlock()
+		b.pruneRefs(now, maxRefs)
 		for id, s := range b.sessions {
 			switch {
 			case s.phase == phasePicking && now.Sub(s.touched) >= pickerTTL:
@@ -762,6 +1011,6 @@ func (b *Bot) Sweep(now time.Time) {
 	sort.Slice(out, func(i, j int) bool { return out[i].s.ref.ID < out[j].s.ref.ID })
 	for _, c := range out {
 		c.s.ed.push(c.seq, true, c.card, nil)
-		b.log.Info("checkbot: swept", "outcome", c.outcome, "picker", c.s.p.ID, "chat", c.s.ref.Chat)
+		b.log.Info("checkbot: swept", "outcome", c.outcome, "picker", c.s.p.ID, "chat", logChat(c.s.ref.Chat))
 	}
 }

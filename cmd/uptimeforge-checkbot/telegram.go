@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -97,7 +98,8 @@ type User struct {
 }
 
 type Chat struct {
-	ID int64 `json:"id"`
+	ID   int64  `json:"id"`
+	Type string `json:"type"` // "private", "group", "supergroup", "channel"
 }
 
 // Entity offsets and lengths are in UTF-16 code units; use EntityText.
@@ -119,7 +121,25 @@ type Message struct {
 	Entities        []Entity `json:"entities"`
 	CaptionEntities []Entity `json:"caption_entities"`
 	ReplyTo         *Message `json:"reply_to_message"`
+	ViaBot          *User    `json:"via_bot"` // posted through that bot's inline mode
 }
+
+// InlineQuery is what someone types after "@bot " in any chat.
+type InlineQuery struct {
+	ID    string `json:"id"`
+	From  User   `json:"from"`
+	Query string `json:"query"`
+}
+
+// InlineArticle is one result of an inline query; Text (HTML) is what
+// choosing it posts.
+type InlineArticle struct {
+	ID, Title, Description, Text string
+}
+
+// InlineButton is shown above the results; it opens the bot's private chat
+// with /start <Start>.
+type InlineButton struct{ Text, Start string }
 
 type Callback struct {
 	ID      string   `json:"id"`
@@ -129,9 +149,10 @@ type Callback struct {
 }
 
 type Update struct {
-	ID       int       `json:"update_id"`
-	Message  *Message  `json:"message"`
-	Callback *Callback `json:"callback_query"`
+	ID       int          `json:"update_id"`
+	Message  *Message     `json:"message"`
+	Callback *Callback    `json:"callback_query"`
+	Inline   *InlineQuery `json:"inline_query"`
 }
 
 type Button struct{ Text, Data string }
@@ -367,7 +388,7 @@ func (t *TG) Updates(ctx context.Context, offset int) ([]Update, error) {
 	err := t.call(ctx, "getUpdates", 0, map[string]any{
 		"offset":          offset,
 		"timeout":         int(longPoll / time.Second),
-		"allowed_updates": []string{"message", "callback_query"},
+		"allowed_updates": []string{"message", "callback_query", "inline_query"},
 	}, updatesTimeout, &ups)
 	return ups, err
 }
@@ -579,6 +600,36 @@ func (t *TG) CanDelete(ctx context.Context, chat, user int64) (bool, error) {
 	return m.Status == "creator" || (m.Status == "administrator" && m.CanDelete), nil
 }
 
+// memberGate is the flood gate of membership lookups: not a chat id (0 is
+// getMe's and getUpdates'), so a 429 on many lookups at once holds neither
+// the group's cards nor the poll.
+const memberGate = math.MinInt64
+
+// Member reports whether user is in chat now: its creator, an admin, a
+// member, or restricted but still a member. A user Telegram does not know
+// in the chat at all is not a member; any other failure is an error.
+func (t *TG) Member(ctx context.Context, chat, user int64) (bool, error) {
+	var m struct {
+		Status   string `json:"status"`
+		IsMember bool   `json:"is_member"`
+	}
+	err := t.call(ctx, "getChatMember", memberGate, map[string]any{"chat_id": chat, "user_id": user}, callTimeout, &m)
+	if te := asTG(err); te != nil && te.Code == http.StatusBadRequest &&
+		(te.has("user not found") || te.has("member not found") || te.has("participant_id_invalid")) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	switch m.Status {
+	case "creator", "administrator", "member":
+		return true, nil
+	case "restricted":
+		return m.IsMember, nil
+	}
+	return false, nil
+}
+
 // Answer answers a button press; a non-empty text shows as a toast. It goes
 // out once, under answerTimeout, outside the flood gate and without waiting
 // out a 429: the poll loop waits for it, and a late answer is no use.
@@ -592,6 +643,35 @@ func (t *TG) Answer(ctx context.Context, callbackID, text string) error {
 		return err
 	}
 	return t.callOnce(ctx, "answerCallbackQuery", body, answerTimeout, nil)
+}
+
+// AnswerInline answers an inline query: personal and not cached (each
+// answer carries its own reference), with an optional button. Like Answer
+// it goes out once, outside the flood gate: a late answer is no use.
+func (t *TG) AnswerInline(ctx context.Context, queryID string, arts []InlineArticle, button *InlineButton) error {
+	results := make([]map[string]any, 0, len(arts))
+	for _, a := range arts {
+		r := map[string]any{
+			"type": "article", "id": a.ID, "title": a.Title,
+			"input_message_content": map[string]any{
+				"message_text": a.Text, "parse_mode": "HTML",
+				"link_preview_options": map[string]any{"is_disabled": true},
+			},
+		}
+		if a.Description != "" {
+			r["description"] = a.Description
+		}
+		results = append(results, r)
+	}
+	p := map[string]any{"inline_query_id": queryID, "results": results, "cache_time": 0, "is_personal": true}
+	if button != nil {
+		p["button"] = map[string]any{"text": button.Text, "start_parameter": button.Start}
+	}
+	body, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	return t.callOnce(ctx, "answerInlineQuery", body, answerTimeout, nil)
 }
 
 // EntityText is the part of text an entity covers. Telegram counts offsets in

@@ -2,15 +2,53 @@
 
 ## По-русски
 
-Telegram-бот проверяет прокси, ключ или сайт с нескольких точек через API
+Telegram-бот проверяет прокси, ключ, сайт или хост с нескольких точек через API
 проверок хаба UptimeForge. Участник группы упоминает бота (`@бот`) в одном
 сообщении с ключом или ссылкой (или отвечает на такое сообщение), выбирает точки
-кнопками и получает таблицу результатов. Бот отвечает только в одной теме одной
-группы; всё остальное игнорирует. Сообщения с секретами (ссылки с ключами,
-секреты MTProxy) бот удаляет; если удалить не вышло (нет права, сообщение
-старше 48 часов), карточка предупреждает, что ключ остался виден.
+кнопками и получает таблицу результатов. В группе бот отвечает только в одной
+теме; всё остальное в группах игнорирует. Сообщения с секретами (ссылки с
+ключами, секреты MTProxy) бот удаляет; если удалить не вышло (нет права,
+сообщение старше 48 часов), карточка предупреждает, что ключ остался виден.
+
+В группе через минуту после готового результата бот удаляет карточку и
+сообщение-запрос; справка и ошибки тоже удаляются через минуту вместе с
+сообщением, на которое отвечали. Таймеры в памяти: после рестарта бота
+то, что не успело удалиться, остаётся.
+
+**Личка.** Участник группы (`getChatMember` в `TG_CHAT_ID`: создатель, админ,
+участник, ограниченный с `is_member`; ответ кэшируется на 5 минут; админы из
+`TG_ADMIN_IDS` — без проверки) может писать боту в личку: любое сообщение с
+ключом или ссылкой — запрос, без упоминания; `/start` и всё прочее — справка.
+В личке ничего не удаляется. Остальным бот отвечает «🔒 Бот доступен только
+участникам чата» (раз в 5 минут, не на каждое сообщение). Telegram, не
+знающий пользователя в группе («user not found»), — тоже «не участник».
+Перед каждой проверкой из лички участие проверяется снова (с тем же кэшем):
+вышедшему из группы карточка закрывается.
+
+**Хосты.** IP или домен без схемы (`1.2.3.4`, `example.com`, `1.2.3.4:8443`)
+проверяются как хост: ICMP, TCP 22/80/443, TLS-рукопожатие на 443 и порт из
+сообщения, если он другой. Это 5–6 прогонов на один запрос, по два за раз:
+поднимите токену хаба `per_hour` (по умолчанию 60 — это ~10 проверок хоста в
+час) и `concurrent` (≥ 2 на одновременную проверку хоста). Если в хабе
+`public_api.point_runs: 1`, поставьте `HOST_PARALLEL=1`: проверки пойдут по одной.
+
+**Inline-режим.** `@бот <ключ>` в любом чате: участник группы видит одну
+карточку «что будет проверено» (без ключа: только протокол и host:port, у
+сайта — хост и путь без логина и токенов). Выбор карточки отправляет короткое
+сообщение `🔎 @бот проверка VLESS · host:443 · #Ab12Cd34`; бот принимает его
+только в своей теме группы или в личке, берёт ключ из памяти (ссылка живёт
+10 минут и только для того, кто её получил; у каждого не больше 5 живых
+ссылок) и показывает выбор точек. Ключ в
+чат не попадает, удалять нечего. Не-участникам — пустой ответ с кнопкой
+«🔒 Только для участников чата». Telegram обрезает inline-запрос до 256
+символов: ключ, который упирается в этот предел (без `#имени` после него),
+бот не берёт и просит прислать его в личку.
 
 ### Настройка
+
+0. **Inline-режим** (по желанию): в BotFather `/setinline` → выберите бота →
+   плейсхолдер, например `ключ, прокси, сайт или IP`. `/setinlinefeedback`
+   не нужен.
 
 1. **BotFather**: `/newbot`, получите токен. Режим приватности
    (`/setprivacy`) можно оставить **включённым**: бот видит упоминания и ответы
@@ -62,20 +100,58 @@ docker compose up -d --build
 Переменные: `TG_BOT_TOKEN`/`TG_BOT_TOKEN_FILE`, `TG_CHAT_ID`, `TG_THREAD_ID`,
 `UF_API_URL`, `UF_API_TOKEN`/`UF_API_TOKEN_FILE`, `TG_ADMIN_IDS` (необязательно),
 `TZ_NAME` (по умолчанию `Europe/Moscow`), `HUB_LABEL` (имя точки хаба,
-по умолчанию `🏠 Хаб`), `LOG_LEVEL`; для compose —
+по умолчанию `🏠 Хаб`), `HOST_PARALLEL` (1 или 2, по умолчанию 2), `LOG_LEVEL`; для compose —
 `CHECKBOT_SECRETS`.
 
 ## English
 
-A Telegram bot that checks a proxy, key or site from several vantage points
-through the UptimeForge hub's checks API. A group member mentions the bot in a
-message carrying the target (or replies to one), picks points with buttons and
-gets a results table. The bot answers only in one topic of one group and
-ignores everything else. Messages carrying secrets (share links with keys,
+A Telegram bot that checks a proxy, key, site or host from several vantage
+points through the UptimeForge hub's checks API. A group member mentions the
+bot in a message carrying the target (or replies to one), picks points with
+buttons and gets a results table. In groups the bot answers only in one topic
+and ignores everything else. Messages carrying secrets (share links with keys,
 MTProxy secrets) are deleted; when that fails (no right, a message older than
 48 hours) the card warns that the key stayed visible.
 
+In the group, a minute after a result is final the bot deletes the card and
+the request; help and error replies go after a minute too, with the message
+they answered. The timers live in memory: a restart leaves what was due.
+
+**Private chats.** A member of the group (`getChatMember` in `TG_CHAT_ID`:
+creator, admin, member, or restricted with `is_member`; cached for 5 minutes;
+`TG_ADMIN_IDS` without the call) may write to the bot directly: any message
+with a target is a request, no mention needed; `/start` and anything else get
+the help card. Nothing is deleted there. Everyone else gets "🔒 Бот доступен
+только участникам чата" (once per 5 minutes, not on every message). A user
+Telegram does not know in the group ("user not found") is not a member
+either. Each check from a private chat asks again (same cache): someone who
+left the group gets the card closed.
+
+**Hosts.** An IP or a domain without a scheme (`1.2.3.4`, `example.com`,
+`1.2.3.4:8443`) is checked as a host: ICMP, TCP 22/80/443, a TLS handshake on
+443 and the message's port if it is another one. That is 5–6 runs per request,
+two at a time: raise the hub token's `per_hour` (60 by default, about ten host
+checks an hour) and `concurrent` (≥ 2 per host check at once). With the
+hub's `public_api.point_runs: 1`, set `HOST_PARALLEL=1`: the checks go one by one.
+
+**Inline mode.** `@bot <key>` in any chat: a group member sees one result
+saying what will be checked (never the key: the protocol and host:port, for a
+site its host and path without logins or tokens). Choosing it posts a short
+message `🔎 @bot проверка VLESS · host:443 · #Ab12Cd34`; the bot acts on it
+only in its topic or in the person's private chat, takes the key from memory
+(a reference lives 10 minutes and only for whoever got it; at most 5 live
+references per person) and shows the
+point picker. The key never reaches the chat, so there is nothing to delete.
+Non-members get no results and a "🔒 Только для участников чата" button.
+Telegram cuts inline queries at 256 characters: a key that runs into that
+limit (no `#remark` after it) is not
+taken, and the result asks to send it in a private chat instead.
+
 ### Setup
+
+0. **Inline mode** (optional): BotFather `/setinline` → pick the bot → a
+   placeholder such as `ключ, прокси, сайт или IP`. `/setinlinefeedback` is
+   not needed.
 
 1. **BotFather**: `/newbot` and keep the token. Privacy mode can stay **ON**:
    the bot sees mentions and replies to its own messages.
