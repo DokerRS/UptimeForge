@@ -172,6 +172,19 @@ func countingListener(t *testing.T) (addr string, hits *atomic.Int32) {
 	return ln.Addr().String(), hits
 }
 
+// waitHits waits for the listener's accept goroutine to count a connection.
+func waitHits(t *testing.T, hits *atomic.Int32) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for hits.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// settle gives a connection that was wrongly made time to be counted before
+// a test asserts there was none.
+func settle() { time.Sleep(200 * time.Millisecond) }
+
 // The hub's own probe enforces public runs as agents do: a name that
 // resolves to loopback by the time it is dialed (the API checked it with
 // another answer: DNS rebinding) is refused at dial.
@@ -181,10 +194,12 @@ func TestPublicRunOnHubRefusesPrivateDial(t *testing.T) {
 	_, port, _ := net.SplitHostPort(addr)
 	spec := checks.Spec{Type: "tcp", Timeout: checks.Duration(5 * time.Second), TCP: &checks.TCPParams{Address: "localhost:" + port}}
 	o := outcomeOf(streamAll(context.Background(), h, spec, []string{"hub-own"}, RunOptions{Public: true}), "hub-own")
+	settle()
 	if o.Result == nil || o.Result.Status != checks.Down || o.Result.Reason != "refused" || hits.Load() != 0 {
 		t.Fatalf("public run on the hub: %+v (%+v), %d connections", o, o.Result, hits.Load())
 	}
 	o = outcomeOf(streamAll(context.Background(), h, spec, []string{"hub-own"}, RunOptions{}), "hub-own")
+	waitHits(t, hits)
 	if o.Result == nil || o.Result.Status != checks.Up || hits.Load() == 0 {
 		t.Fatalf("admin run on the hub: %+v", o.Result)
 	}

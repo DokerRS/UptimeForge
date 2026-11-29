@@ -811,6 +811,7 @@ func TestPublicRebindingRefusedOnHub(t *testing.T) {
 	if resp.StatusCode != 200 || len(lines) != 3 || string(lines[1]["reason"]) != `"refused"` {
 		t.Fatalf("rebinding run: %d %v", resp.StatusCode, lines)
 	}
+	time.Sleep(200 * time.Millisecond)
 	if n := hits.Load(); n != 0 {
 		t.Fatalf("the hub connected %d times to loopback", n)
 	}

@@ -29,10 +29,12 @@ func TestPublicRunOnHubNoRedirect(t *testing.T) {
 	defer checks.TreatAsPublicForTest(netip.MustParseAddrPort(strings.TrimPrefix(outer.URL, "http://")))()
 	spec := checks.Spec{Type: "http", Timeout: checks.Duration(5 * time.Second), HTTP: &checks.HTTPParams{URL: outer.URL + "/"}}
 	o := outcomeOf(streamAll(context.Background(), h, spec, []string{"hub-own"}, RunOptions{Public: true}), "hub-own")
+	settle()
 	if o.Result == nil || hits.Load() != 0 {
 		t.Fatalf("public run followed the redirect: %+v, %d connections", o.Result, hits.Load())
 	}
 	streamAll(context.Background(), h, spec, []string{"hub-own"}, RunOptions{})
+	waitHits(t, hits)
 	if hits.Load() == 0 {
 		t.Fatal("the admin run did not follow the redirect")
 	}

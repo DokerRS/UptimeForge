@@ -26,6 +26,7 @@ func TestAgentRefusesRedirectToPrivateOnPublicRun(t *testing.T) {
 	defer checks.TreatAsPublicForTest(netip.MustParseAddrPort(strings.TrimPrefix(outer.URL, "http://")))()
 	a := runAgent(t)
 	res := publicRunOn(t, a, checks.Spec{ID: "p", Type: "http", HTTP: &checks.HTTPParams{URL: outer.URL + "/"}}, true)
+	settle()
 	if res.Status != checks.Down || res.Reason != "refused" || hits.Load() != 0 {
 		t.Fatalf("redirect to loopback: %+v, %d connections", res, hits.Load())
 	}

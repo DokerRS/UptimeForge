@@ -664,6 +664,19 @@ func runAgent(t *testing.T) *Agent {
 	return a
 }
 
+// waitHits waits for the listener's accept goroutine to count a connection.
+func waitHits(t *testing.T, hits *atomic.Int32) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for hits.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// settle gives a connection that was wrongly made time to be counted before
+// a test asserts there was none.
+func settle() { time.Sleep(200 * time.Millisecond) }
+
 // A public run (the Checks API) may not reach the network around the
 // checker: a name that resolves to loopback when dialed is refused, and
 // nothing connects.
@@ -675,6 +688,7 @@ func TestAgentRefusesPrivateDialOnPublicRun(t *testing.T) {
 	if res.Status != checks.Down || res.Reason != "refused" {
 		t.Fatalf("public run to loopback: %+v", res)
 	}
+	settle()
 	if n := hits.Load(); n != 0 {
 		t.Fatalf("the public run connected %d times", n)
 	}
@@ -686,6 +700,7 @@ func TestAgentPrivateDialOnAdminRun(t *testing.T) {
 	_, port, _ := net.SplitHostPort(addr)
 	a := runAgent(t)
 	res := publicRunOn(t, a, checks.Spec{ID: "p", Type: "tcp", TCP: &checks.TCPParams{Address: "localhost:" + port}}, false)
+	waitHits(t, hits)
 	if res.Status != checks.Up || hits.Load() == 0 {
 		t.Fatalf("admin run to loopback: %+v, %d connections", res, hits.Load())
 	}
