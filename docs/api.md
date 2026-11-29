@@ -89,7 +89,7 @@ Body (JSON, at most 16 KiB):
 {"target": "https://example.com/", "locations": "all"}
 ```
 
-- `target`: what to check. The hub works the type out from it: a share link (`vless://`, `vmess://`, `trojan://`, `ss://`), an `http(s)://` URL, a `tg://proxy` link (MTProxy) or `host:port` (TCP).
+- `target`: what to check. The hub works the type out from it: a share link (`vless://`, `vmess://`, `trojan://`, `ss://`), an `http(s)://` URL, a `tg://proxy` link (MTProxy), `host:port` (TCP connect), a bare host such as `1.2.3.4` or `example.com` (ICMP ping) or `tls://host[:port]` (a TLS handshake, port 443 by default, SNI = the host when it is a name). A handshake that completed is `up` even when the certificate does not verify: it answers whether TLS gets through, not whether the certificate is right. Such a line carries the detail `handshake completed, certificate not verified`: the certificate may be a middlebox's (a block page that intercepts TLS), not the server's. Ping, TCP and handshake runs time out after 5 seconds.
 - `locations`: `"all"` (the default when left out) for every online point the token sees that can run the check, or a list of location ids. Each id of a list must be a point the token sees; an unknown id, or a point that may not carry secrets when the check does, is `400`. Offline points named in a list are answered `offline`. When no point is left to run the check (none online, none allowed to carry its secrets), the answer is `400` with `no location can run this check now`.
 
 ```sh
@@ -155,7 +155,7 @@ The `target` string can only describe four kinds of check: HTTP(S), a VPN share 
 - **Hysteria** (`hy2://` and `hysteria2://` links, or a Hysteria transport): `400` with `target host could not be determined`. Hysteria keeps one QUIC client per server for the whole checker process, which a public run could share with the owner's checks.
 - **Subscriptions** are not a target type: a subscription URL is read as an ordinary `http(s)` URL and checked as a web page. Pass one config at a time.
 
-A target that is not understood at all (a link of another kind, a `tg://` link that is not MTProxy, text that is not `host:port`) is `400` with `target not understood: send a share link (vless://, vmess://, trojan://, ss://, hy2://), an http(s) URL, a tg://proxy link or host:port`; that message lists `hy2://` but a Hysteria link is refused as above.
+A target that is not understood at all (a link of another kind, a `tg://` link that is not MTProxy, text that is neither `host:port` nor a host) is `400` with `target not understood: send a share link (vless://, vmess://, trojan://, ss://, hy2://), an http(s) URL, a tg://proxy link, host:port, a host to ping or tls://host`; that message lists `hy2://` but a Hysteria link is refused as above.
 
 ## Secrets
 

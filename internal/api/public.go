@@ -47,7 +47,7 @@ var (
 	errNoAPIToken     = errors.New("an API token is required: Authorization: Bearer uf_…")
 	errTokenStore     = errors.New("tokens cannot be checked right now, try again later")
 	errPublicBody     = errors.New("send a JSON body (at most 16 KiB) with a target")
-	errPublicTarget   = errors.New("target not understood: send a share link (vless://, vmess://, trojan://, ss://, hy2://), an http(s) URL, a tg://proxy link or host:port")
+	errPublicTarget   = errors.New("target not understood: send a share link (vless://, vmess://, trojan://, ss://, hy2://), an http(s) URL, a tg://proxy link, host:port, a host to ping or tls://host")
 	errTokenNoSecrets = errors.New("this token may not run checks that carry secrets (VPN links, proxy secrets, logins)")
 	errLocationsArg   = errors.New(`locations must be "all" or a list of location ids`)
 	errNoLocation     = errors.New("no location can run this check now")
@@ -129,8 +129,42 @@ func publicSpec(target string) (checks.Spec, error) {
 	if spec, err = typedSpec(spec); err != nil {
 		return checks.Spec{}, errPublicTarget
 	}
+	switch spec.Type {
+	case "ping", "tcp", "tls":
+		spec.Timeout = checks.Duration(publicQuickTimeout)
+	}
 	return spec, nil
 }
+
+// publicQuickTimeout bounds a public ping, port or handshake: a filtered
+// port should not hold a run up.
+const publicQuickTimeout = 5 * time.Second
+
+// publicVerdict is how a public run reads a result. A handshake (tls) asks
+// whether TLS gets through, so one that completed is up whatever the
+// certificate says, with a fixed note when it did not verify (it may be a
+// middlebox's); a cut, a timeout or a server that does not speak TLS stays
+// down. A point that may not send ICMP says so in fixed words, not with its
+// deployment hint. Other results are as they came.
+func publicVerdict(spec *checks.Spec, r checks.Result) checks.Result {
+	if r.Status != checks.Down {
+		return r
+	}
+	switch {
+	case spec.Type == "tls" && r.Reason == "cert_expiring":
+		r.Status, r.Reason, r.Error = checks.Up, "", ""
+	case spec.Type == "tls" && r.Reason == "tls" && (strings.Contains(r.Error, "x509:") || strings.Contains(r.Error, "failed to verify certificate")):
+		r.Status, r.Reason, r.Error = checks.Up, "", errCertNotVerified
+	case spec.Type == "ping" && r.Reason == "unavailable":
+		r.Error = "this point cannot send ICMP"
+	}
+	return r
+}
+
+// errCertNotVerified notes a handshake that completed with a certificate
+// that did not verify: TLS got through, but the certificate may be a
+// middlebox's rather than the server's.
+const errCertNotVerified = "handshake completed, certificate not verified"
 
 // publicDisplay names a check without its secrets: the protocol and endpoint
 // of a VPN link or an MTProxy, the target of anything else with any login
@@ -350,6 +384,8 @@ func publicLineOf(id string, o hub.RunOutcome, spec *checks.Spec) publicLine {
 		}
 		return l
 	}
+	v := publicVerdict(spec, *res)
+	res = &v
 	if res.Status != "" {
 		l.Status = clipRunes(string(res.Status), 16)
 	}

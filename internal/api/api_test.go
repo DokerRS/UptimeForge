@@ -275,6 +275,16 @@ func TestSpecFor(t *testing.T) {
 		"https://example.com/health":              "http",
 		"vless://id@h.example:443?security=tls#x": "xray",
 		"1.2.3.4:443": "tcp",
+		// A bare host is a ping.
+		"1.2.3.4":         "ping",
+		"example.com":     "ping",
+		"sub.example.com": "ping",
+		"2a00::1":         "ping",
+		"[2a00::1]":       "ping",
+		// tls:// is a handshake.
+		"tls://example.com:443": "tls",
+		"tls://1.2.3.4":         "tls",
+		"tls://[2a00::1]:8443":  "tls",
 	}
 	for in, want := range cases {
 		s, err := SpecFor(in)
@@ -286,6 +296,83 @@ func TestSpecFor(t *testing.T) {
 				t.Errorf("%s: %v", in, err)
 			}
 		}
+	}
+	// Not hosts: refused, not pinged.
+	for _, in := range []string{"hello there", "localhost", "a..b", "-x.com", "example.com/path", "1.2.3.4 5.6.7.8", "tls://", "tls://example.com:0", "1.2.3.4]", "[example.com", "fe80::1%eth0"} {
+		if s, err := SpecFor(in); err == nil {
+			t.Errorf("%q: got %s, want an error", in, s.Type)
+		}
+	}
+	// The ping's host, the handshake's address and SNI.
+	if s, _ := SpecFor("[2a00::1]"); s.Params["host"] != "2a00::1" {
+		t.Errorf("ping host = %q", s.Params["host"])
+	}
+	// A Unicode name is pinged as its punycode; case and a final dot go.
+	for in, want := range map[string]string{"пример.рф": "xn--e1afmkfd.xn--p1ai", "Example.COM.": "example.com"} {
+		if s, err := SpecFor(in); err != nil || s.Type != "ping" || s.Params["host"] != want {
+			t.Errorf("%s: %s %q %v, want ping %s", in, s.Type, s.Params["host"], err, want)
+		}
+	}
+	s, _ := SpecFor("tls://example.com")
+	if s.TLS == nil || s.TLS.Address != "example.com:443" || s.TLS.ServerName != "example.com" || s.TLS.MinDays == nil || *s.TLS.MinDays != 0 {
+		t.Errorf("tls://example.com: %+v", s.TLS)
+	}
+	s, _ = SpecFor("tls://1.2.3.4:8443")
+	if s.TLS == nil || s.TLS.Address != "1.2.3.4:8443" || s.TLS.ServerName != "" {
+		t.Errorf("tls://1.2.3.4:8443: %+v", s.TLS)
+	}
+}
+
+// Public ping, tcp and handshake runs answer within 5 s.
+func TestPublicSpecTimeouts(t *testing.T) {
+	for _, in := range []string{"1.2.3.4", "example.com", "1.2.3.4:22", "tls://example.com"} {
+		s, err := publicSpec(in)
+		if err != nil || time.Duration(s.Timeout) != 5*time.Second {
+			t.Errorf("%s: timeout %v %v, want 5s", in, time.Duration(s.Timeout), err)
+		}
+	}
+	if s, _ := publicSpec("https://example.com"); time.Duration(s.Timeout) == 5*time.Second {
+		t.Errorf("a site keeps its own timeout")
+	}
+}
+
+// A handshake that completed counts as up, whatever the certificate: the
+// question is whether TLS gets through. A cut or a timeout stays down.
+func TestPublicHandshakeVerdict(t *testing.T) {
+	tlsSpec, _ := publicSpec("tls://1.2.3.4")
+	cases := []struct {
+		r    checks.Result
+		want checks.Status
+	}{
+		{checks.Result{Status: checks.Down, Reason: "tls", Error: "tls: failed to verify certificate: x509: certificate is valid for a.example, not 1.2.3.4"}, checks.Up},
+		{checks.Result{Status: checks.Down, Reason: "cert_expiring"}, checks.Up},
+		{checks.Result{Status: checks.Down, Reason: "timeout", Error: "context deadline exceeded"}, checks.Down},
+		{checks.Result{Status: checks.Down, Reason: "tls", Error: "tls: first record does not look like a TLS handshake"}, checks.Down},
+		// A certificate error at the deadline is a timeout: the handshake
+		// did not get through in time.
+		{checks.Result{Status: checks.Down, Reason: "timeout", Error: "tls: failed to verify certificate: x509: unknown authority"}, checks.Down},
+		{checks.Result{Status: checks.Up}, checks.Up},
+	}
+	for _, c := range cases {
+		if got := publicVerdict(&tlsSpec, c.r); got.Status != c.want {
+			t.Errorf("%q/%q: %s, want %s", c.r.Reason, c.r.Error, got.Status, c.want)
+		}
+	}
+	// The stream line reads the same verdict, with a fixed note instead of
+	// the certificate's text.
+	if l := publicLineOf("p_x", hub.RunOutcome{Result: &cases[0].r}, &tlsSpec); l.Status != "up" || l.Reason != "" || l.Detail != errCertNotVerified {
+		t.Errorf("stream line %+v, want up with the fixed note", l)
+	}
+	// Other checks are left as they are.
+	tcp, _ := publicSpec("1.2.3.4:443")
+	if got := publicVerdict(&tcp, cases[0].r); got.Status != checks.Down {
+		t.Errorf("a tcp result was changed")
+	}
+	// A point that may not ping says so without its deployment hint.
+	ping, _ := publicSpec("1.2.3.4")
+	r := checks.Result{Status: checks.Down, Reason: "unavailable", Error: "this probe may not send ICMP. Allow unprivileged ping with sysctl …"}
+	if got := publicVerdict(&ping, r); got.Status != checks.Down || got.Error != "this point cannot send ICMP" {
+		t.Errorf("ping unavailable: %+v", got)
 	}
 }
 

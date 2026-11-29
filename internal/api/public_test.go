@@ -479,6 +479,20 @@ func TestPublicDetect(t *testing.T) {
 		t.Fatalf("detect tcp: %d %+v (%s)", code, d, raw)
 	}
 
+	// A bare host is a ping, tls:// a handshake; neither carries secrets.
+	for target, want := range map[string][2]string{
+		"1.2.3.4":              {"ping", "1.2.3.4"},
+		"example.com":          {"ping", "example.com"},
+		"tls://example.com":    {"tls", "example.com:443"},
+		"tls://[2a00::1]:8443": {"tls", "[2a00::1]:8443"},
+	} {
+		d = detected{}
+		code, raw = pubJSON(t, w.srv.URL, tok, "POST", "/api/v1/public/detect", map[string]string{"target": target}, &d)
+		if code != 200 || d.Type != want[0] || d.Display != want[1] || d.Secret || len(d.Locations) == 0 {
+			t.Fatalf("detect %s: %d %+v (%s)", target, code, d, raw)
+		}
+	}
+
 	d = detected{}
 	code, raw = pubJSON(t, w.srv.URL, tok, "POST", "/api/v1/public/detect", map[string]string{"target": "https://user:hunter2pass@public.example/status"}, &d)
 	if code != 200 || d.Type != "http" || d.Display != "https://public.example/status" || !d.Secret || strings.Contains(raw, "hunter2") {
