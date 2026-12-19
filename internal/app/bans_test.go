@@ -20,6 +20,7 @@ type banFake struct {
 	plan  map[string][]string // probe -> states: open, blackhole, dpi, freeze, refused
 	calls int
 	sent  []notify.BanNotice
+	specs map[string]checks.Spec // probe -> the last spec it ran
 }
 
 func (f *banFake) set(probe string, states ...string) {
@@ -28,10 +29,16 @@ func (f *banFake) set(probe string, states ...string) {
 	f.plan[probe] = states
 }
 
-func (f *banFake) run(_ context.Context, _ checks.Spec, probes []string) []hub.RunOutcome {
+func (f *banFake) run(_ context.Context, spec checks.Spec, probes []string) []hub.RunOutcome {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
+	if f.specs == nil {
+		f.specs = map[string]checks.Spec{}
+	}
+	for _, p := range probes {
+		f.specs[p] = spec
+	}
 	var out []hub.RunOutcome
 	for _, p := range probes {
 		st := f.plan[p]
@@ -175,6 +182,61 @@ func TestBanControlAndNotifyMode(t *testing.T) {
 	a.runBan(ctx, BanSettings{}, tg)
 	if len(f.sent) != 1 || f.sent[0].To != bans.VerdictOpen {
 		t.Fatalf("recovery: %+v", f.sent)
+	}
+}
+
+// Only the hub measures, no point abroad confirms: an address the hub cannot
+// reach is banned, not down, also when the hub is listed as control too (it
+// cannot confirm its own result).
+func TestBanHubOnly(t *testing.T) {
+	a, f := banApp(t)
+	ctx := context.Background()
+	alone := addBan(t, a, bans.Target{Enabled: true, Probes: []string{"hub"}, Attempts: 1}, "203.0.113.20:54777")
+	both := addBan(t, a, bans.Target{Enabled: true, Probes: []string{"hub"}, Control: []string{"hub"}, Attempts: 1}, "203.0.113.21:54777")
+	f.set("hub", "blackhole")
+	for _, tg := range []bans.Target{alone, both} {
+		a.runBan(ctx, BanSettings{}, tg)
+		a.runBan(ctx, BanSettings{}, tg) // a changed verdict needs a second run
+		if v := banStatus(t, a, tg.ID); v != bans.VerdictBanned {
+			t.Errorf("%s: %s, want banned", tg.Key(), v)
+		}
+	}
+	sts, _ := a.Store.BanStatuses(ctx)
+	if p := sts[both.ID].Points; len(p) != 1 || p[0].Control {
+		t.Fatalf("the hub in both lists must measure: %+v", p)
+	}
+}
+
+// Light control points run their own check, not the measured one: a ping, or
+// a TCP connect to another port where an RST means the host is alive. The
+// measuring points keep the full check.
+func TestBanLightControl(t *testing.T) {
+	a, f := banApp(t)
+	ctx := context.Background()
+	tcp := addBan(t, a, bans.Target{Enabled: true, Probes: []string{"hub"}, Control: []string{"de"}, ControlMode: bans.ControlTCP, ControlPort: 443, Attempts: 1}, "203.0.113.30:54777")
+	f.set("hub", "blackhole")
+	f.set("de", "refused")
+	a.runBan(ctx, BanSettings{}, tcp)
+	a.runBan(ctx, BanSettings{}, tcp)
+	if v := banStatus(t, a, tcp.ID); v != bans.VerdictBanned {
+		t.Fatalf("hub blackholed, de got an RST on 443: %s, want banned", v)
+	}
+	if s := f.specs["de"]; s.Params["mode"] != checks.ReachConnect || s.Params["port"] != "443" {
+		t.Fatalf("control spec %+v", s)
+	}
+	if s := f.specs["hub"]; s.Params["mode"] != checks.ReachSSH || s.Params["port"] != "54777" {
+		t.Fatalf("measure spec %+v", s)
+	}
+
+	ping := addBan(t, a, bans.Target{Enabled: true, Probes: []string{"hub"}, Control: []string{"fi"}, ControlMode: bans.ControlPing, Attempts: 1}, "203.0.113.31:54777")
+	f.set("fi", "blackhole")
+	a.runBan(ctx, BanSettings{}, ping)
+	a.runBan(ctx, BanSettings{}, ping)
+	if v := banStatus(t, a, ping.ID); v != bans.VerdictDown {
+		t.Fatalf("no ping answer abroad either: %s, want down", v)
+	}
+	if s := f.specs["fi"]; s.Type != "ping" || s.Params["host"] != "203.0.113.31" {
+		t.Fatalf("ping spec %+v", s)
 	}
 }
 

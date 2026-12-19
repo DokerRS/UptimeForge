@@ -707,7 +707,8 @@ export type BanVerdict = 'open' | 'banned' | 'partial' | 'down' | 'unknown';
 export interface BanTarget {
   id?: number; address: string; port?: number; label?: string; note?: string; tags?: string[]; enabled: boolean;
   mode: BanMode; sni?: string; hello?: string; path?: string; min_bytes?: number; stall_ms?: number; host_key?: string; send?: string; timeout?: string;
-  probes?: string[]; control?: string[]; every?: string; at?: string; attempts?: number; gap?: string;
+  probes?: string[]; control?: string[]; control_mode?: 'same' | 'ping' | 'tcp'; control_port?: number;
+  every?: string; at?: string; attempts?: number; gap?: string;
   notify?: 'both' | 'unban' | 'ban' | 'none'; created_at?: string;
 }
 export interface BanPoint {

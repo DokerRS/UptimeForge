@@ -66,9 +66,39 @@ func TestVerdict(t *testing.T) {
 		{pts(Unknown, Unsupported), VerdictUnknown},
 		{pts(Freeze, Unknown), VerdictBanned},
 		{pts("c:" + Open), VerdictOpen},
+		{pts(Blackhole, "c:"+Refused), VerdictBanned}, // an RST abroad: the host is alive
+		{pts(Refused, "c:"+Refused), VerdictDown},     // the service is off, everywhere
+		{pts(Blackhole), VerdictBanned},               // no control at all: a ban
 	} {
 		if got := Verdict(c.pts); got != c.want {
 			t.Errorf("%v: %s, want %s", c.pts, got, c.want)
+		}
+	}
+}
+
+func TestControlSpec(t *testing.T) {
+	tg := Target{ID: 7, Address: "203.0.113.5", Port: 54777, Mode: "ssh", Enabled: true}
+	if err := tg.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	if s := tg.ControlSpec(); s.Type != "reach" || s.Params["mode"] != "ssh" || s.ID == tg.Spec().ID {
+		t.Fatalf("same: %+v", s)
+	}
+	tg.ControlMode = ControlTCP
+	if s := tg.ControlSpec(); s.Params["mode"] != "connect" || s.Params["port"] != "54777" {
+		t.Fatalf("tcp, default port: %+v", s)
+	}
+	tg.ControlPort = 443
+	if s := tg.ControlSpec(); s.Params["port"] != "443" {
+		t.Fatalf("tcp 443: %+v", s)
+	}
+	tg.ControlMode = ControlPing
+	if s := tg.ControlSpec(); s.Type != "ping" || s.Params["host"] != "203.0.113.5" || s.Params["port"] != "" {
+		t.Fatalf("ping: %+v", s)
+	}
+	for _, bad := range []Target{{Address: "a.b", ControlMode: "icmp"}, {Address: "a.b", ControlPort: 70000}} {
+		if bad.Normalize() == nil {
+			t.Errorf("accepted %+v", bad)
 		}
 	}
 }

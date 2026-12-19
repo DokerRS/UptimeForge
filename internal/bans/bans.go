@@ -69,8 +69,16 @@ type Target struct {
 
 	// Probes measure; Control are points abroad whose failure means the
 	// server is down. Empty Probes: every online server and checker.
+	// Control is optional: with none, a measuring point that cannot get
+	// through is a ban. A point in both lists measures.
 	Probes  []string `json:"probes,omitempty"`
 	Control []string `json:"control,omitempty"`
+	// ControlMode is what the control points do: "same" (default, the full
+	// check), "ping" (an ICMP echo) or "tcp" (a TCP connect to ControlPort,
+	// default Port; an RST counts as alive). A light one needs no firewall
+	// opening for them on the measured port: a ban takes the whole address.
+	ControlMode string `json:"control_mode,omitempty"`
+	ControlPort int    `json:"control_port,omitempty"`
 
 	// Schedule: Every (Go duration, default 24h), or At ("HH:MM", hub time)
 	// once a day.
@@ -145,6 +153,14 @@ func (t *Target) Normalize() error {
 	default:
 		return fmt.Errorf("notify must be both, unban, ban or none")
 	}
+	switch t.ControlMode {
+	case "", ControlSame, ControlPing, ControlTCP:
+	default:
+		return fmt.Errorf("control_mode must be same, ping or tcp")
+	}
+	if t.ControlPort < 0 || t.ControlPort > 65535 {
+		return fmt.Errorf("control_port must be 1…65535")
+	}
 	if t.HostKey != "" && !strings.HasPrefix(t.HostKey, "SHA256:") {
 		return fmt.Errorf("host_key must be a SHA256:… fingerprint")
 	}
@@ -173,6 +189,30 @@ func (t Target) Spec() checks.Spec {
 		timeout = d
 	}
 	return checks.Spec{ID: fmt.Sprintf("_ban%d", t.ID), Type: "reach", Params: p, Timeout: checks.Duration(timeout)}
+}
+
+// Control modes.
+const (
+	ControlSame = "same"
+	ControlPing = "ping"
+	ControlTCP  = "tcp"
+)
+
+// ControlSpec is what a control point runs.
+func (t Target) ControlSpec() checks.Spec {
+	s := t.Spec()
+	switch t.ControlMode {
+	case ControlPing:
+		s.Type, s.Params = "ping", map[string]string{"host": t.Address, "ping_count": "3"}
+	case ControlTCP:
+		port := t.ControlPort
+		if port == 0 {
+			port = t.Port
+		}
+		s.Params = map[string]string{"host": t.Address, "port": strconv.Itoa(port), "mode": checks.ReachConnect}
+	}
+	s.ID += "c"
+	return s
 }
 
 // GapD is the pause between attempts.
@@ -268,7 +308,9 @@ func Verdict(points []Point) string {
 			measure = append(measure, p)
 		}
 	}
-	if len(control) > 0 && !slices.ContainsFunc(control, func(p Point) bool { return p.State == Open }) {
+	// A control point that got an RST reached a live host: only the service
+	// on that port is off, and a ban drops, it does not answer.
+	if len(control) > 0 && !slices.ContainsFunc(control, func(p Point) bool { return p.State == Open || p.State == Refused }) {
 		return VerdictDown
 	}
 	if len(measure) == 0 {
