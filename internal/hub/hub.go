@@ -515,14 +515,24 @@ func cloneMutes(m map[string]time.Time) map[string]time.Time {
 }
 
 // heartbeat pings the dead man's switch while the evaluation loop is alive.
+// The settings are read every second, so a URL set or changed later is
+// pinged at once rather than after the old interval runs out.
 func (h *Hub) heartbeat(ctx context.Context) {
+	var last time.Time
+	var lastURL string
 	for {
 		h.mu.Lock()
 		url, every := h.cfg.Heartbeat.URL, h.cfg.Heartbeat.Interval.D()
 		healthy := time.Since(h.lastTick) < 3*tickEvery
 		h.mu.Unlock()
-		if url != "" && healthy {
-			if req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil); err != nil {
+		if every <= 0 {
+			every = time.Minute
+		}
+		if url != "" && (url != lastURL || time.Since(last) >= every) {
+			last, lastURL = time.Now(), url
+			if !healthy {
+				// skipped: the switch fires, as it should
+			} else if req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil); err != nil {
 				h.log.Warn("heartbeat url is invalid", "err", err)
 			} else if resp, err := h.httpc.Do(req); err != nil {
 				h.log.Warn("heartbeat failed", "err", err)
@@ -530,13 +540,10 @@ func (h *Hub) heartbeat(ctx context.Context) {
 				resp.Body.Close()
 			}
 		}
-		if every <= 0 {
-			every = time.Minute
-		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(every):
+		case <-time.After(time.Second):
 		}
 	}
 }
