@@ -173,9 +173,13 @@ const ReleasesURL = "https://github.com/wh3r3ar3you/uptimeforge/releases/downloa
 
 // composeFile runs the agent next to whatever else the server does: on the
 // host's network so the probe sees the world from there (it changes no routes
-// and listens on no ports), without privileges and with bounded resources.
-// The launcher keeps the updates it installs in the /state volume, the one
-// writable place, so they outlive the container.
+// and listens on no ports), with bounded resources and one privilege:
+// NET_ADMIN, for the hub's firewall (its own nftables table, only once it is
+// turned on for the server). Docker gives an added capability to root only,
+// so the agent runs as root with every other one dropped; DAC_OVERRIDE lets
+// it use the /state volume, owned by the image's unprivileged user. The
+// launcher keeps the updates it installs there, the one writable place, so
+// they outlive the container.
 func composeFile(hubURL, token string) string {
 	return fmt.Sprintf(`services:
   uptimeforge-agent:
@@ -185,7 +189,11 @@ func composeFile(hubURL, token string) string {
     network_mode: host
     read_only: true
     tmpfs: [/tmp]
+    # The firewall: nft needs NET_ADMIN, which Docker gives to root only.
+    # Drop these three lines (or set UF_NO_FIREWALL: "1") to refuse it.
+    user: "0:0"
     cap_drop: [ALL]
+    cap_add: [NET_ADMIN, DAC_OVERRIDE]
     security_opt: ["no-new-privileges:true"]
     mem_limit: 512m
     cpus: 1
@@ -236,7 +244,7 @@ func (s *Server) installCommands(hubURL, token string) *Install {
 		ComposeCmd: pingPrefix + "mkdir -p /opt/uptimeforge-agent && cd /opt/uptimeforge-agent && cat > compose.yml <<'EOF'\n" + compose + "EOF\ndocker compose up -d",
 		Script: fmt.Sprintf("curl -fsSL %s | sudo UF_HUB=%s UF_TOKEN=%s sh",
 			shellWord(hubURL+"/install.sh"), shellWord(hubURL), shellWord(token)),
-		Docker: pingPrefix + fmt.Sprintf("docker run -d --name uptimeforge-agent --restart unless-stopped --network host -v uptimeforge-agent-state:/state -e UF_HUB=%s -e UF_TOKEN=%s %s",
+		Docker: pingPrefix + fmt.Sprintf("docker run -d --name uptimeforge-agent --restart unless-stopped --network host --user 0:0 --cap-drop ALL --cap-add NET_ADMIN --cap-add DAC_OVERRIDE -v uptimeforge-agent-state:/state -e UF_HUB=%s -e UF_TOKEN=%s %s",
 			shellWord(hubURL), shellWord(token), agentImageFor(version.Version)),
 		Binary: fmt.Sprintf("uptimeforge-agent --hub %s --token %s", shellWord(hubURL), shellWord(token)),
 	}

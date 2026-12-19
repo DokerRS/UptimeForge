@@ -186,3 +186,33 @@ func TestFirewallProblemToldOnce(t *testing.T) {
 		t.Fatalf("told %v", got)
 	}
 }
+
+// A server's agent says before any firewall is turned on whether it could
+// keep one; a checker's machine is not ours and shows nothing.
+func TestFirewallReadyShown(t *testing.T) {
+	h, err := New(fwCfg(t, nil), quietLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go h.Run(ctx)
+	srv := httptest.NewServer(h.Handler())
+	defer srv.Close()
+	node, vol := &nftLog{}, &nftLog{}
+	go agent.New(ctx, agent.Config{HubURL: srv.URL, Token: "token-node-0123456789", MetricsInterval: -1, Nft: node.run}, quietLog()).Run(ctx)
+	go agent.New(ctx, agent.Config{HubURL: srv.URL, Token: "token-vol-00123456789", MetricsInterval: -1, Nft: vol.run}, quietLog()).Run(ctx)
+	if !eventually(10*time.Second, func() bool { return probeStatus(h, "node").Online && probeStatus(h, "vol").Online }) {
+		t.Fatal("agents never connected")
+	}
+	f := probeStatus(h, "node").Firewall
+	if f == nil || f.Ready != "ok" || f.Enabled {
+		t.Fatalf("readiness not shown: %+v", f)
+	}
+	if s, _ := node.last(); s != "" {
+		t.Fatalf("readiness applied rules:\n%s", s)
+	}
+	if probeStatus(h, "vol").Firewall != nil {
+		t.Fatal("a checker shows a firewall state")
+	}
+}

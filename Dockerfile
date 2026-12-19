@@ -76,6 +76,9 @@ HEALTHCHECK --interval=30s --timeout=5s CMD wget -qO- "http://127.0.0.1:${UF_LIS
 ENTRYPOINT ["uptimeforge-hub"]
 
 FROM base AS agent
+# nft for the hub's firewall (the agent's own table, once turned on; the
+# container needs NET_ADMIN for it, see the install compose file).
+RUN apk add --no-cache nftables
 COPY --from=build /out/uptimeforge-agent /usr/local/bin/
 # The token obtained with an invite code and the updates the launcher installs
 # (bin/) live in a volume mounted here: a new named volume takes the owner of

@@ -632,6 +632,8 @@ func TestInstallComposeFile(t *testing.T) {
 			ReadOnly    bool              `yaml:"read_only"`
 			MemLimit    string            `yaml:"mem_limit"`
 			CapDrop     []string          `yaml:"cap_drop"`
+			CapAdd      []string          `yaml:"cap_add"`
+			User        string            `yaml:"user"`
 			Environment map[string]string `yaml:"environment"`
 		} `yaml:"services"`
 	}
@@ -645,9 +647,15 @@ func TestInstallComposeFile(t *testing.T) {
 	if a.Environment["UF_HUB"] != "https://hub.example.com" || a.Environment["UF_TOKEN"] != "tok-en_123" {
 		t.Fatalf("environment: %+v", a.Environment)
 	}
-	// It runs next to production services: no privileges, bounded resources.
-	if !a.ReadOnly || a.MemLimit == "" || len(a.CapDrop) != 1 || a.CapDrop[0] != "ALL" {
+	// It runs next to production services: bounded resources, every
+	// capability dropped but NET_ADMIN for the firewall (Docker gives an added
+	// one to root only) and DAC_OVERRIDE for the image user's /state.
+	if !a.ReadOnly || a.MemLimit == "" || len(a.CapDrop) != 1 || a.CapDrop[0] != "ALL" ||
+		!slices.Equal(a.CapAdd, []string{"NET_ADMIN", "DAC_OVERRIDE"}) || a.User != "0:0" {
 		t.Fatalf("hardening: %+v", a)
+	}
+	if !strings.Contains(in.Docker, "--cap-drop ALL --cap-add NET_ADMIN --cap-add DAC_OVERRIDE") || !strings.Contains(in.Docker, "--user 0:0") {
+		t.Fatalf("docker one-liner without the firewall's capability: %s", in.Docker)
 	}
 	// One paste sets it up: the command must carry the same file and start it.
 	if !strings.Contains(in.ComposeCmd, in.Compose) || !strings.Contains(in.ComposeCmd, "docker compose up -d") {
@@ -1044,7 +1052,7 @@ func TestInstallScriptUsesLauncher(t *testing.T) {
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 	script := w.Body.String()
-	for _, want := range []string{"ExecStart=/usr/local/bin/uptimeforge-agent launch", "UF_STATE_DIR", "StateDirectory=uptimeforge-agent"} {
+	for _, want := range []string{"ExecStart=/usr/local/bin/uptimeforge-agent launch", "UF_STATE_DIR", "StateDirectory=uptimeforge-agent", "AmbientCapabilities=CAP_NET_ADMIN"} {
 		if !strings.Contains(script, want) {
 			t.Errorf("script lacks %q", want)
 		}

@@ -125,6 +125,9 @@ Wants=network-online.target
 EnvironmentFile=/etc/uptimeforge/agent.env
 ExecStart=/usr/local/bin/uptimeforge-agent launch
 User=uptimeforge
+# The hub's firewall: nft in the agent's own table, once it is turned on.
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
 Restart=always
 RestartSec=5
 NoNewPrivileges=true
@@ -139,6 +142,7 @@ UNIT
   systemctl daemon-reload
   systemctl enable uptimeforge-agent >/dev/null
   systemctl restart uptimeforge-agent
+  command -v nft >/dev/null 2>&1 || echo "the hub's firewall needs nftables here (apt-get install nftables)" >&2
   echo "uptimeforge-agent is running: journalctl -u uptimeforge-agent -f"
   exit 0
 fi

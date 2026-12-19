@@ -367,9 +367,12 @@ func (h *Hub) Snapshot() Status {
 			e := *p.exit
 			ps.Exit, ps.WrongExit = &e, p.wrongExit
 		}
-		if p.cfg.Firewall != nil || p.fwStatus != nil {
+		if p.cfg.Firewall != nil || p.fwStatus != nil || (p.conn != nil && p.hello.Firewall != "" && !p.cfg.Virtual() && !p.cfg.Checker()) {
 			fv := &FirewallView{Enabled: p.cfg.Firewall != nil && p.cfg.Firewall.Enabled, Want: p.fwSent, At: p.fwAt,
 				Unsupported: p.conn != nil && !slices.Contains(p.hello.Caps, proto.CapFirewall)}
+			if p.conn != nil {
+				fv.Ready = p.hello.Firewall
+			}
 			if p.fwStatus != nil {
 				st := *p.fwStatus
 				fv.Status = &st

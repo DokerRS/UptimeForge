@@ -32,7 +32,7 @@ const L = {
     // servers
     s_title: 'Серверы', s_empty: 'Серверов с агентом нет', s_hint: 'Только наши серверы с агентом. Чекеры волонтёров и прокси-точки фаервол не получают.',
     s_name: 'Сервер', s_state: 'Состояние', s_cats: 'Категории', s_hits: 'Попадания', s_at: 'Отчёт',
-    st_off: 'выключен', st_wait: 'ждём агента', st_ok: 'применён', st_err: 'ошибка', st_rev: 'откатился', st_old: 'старая версия', st_offline: 'офлайн', st_nonft: 'нет nft', st_unsup: 'агент старый, обновите',
+    st_off: 'выключен', st_ready: 'готов, выключен', st_ready_th: 'готов, выключен (ядро < 5.16)', st_ready_th_tip: 'Ядро без @ih: сигнатуры ищутся от заголовка TCP/UDP, TCP — только для заголовков 20 и 32 байта', st_noperm: 'нет прав (NET_ADMIN)', st_refused: 'отказ (UF_NO_FIREWALL)', st_wait: 'ждём агента', st_ok: 'применён', st_err: 'ошибка', st_rev: 'откатился', st_old: 'старая версия', st_offline: 'офлайн', st_nonft: 'нет nft', st_unsup: 'агент старый, обновите',
     all_cats: 'все включённые', on: 'Включить', off: 'Выключить', selected: 'Выбрано: {0}', cats_set: 'Категории…',
     hits_drop: 'срезано {0} пак. ({1})', hits_log: 'посчитано {0} пак. ({1})',
     managed: 'из YAML', saved: 'Сохранено',
@@ -70,7 +70,7 @@ const L = {
     up_taken: '{0}: took {1}', up_err: '{0}: {1}', up_none: 'Nothing to update',
     s_title: 'Servers', s_empty: 'No servers with an agent', s_hint: 'Only our servers with an agent. Volunteer checkers and proxy probes never get the firewall.',
     s_name: 'Server', s_state: 'State', s_cats: 'Categories', s_hits: 'Hits', s_at: 'Report',
-    st_off: 'off', st_wait: 'waiting for the agent', st_ok: 'applied', st_err: 'error', st_rev: 'rolled back', st_old: 'old version', st_offline: 'offline', st_nonft: 'no nft', st_unsup: 'old agent, update it',
+    st_off: 'off', st_ready: 'ready, off', st_ready_th: 'ready, off (kernel < 5.16)', st_ready_th_tip: 'No @ih in this kernel: signatures are found from the TCP/UDP header, TCP only for 20- and 32-byte headers', st_noperm: 'no permission (NET_ADMIN)', st_refused: 'refused (UF_NO_FIREWALL)', st_wait: 'waiting for the agent', st_ok: 'applied', st_err: 'error', st_rev: 'rolled back', st_old: 'old version', st_offline: 'offline', st_nonft: 'no nft', st_unsup: 'old agent, update it',
     all_cats: 'every enabled', on: 'Turn on', off: 'Turn off', selected: 'Selected: {0}', cats_set: 'Categories…',
     hits_drop: 'dropped {0} pkts ({1})', hits_log: 'counted {0} pkts ({1})',
     managed: 'from YAML', saved: 'Saved',
@@ -354,10 +354,18 @@ function ServerRow({ s, admin, t, lang, cats, sel, onSel, onToggle, onCats }: {
   const on = !!s.config?.enabled;
   const st = s.state?.status;
   let state: { label: string; color: string; tip?: string };
+  const ready = s.state?.ready;
   if (on && s.state?.unsupported) state = { label: t('st_unsup'), color: 'yellow' };
+  else if (ready === 'no nft') state = { label: t('st_nonft'), color: on ? 'orange' : 'gray' };
+  else if (ready === 'no permission') state = { label: t('st_noperm'), color: on ? 'orange' : 'gray' };
+  else if (ready === 'refused') state = { label: t('st_refused'), color: 'gray' };
+  else if (ready?.startsWith('error')) state = { label: t('st_err'), color: on ? 'orange' : 'gray', tip: ready };
   else if (st?.reverted) state = { label: t('st_rev'), color: 'red', tip: st.reverted };
   else if (st?.error) state = { label: /nft/.test(st.error) && /not found|no such|executable/.test(st.error) ? t('st_nonft') : t('st_err'), color: 'orange', tip: st.error };
-  else if (!on) state = st?.applied ? { label: t('st_old'), color: 'yellow' } : { label: t('st_off'), color: 'gray' };
+  else if (!on && st?.applied) state = { label: t('st_old'), color: 'yellow' };
+  else if (!on && ready === 'ok') state = { label: t('st_ready'), color: 'teal' };
+  else if (!on && ready === 'ok-th') state = { label: t('st_ready_th'), color: 'teal', tip: t('st_ready_th_tip') };
+  else if (!on) state = { label: t('st_off'), color: 'gray' };
   else if (!s.online) state = { label: t('st_offline'), color: 'gray' };
   else if (st?.applied && st.version === s.state?.want) state = { label: t('st_ok'), color: 'green' };
   else if (st?.applied) state = { label: t('st_old'), color: 'yellow' };
