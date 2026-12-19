@@ -64,6 +64,62 @@ type firewall struct {
 
 	cur    proto.Firewall // in force (Enabled false: no table)
 	status proto.FirewallStatus
+	// probed: th is known; th: the kernel takes no inner-header payload
+	// (@ih, Linux 5.16+), so signatures are found from the transport header.
+	probed, th bool
+}
+
+// innerProbe is checked (nft -c, nothing is created) to learn whether the
+// kernel takes inner-header payload matches.
+const innerProbe = "table inet uf_probe {\n\tchain c {\n\t\tmeta l4proto udp @ih,0,8 0x13 drop\n\t}\n}\n"
+
+// Readiness values of proto.Hello.Firewall.
+const (
+	FwReady   = "ok"            // nft works here
+	FwReadyTH = "ok-th"         // nft works, signatures by the transport header (kernel < 5.16)
+	FwNoNft   = "no nft"        // no nft binary
+	FwNoPerm  = "no permission" // nft runs without CAP_NET_ADMIN
+	FwRefused = "refused"       // UF_NO_FIREWALL
+)
+
+// probe learns, once, whether signatures may use @ih. Under f.mu.
+func (f *firewall) probe(ctx context.Context) {
+	if f.probed {
+		return
+	}
+	_, err := f.nft(ctx, innerProbe, "-c", "-f", "-")
+	if errors.Is(err, errNoNft) {
+		return // nothing to learn; asked again once nft is there
+	}
+	f.probed, f.th = true, err != nil
+}
+
+// readiness says whether a firewall can be kept on this machine, without
+// changing anything: nft present, allowed to talk to the kernel, @ih or not.
+func (f *firewall) readiness(ctx context.Context) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.refuse {
+		return FwRefused
+	}
+	if _, err := f.nft(ctx, "", "list", "tables"); err != nil {
+		switch {
+		case errors.Is(err, errNoNft):
+			return FwNoNft
+		case strings.Contains(err.Error(), "not permitted"):
+			return FwNoPerm
+		}
+		msg := err.Error()
+		if len(msg) > 120 {
+			msg = msg[:120]
+		}
+		return "error: " + msg
+	}
+	f.probe(ctx)
+	if f.th {
+		return FwReadyTH
+	}
+	return FwReady
 }
 
 // apply puts fw in force: checked first (nft -c), then swapped in in one
@@ -98,7 +154,8 @@ func (f *firewall) apply(ctx context.Context, fw proto.Firewall) {
 			allow = append(allow, ip.String())
 		}
 	}
-	script, err := nftScript(fw, allow)
+	f.probe(ctx)
+	script, err := nftScript(fw, allow, f.th)
 	if err == nil {
 		_, err = f.nft(ctx, script, "-c", "-f", "-")
 	}
@@ -190,25 +247,58 @@ func (f *firewall) tick(ctx context.Context) {
 	}
 }
 
+// signature is fixed bytes at a bit offset into the transport payload.
+type signature struct {
+	l4        string // tcp or udp
+	off, bits int
+	hex       string
+}
+
 // signatures are the payload matches behind FirewallSet.Match: fixed bytes
 // at the start of the transport payload, so only plaintext protocol is
 // seen (BitTorrent's MSE encryption is not, but its DHT and trackers,
 // which find the peers, are).
-var signatures = map[string][]string{
+var signatures = map[string][]signature{
 	"bittorrent": {
-		"meta l4proto tcp @ih,0,128 0x13426974546f7272656e742070726f74",   // \x13BitTorrent prot(ocol): the peer handshake
-		"meta l4proto udp @ih,160,128 0x13426974546f7272656e742070726f74", // the same inside uTP, after its 20-byte header
-		"meta l4proto udp @ih,0,96 0x64313a6164323a696432303a",            // d1:ad2:id20: a DHT query
-		"meta l4proto udp @ih,0,96 0x64313a7264323a696432303a",            // d1:rd2:id20: a DHT reply
-		"meta l4proto udp @ih,0,96 0x000004172710198000000000",            // UDP tracker connect (magic, action 0)
-		"meta l4proto tcp @ih,0,104 0x474554202f616e6e6f756e6365",         // GET /announce
-		"meta l4proto tcp @ih,0,88 0x474554202f736372617065",              // GET /scrape
+		{"tcp", 0, 128, "0x13426974546f7272656e742070726f74"},   // \x13BitTorrent prot(ocol): the peer handshake
+		{"udp", 160, 128, "0x13426974546f7272656e742070726f74"}, // the same inside uTP, after its 20-byte header
+		{"udp", 0, 96, "0x64313a6164323a696432303a"},            // d1:ad2:id20: a DHT query
+		{"udp", 0, 96, "0x64313a7264323a696432303a"},            // d1:rd2:id20: a DHT reply
+		{"udp", 0, 96, "0x000004172710198000000000"},            // UDP tracker connect (magic, action 0)
+		{"tcp", 0, 104, "0x474554202f616e6e6f756e6365"},         // GET /announce
+		{"tcp", 0, 88, "0x474554202f736372617065"},              // GET /scrape
 	},
 }
 
+// thLengths are the TCP header lengths (in 32-bit words) a kernel without
+// @ih is matched at: 20 bytes (no options, Windows) and 32 (timestamps,
+// Linux, macOS). Another length (SACK blocks in the first data) is missed.
+var thLengths = []int{5, 8}
+
+// sigRules are the nft matches of signatures name. With th the payload is
+// found from the transport header: UDP's is 8 bytes, TCP's is read for
+// each of thLengths.
+func sigRules(name string, th bool) []string {
+	var out []string
+	for _, s := range signatures[name] {
+		switch {
+		case !th:
+			out = append(out, fmt.Sprintf("meta l4proto %s @ih,%d,%d %s", s.l4, s.off, s.bits, s.hex))
+		case s.l4 == "udp":
+			out = append(out, fmt.Sprintf("meta l4proto udp @th,%d,%d %s", 64+s.off, s.bits, s.hex))
+		default:
+			for _, doff := range thLengths {
+				out = append(out, fmt.Sprintf("tcp doff %d @th,%d,%d %s", doff, doff*32+s.off, s.bits, s.hex))
+			}
+		}
+	}
+	return out
+}
+
 // nftScript is the transaction that replaces the table: every address is
-// checked again here, the hub is not trusted to have sent clean ones.
-func nftScript(fw proto.Firewall, allow []string) (string, error) {
+// checked again here, the hub is not trusted to have sent clean ones. th:
+// signatures by the transport header (a kernel without @ih).
+func nftScript(fw proto.Firewall, allow []string, th bool) (string, error) {
 	var b strings.Builder
 	t := FirewallTable
 	fmt.Fprintf(&b, "add table inet %s\ndelete table inet %s\ntable inet %s {\n", t, t, t)
@@ -303,7 +393,7 @@ func nftScript(fw proto.Firewall, allow []string) (string, error) {
 	sigs := func(in bool, o string) {
 		for _, s := range fw.Sets {
 			if s.Match != "" && (in && s.In() || !in && s.Out()) {
-				for _, r := range signatures[s.Match] {
+				for _, r := range sigRules(s.Match, th) {
 					fmt.Fprintf(&b, "\t\t%s %s\n", r, verdict(s, o))
 				}
 			}

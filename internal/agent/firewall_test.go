@@ -18,7 +18,7 @@ func TestNftScript(t *testing.T) {
 			{Name: "abuse", Action: "drop", V4: []string{"203.0.113.0/24", "198.51.100.7"}, V6: []string{"2001:db8::/32"}},
 			{Name: "gov", Action: "log", V4: []string{"192.0.2.1/24"}},
 		}}
-	s, err := nftScript(fw, []string{"10.2.0.7", "2001:db8::1"})
+	s, err := nftScript(fw, []string{"10.2.0.7", "2001:db8::1"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +50,7 @@ func TestNftScript(t *testing.T) {
 		{Enabled: true, Sets: []proto.FirewallSet{{Name: "a", Action: "drop", V4: []string{"1.2.3.4 } ; flush ruleset"}}}},
 		{Enabled: true, LogOnlyPorts: []int{0}},
 	} {
-		if _, err := nftScript(bad, nil); err == nil {
+		if _, err := nftScript(bad, nil, false); err == nil {
 			t.Errorf("accepted %+v", bad)
 		}
 	}
@@ -74,6 +74,10 @@ type fakeNft struct {
 	calls   []string
 	failChk bool
 	table   bool
+	noNft   bool // no binary
+	noPerm  bool // no CAP_NET_ADMIN
+	noInner bool // a kernel without @ih
+	last    string
 }
 
 func (f *fakeNft) run(_ context.Context, script string, args ...string) (string, error) {
@@ -81,6 +85,17 @@ func (f *fakeNft) run(_ context.Context, script string, args ...string) (string,
 	defer f.mu.Unlock()
 	cmd := strings.Join(args, " ")
 	f.calls = append(f.calls, cmd)
+	switch {
+	case f.noNft:
+		return "", errNoNft
+	case f.noPerm:
+		return "", errors.New("nft list tables: exit status 1: Operation not permitted (you must be root)")
+	case f.noInner && strings.Contains(script, "@ih"):
+		return "", errors.New("Error: Could not process rule: Not supported")
+	}
+	if cmd == "-f -" {
+		f.last = script
+	}
 	switch {
 	case cmd == "-c -f -" && f.failChk:
 		return "", errors.New("syntax error")
@@ -195,7 +210,7 @@ func TestNftScriptAllPorts(t *testing.T) {
 		{Name: "abuse", Action: "drop", V4: []string{"203.0.113.0/24"}},
 		{Name: "gov", Action: "drop", AllPorts: true, V4: []string{"203.0.113.0/24"}},
 	}}
-	s, err := nftScript(fw, nil)
+	s, err := nftScript(fw, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +234,7 @@ func TestNftScriptDirections(t *testing.T) {
 		{Name: "smtp", Action: "drop", Dir: "out", Ports: []int{25, 465}, AnyAddr: true},
 		{Name: "torrent", Action: "drop", Dir: "out", Match: "bittorrent"},
 	}}
-	s, err := nftScript(fw, []string{"10.2.0.7"})
+	s, err := nftScript(fw, []string{"10.2.0.7"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,7 +272,7 @@ func TestNftScriptDirections(t *testing.T) {
 		os.WriteFile(os.Getenv("UF_NFT_SCRIPT"), []byte(s), 0o644)
 	}
 
-	in, _ := nftScript(proto.Firewall{Enabled: true, Sets: fw.Sets[:1]}, nil)
+	in, _ := nftScript(proto.Firewall{Enabled: true, Sets: fw.Sets[:1]}, nil, false)
 	if strings.Contains(in, "hook output") || strings.Contains(in, "hook forward") {
 		t.Errorf("incoming sets only, yet an outgoing hook:\n%s", in)
 	}
@@ -269,8 +284,75 @@ func TestNftScriptDirections(t *testing.T) {
 		{Name: "x", Action: "drop", Dir: "out", Ports: []int{70000}},
 		{Name: "x", Action: "drop", Dir: "out", Match: "skype"},
 	} {
-		if _, err := nftScript(proto.Firewall{Enabled: true, Sets: []proto.FirewallSet{bad}}, nil); err == nil {
+		if _, err := nftScript(proto.Firewall{Enabled: true, Sets: []proto.FirewallSet{bad}}, nil, false); err == nil {
 			t.Errorf("%+v accepted", bad)
 		}
+	}
+}
+
+func TestSigRulesTransportHeader(t *testing.T) {
+	ih := strings.Join(sigRules("bittorrent", false), "\n")
+	th := strings.Join(sigRules("bittorrent", true), "\n")
+	if strings.Contains(ih, "@th") || !strings.Contains(ih, "meta l4proto tcp @ih,0,128 0x13426974546f7272656e742070726f74") {
+		t.Errorf("inner header rules:\n%s", ih)
+	}
+	for _, want := range []string{
+		"tcp doff 5 @th,160,128 0x13426974546f7272656e742070726f74",       // the handshake after a 20-byte TCP header
+		"tcp doff 8 @th,256,128 0x13426974546f7272656e742070726f74",       // and after one with timestamps
+		"meta l4proto udp @th,224,128 0x13426974546f7272656e742070726f74", // uTP: 8 bytes of UDP, then 20 of uTP
+		"meta l4proto udp @th,64,96 0x64313a6164323a696432303a",           // DHT right after the UDP header
+		"tcp doff 8 @th,256,88 0x474554202f736372617065",
+	} {
+		if !strings.Contains(th, want) {
+			t.Errorf("no %q in\n%s", want, th)
+		}
+	}
+	if strings.Contains(th, "@ih") {
+		t.Errorf("@ih on a kernel without it:\n%s", th)
+	}
+	fw := proto.Firewall{Enabled: true, Sets: []proto.FirewallSet{{Name: "torrent", Action: "drop", Dir: "both", AnyAddr: true, Match: "bittorrent"}}}
+	s, err := nftScript(fw, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.Getenv("UF_NFT_SCRIPT_TH") != "" {
+		os.WriteFile(os.Getenv("UF_NFT_SCRIPT_TH"), []byte(s), 0o644)
+	}
+}
+
+func TestFirewallReadiness(t *testing.T) {
+	ctx := context.Background()
+	for _, c := range []struct {
+		n      *fakeNft
+		refuse bool
+		want   string
+	}{
+		{&fakeNft{}, false, FwReady},
+		{&fakeNft{noInner: true}, false, FwReadyTH},
+		{&fakeNft{noNft: true}, false, FwNoNft},
+		{&fakeNft{noPerm: true}, false, FwNoPerm},
+		{&fakeNft{}, true, FwRefused},
+	} {
+		f, _ := newFW(c.n, nil)
+		f.refuse = c.refuse
+		if got := f.readiness(ctx); got != c.want {
+			t.Errorf("%s: %q, want %q", c.want, got, c.want)
+		}
+		if c.n.table {
+			t.Errorf("readiness changed the rules: %v", c.n.calls)
+		}
+		for _, call := range c.n.calls {
+			if call == "-f -" {
+				t.Errorf("readiness applied something: %v", c.n.calls)
+			}
+		}
+	}
+	// A kernel without @ih gets transport-header signatures, and the table goes in.
+	n := &fakeNft{noInner: true}
+	f, sent := newFW(n, nil)
+	f.apply(ctx, proto.Firewall{Version: "v1", Enabled: true, ConfirmSeconds: 1,
+		Sets: []proto.FirewallSet{{Name: "torrent", Action: "drop", Dir: "out", AnyAddr: true, Match: "bittorrent"}}})
+	if last := (*sent)[len(*sent)-1]; !last.Applied || !n.table || strings.Contains(n.last, "@ih") || !strings.Contains(n.last, "tcp doff 8 @th") {
+		t.Fatalf("not applied with @th: %+v\n%s", last, n.last)
 	}
 }

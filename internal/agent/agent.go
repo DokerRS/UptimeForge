@@ -422,7 +422,7 @@ func (a *Agent) session(ctx context.Context) error {
 	hello, _ := proto.Encode(proto.TypeHello, proto.Hello{
 		Proto: proto.Version, Version: version.Version, Hostname: host, OS: runtime.GOOS, Arch: runtime.GOARCH,
 		Launcher: a.cfg.Launcher, PublicIP: pub, PublicIPs: pubs,
-		Caps: []string{proto.CapPublicDial, proto.CapFirewall},
+		Caps: []string{proto.CapPublicDial, proto.CapFirewall}, Firewall: a.fw.readiness(ctx),
 	})
 	if err := conn.Write(ctx, websocket.MessageText, hello); err != nil {
 		return err

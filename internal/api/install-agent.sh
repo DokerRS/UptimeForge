@@ -115,6 +115,15 @@ if [ -n "$systemd" ]; then
   } > /etc/uptimeforge/agent.env
   chown root:uptimeforge /etc/uptimeforge/agent.env
   chmod 0640 /etc/uptimeforge/agent.env
+  # The hub's firewall (nft in the agent's own table, once turned on) needs
+  # NET_ADMIN: only for one of our servers, installed with its token. An
+  # invite (UF_JOIN) is a volunteer's checker, which never gets a firewall,
+  # and the hub adds UF_FIREWALL=0 to a checker's or a proxy probe's command.
+  fwcaps=""
+  if [ -n "${UF_TOKEN:-}" ] && [ -z "${UF_JOIN:-}" ] && [ "${UF_FIREWALL:-1}" != 0 ]; then
+    fwcaps="AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN"
+  fi
   cat > /etc/systemd/system/uptimeforge-agent.service <<UNIT
 [Unit]
 Description=UptimeForge agent
@@ -125,6 +134,7 @@ Wants=network-online.target
 EnvironmentFile=/etc/uptimeforge/agent.env
 ExecStart=/usr/local/bin/uptimeforge-agent launch
 User=uptimeforge
+$fwcaps
 Restart=always
 RestartSec=5
 NoNewPrivileges=true
@@ -139,6 +149,7 @@ UNIT
   systemctl daemon-reload
   systemctl enable uptimeforge-agent >/dev/null
   systemctl restart uptimeforge-agent
+  [ -z "$fwcaps" ] || command -v nft >/dev/null 2>&1 || echo "the hub's firewall needs nftables here (apt-get install nftables)" >&2
   echo "uptimeforge-agent is running: journalctl -u uptimeforge-agent -f"
   exit 0
 fi

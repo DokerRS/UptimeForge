@@ -537,7 +537,7 @@ func TestInstallScriptVerifiesChecksum(t *testing.T) {
 // clear: every command says so loudly.
 func TestInstallWarnsAboutPlainHTTP(t *testing.T) {
 	s := &Server{}
-	in := s.installFor("http://hub.example.com:8080", "tok-en_123")
+	in := s.installFor("http://hub.example.com:8080", "tok-en_123", true)
 	if in.Warning == "" {
 		t.Fatal("no warning for a plain http hub")
 	}
@@ -546,7 +546,7 @@ func TestInstallWarnsAboutPlainHTTP(t *testing.T) {
 			t.Errorf("%s does not warn: %s", name, cmd)
 		}
 	}
-	if in := s.installFor("https://hub.example.com", "tok-en_123"); in.Warning != "" || strings.Contains(in.Script, "WARNING") {
+	if in := s.installFor("https://hub.example.com", "tok-en_123", true); in.Warning != "" || strings.Contains(in.Script, "WARNING") {
 		t.Fatalf("https needs no warning: %+v", in)
 	}
 }

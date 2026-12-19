@@ -150,6 +150,13 @@ type Hello struct {
 	// Caps lists what this agent can do beyond protocol Version (agents
 	// older than the field send none).
 	Caps []string `json:"caps,omitempty"`
+	// Firewall says whether the agent can keep the hub's firewall on this
+	// machine, checked without changing anything: "ok", "ok-th" (a kernel
+	// without inner-header payload, < 5.16: signatures are found from the
+	// transport header), or why not: "no nft", "no permission" (no
+	// CAP_NET_ADMIN), "refused" (UF_NO_FIREWALL), "error: ...". Empty from
+	// agents before 0.8.2.
+	Firewall string `json:"firewall,omitempty"`
 }
 
 // PublicIP is one address a group of public services saw the agent at.

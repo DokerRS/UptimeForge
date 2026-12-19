@@ -28,8 +28,11 @@ type FirewallView struct {
 	Want    string                `json:"want,omitempty"` // version sent
 	Status  *proto.FirewallStatus `json:"status,omitempty"`
 	// Unsupported: the connected agent is too old to keep a firewall.
-	Unsupported bool      `json:"unsupported,omitempty"`
-	At          time.Time `json:"at,omitzero"` // when the status came
+	Unsupported bool `json:"unsupported,omitempty"`
+	// Ready is the connected agent's own check (proto.Hello.Firewall): "ok",
+	// "ok-th", or why it cannot keep a firewall; empty from older agents.
+	Ready string    `json:"ready,omitempty"`
+	At    time.Time `json:"at,omitzero"` // when the status came
 }
 
 // parseAddrOrPrefix reads "1.2.3.4" or "1.2.3.0/24".

@@ -733,7 +733,7 @@ export interface FirewallCounter {
   out_packets?: number; out_bytes?: number; out_log_packets?: number; out_log_bytes?: number;
 }
 export interface FirewallAgentStatus { version?: string; applied: boolean; error?: string; reverted?: string; counters?: FirewallCounter[] }
-export interface FirewallState { enabled: boolean; want?: string; status?: FirewallAgentStatus; at?: string; unsupported?: boolean }
+export interface FirewallState { enabled: boolean; want?: string; status?: FirewallAgentStatus; at?: string; unsupported?: boolean; ready?: string }
 export interface FwCategory { id: string; name: string; note?: string; enabled: boolean; action: 'drop' | 'log'; all_ports?: boolean; urls?: string[]; asns?: string[]; cidrs?: string[]; except?: string[];
   dir?: 'in' | 'out' | 'both'; ports?: number[]; match?: string;
 }
