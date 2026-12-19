@@ -1,9 +1,9 @@
 import {
-  Alert, Badge, Button, Card, Checkbox, Drawer, Group, Menu, MultiSelect, NumberInput, ScrollArea, Select, SimpleGrid,
-  SegmentedControl, Skeleton, Stack, Switch, Table, TagsInput, Text, Textarea, TextInput, Tooltip, ActionIcon,
+  Alert, Anchor, Badge, Button, Card, Checkbox, Code, Drawer, Group, Menu, MultiSelect, NumberInput, Popover, ScrollArea, Select, SimpleGrid,
+  SegmentedControl, Skeleton, Stack, Switch, Table, Tabs, TagsInput, Text, Textarea, TextInput, Tooltip, ActionIcon,
 } from '@mantine/core';
 import {
-  IconAlertTriangle, IconDots, IconDownload, IconPlayerPause, IconPlus, IconRefresh, IconSettings, IconTrash, IconWall,
+  IconAlertTriangle, IconDots, IconDownload, IconHelpCircle, IconPlayerPause, IconPlus, IconRefresh, IconSettings, IconTrash, IconWall,
 } from '@tabler/icons-react';
 import { useMemo, useState } from 'react';
 import {
@@ -18,6 +18,10 @@ import { useCommon, useLang, useT } from '../i18n';
 
 const L = {
   ru: {
+    fix_title: 'Как подготовить сервер', fix_nonft: 'В агенте нет nft: нужен образ 0.8.2+ (Docker) или пакет nftables на хосте (systemd).',
+    fix_noperm: 'nft есть, но у агента нет CAP_NET_ADMIN.', fix_old: 'Агент старше 0.8.2. Обновление от хаба меняет только бинарник: образ и права остаются прежними, контейнер нужно пересоздать.',
+    fix_docker: 'В compose агента: образ 0.8.2+, под cap_drop две строки, затем пересоздать:', fix_systemd: 'Drop-in с правом и перезапуск:',
+    fix_doc: 'Подробная инструкция: подготовка, проверка, включение, откат',
     title: 'Фаервол', subtitle: 'Централизованные блоклисты для наших серверов: категории адресов обновляются сами, агент держит их в своей таблице nftables (inet uptimeforge_fw) и больше ничего не трогает',
     settings: 'Настройки', update_all: 'Обновить все', add: 'Категория', paused: 'Фаервол на паузе: серверы ничего не получают, таблицы сняты',
     own: 'Наших адресов под защитой: {0}', own_hint: 'Адреса серверов, нод панели и хаба: список, который их накрывает, теряет такую запись целиком',
@@ -32,7 +36,7 @@ const L = {
     // servers
     s_title: 'Серверы', s_empty: 'Серверов с агентом нет', s_hint: 'Только наши серверы с агентом. Чекеры волонтёров и прокси-точки фаервол не получают.',
     s_name: 'Сервер', s_state: 'Состояние', s_cats: 'Категории', s_hits: 'Попадания', s_at: 'Отчёт',
-    st_off: 'выключен', st_ready: 'готов, выключен', st_ready_th: 'готов, выключен (ядро < 5.16)', st_ready_th_tip: 'Ядро без @ih: сигнатуры ищутся от заголовка TCP/UDP, TCP — только для заголовков 20 и 32 байта', st_noperm: 'нет прав (NET_ADMIN)', st_refused: 'отказ (UF_NO_FIREWALL)', st_wait: 'ждём агента', st_ok: 'применён', st_err: 'ошибка', st_rev: 'откатился', st_old: 'старая версия', st_offline: 'офлайн', st_nonft: 'нет nft', st_unsup: 'агент старый, обновите',
+    st_off: 'выключен', st_pre082: 'агент < 0.8.2', st_ready: 'готов, выключен', st_ready_th: 'готов, выключен (ядро < 5.16)', st_ready_th_tip: 'Ядро без @ih: сигнатуры ищутся от заголовка TCP/UDP, TCP — только для заголовков 20 и 32 байта', st_noperm: 'нет прав (NET_ADMIN)', st_refused: 'отказ (UF_NO_FIREWALL)', st_wait: 'ждём агента', st_ok: 'применён', st_err: 'ошибка', st_rev: 'откатился', st_old: 'старая версия', st_offline: 'офлайн', st_nonft: 'нет nft', st_unsup: 'агент старый, обновите',
     all_cats: 'все включённые', on: 'Включить', off: 'Выключить', selected: 'Выбрано: {0}', cats_set: 'Категории…',
     hits_drop: 'срезано {0} пак. ({1})', hits_log: 'посчитано {0} пак. ({1})',
     managed: 'из YAML', saved: 'Сохранено',
@@ -58,6 +62,10 @@ const L = {
     days: '{0} д', hours: '{0} ч',
   },
   en: {
+    fix_title: 'Getting the server ready', fix_nonft: 'The agent has no nft: it needs image 0.8.2+ (Docker) or the nftables package on the host (systemd).',
+    fix_noperm: 'nft is there, but the agent has no CAP_NET_ADMIN.', fix_old: 'The agent is older than 0.8.2. The hub\'s update replaces only the binary: the image and privileges stay, so the container has to be recreated.',
+    fix_docker: 'In the agent\'s compose: image 0.8.2+, two lines under cap_drop, then recreate it:', fix_systemd: 'A drop-in with the privilege, and a restart:',
+    fix_doc: 'Full guide: getting ready, checking, turning on, rolling back',
     title: 'Firewall', subtitle: 'Central blocklists for our servers: categories of addresses update themselves, the agent keeps them in its own nftables table (inet uptimeforge_fw) and touches nothing else',
     settings: 'Settings', update_all: 'Update all', add: 'Category', paused: 'The firewall is paused: servers get nothing, the tables are removed',
     own: 'Our addresses protected: {0}', own_hint: 'Server, panel node and hub addresses: a list entry covering one of them is dropped whole',
@@ -70,7 +78,7 @@ const L = {
     up_taken: '{0}: took {1}', up_err: '{0}: {1}', up_none: 'Nothing to update',
     s_title: 'Servers', s_empty: 'No servers with an agent', s_hint: 'Only our servers with an agent. Volunteer checkers and proxy probes never get the firewall.',
     s_name: 'Server', s_state: 'State', s_cats: 'Categories', s_hits: 'Hits', s_at: 'Report',
-    st_off: 'off', st_ready: 'ready, off', st_ready_th: 'ready, off (kernel < 5.16)', st_ready_th_tip: 'No @ih in this kernel: signatures are found from the TCP/UDP header, TCP only for 20- and 32-byte headers', st_noperm: 'no permission (NET_ADMIN)', st_refused: 'refused (UF_NO_FIREWALL)', st_wait: 'waiting for the agent', st_ok: 'applied', st_err: 'error', st_rev: 'rolled back', st_old: 'old version', st_offline: 'offline', st_nonft: 'no nft', st_unsup: 'old agent, update it',
+    st_off: 'off', st_pre082: 'agent < 0.8.2', st_ready: 'ready, off', st_ready_th: 'ready, off (kernel < 5.16)', st_ready_th_tip: 'No @ih in this kernel: signatures are found from the TCP/UDP header, TCP only for 20- and 32-byte headers', st_noperm: 'no permission (NET_ADMIN)', st_refused: 'refused (UF_NO_FIREWALL)', st_wait: 'waiting for the agent', st_ok: 'applied', st_err: 'error', st_rev: 'rolled back', st_old: 'old version', st_offline: 'offline', st_nonft: 'no nft', st_unsup: 'old agent, update it',
     all_cats: 'every enabled', on: 'Turn on', off: 'Turn off', selected: 'Selected: {0}', cats_set: 'Categories…',
     hits_drop: 'dropped {0} pkts ({1})', hits_log: 'counted {0} pkts ({1})',
     managed: 'from YAML', saved: 'Saved',
@@ -355,6 +363,11 @@ function ServerRow({ s, admin, t, lang, cats, sel, onSel, onToggle, onCats }: {
   const st = s.state?.status;
   let state: { label: string; color: string; tip?: string };
   const ready = s.state?.ready;
+  let fix: FixKind | undefined;
+  if (on && s.state?.unsupported) fix = 'old';
+  else if (ready === 'no nft') fix = 'nonft';
+  else if (ready === 'no permission') fix = 'noperm';
+  else if (s.online && !ready && !st?.applied) fix = 'old';
   if (on && s.state?.unsupported) state = { label: t('st_unsup'), color: 'yellow' };
   else if (ready === 'no nft') state = { label: t('st_nonft'), color: on ? 'orange' : 'gray' };
   else if (ready === 'no permission') state = { label: t('st_noperm'), color: on ? 'orange' : 'gray' };
@@ -365,7 +378,7 @@ function ServerRow({ s, admin, t, lang, cats, sel, onSel, onToggle, onCats }: {
   else if (!on && st?.applied) state = { label: t('st_old'), color: 'yellow' };
   else if (!on && ready === 'ok') state = { label: t('st_ready'), color: 'teal' };
   else if (!on && ready === 'ok-th') state = { label: t('st_ready_th'), color: 'teal', tip: t('st_ready_th_tip') };
-  else if (!on) state = { label: t('st_off'), color: 'gray' };
+  else if (!on) state = { label: fix === 'old' ? t('st_pre082') : t('st_off'), color: 'gray' };
   else if (!s.online) state = { label: t('st_offline'), color: 'gray' };
   else if (st?.applied && st.version === s.state?.want) state = { label: t('st_ok'), color: 'green' };
   else if (st?.applied) state = { label: t('st_old'), color: 'yellow' };
@@ -387,8 +400,11 @@ function ServerRow({ s, admin, t, lang, cats, sel, onSel, onToggle, onCats }: {
           </Stack>
         </Group>
       </Table.Td>
-      <Table.Td miw={130}>
-        <Tooltip label={state.tip} disabled={!state.tip} multiline w={320}><Badge variant="light" color={state.color} style={{ overflow: 'visible' }}>{state.label}</Badge></Tooltip>
+      <Table.Td miw={200}>
+        <Group gap={4} wrap="nowrap">
+          <Tooltip label={state.tip} disabled={!state.tip} multiline w={320}><Badge variant="light" color={state.color} style={{ overflow: 'visible', flexShrink: 0 }}>{state.label}</Badge></Tooltip>
+          {fix && <FixHint kind={fix} t={t} lang={lang} />}
+        </Group>
       </Table.Td>
       <Table.Td miw={180}>
         {admin && !s.managed ? (
@@ -407,6 +423,50 @@ function ServerRow({ s, admin, t, lang, cats, sel, onSel, onToggle, onCats }: {
       </Table.Td>
       <Table.Td style={{ whiteSpace: 'nowrap' }}><Text size="xs" c="dimmed">{s.state?.at ? ago(s.state.at, lang) : '—'}</Text></Table.Td>
     </Table.Tr>
+  );
+}
+
+type FixKind = 'nonft' | 'noperm' | 'old';
+
+const FIX_DOCKER = `image: intoxxx/uptimeforge-agent:0.8.2
+cap_drop: [ALL]
+user: "0:0"
+cap_add: [NET_ADMIN, DAC_OVERRIDE]
+
+docker compose pull && docker compose up -d`;
+
+const FIX_SYSTEMD = `apt-get install -y nftables
+d=/etc/systemd/system/uptimeforge-agent.service.d
+mkdir -p $d && cat > $d/10-firewall.conf <<'EOF'
+[Service]
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+EOF
+systemctl daemon-reload
+systemctl restart uptimeforge-agent`;
+
+const FW_DOC = 'https://github.com/wh3r3ar3you/UptimeForge/blob/main/docs/firewall';
+
+// FixHint says, next to a server's state, what it takes to get it ready.
+function FixHint({ kind, t, lang }: { kind: FixKind; t: T; lang: 'ru' | 'en' }) {
+  return (
+    <Popover width={500} position="bottom-start" withArrow shadow="md">
+      <Popover.Target>
+        <ActionIcon variant="subtle" color="gray" size="sm" aria-label={t('fix_title')}><IconHelpCircle size={16} /></ActionIcon>
+      </Popover.Target>
+      <Popover.Dropdown>
+        <Stack gap="xs">
+          <Text size="sm" fw={600}>{t('fix_title')}</Text>
+          <Text size="xs">{t(`fix_${kind}` as 'fix_old')}</Text>
+          <Tabs defaultValue="docker">
+            <Tabs.List><Tabs.Tab value="docker">Docker</Tabs.Tab><Tabs.Tab value="systemd">systemd</Tabs.Tab></Tabs.List>
+            <Tabs.Panel value="docker" pt="xs"><Text size="xs" mb={4}>{t('fix_docker')}</Text><Code block>{FIX_DOCKER}</Code></Tabs.Panel>
+            <Tabs.Panel value="systemd" pt="xs"><Text size="xs" mb={4}>{t('fix_systemd')}</Text><Code block>{FIX_SYSTEMD}</Code></Tabs.Panel>
+          </Tabs>
+          <Anchor size="xs" href={FW_DOC + (lang === 'ru' ? '.ru.md' : '.md')} target="_blank" rel="noreferrer">{t('fix_doc')}</Anchor>
+        </Stack>
+      </Popover.Dropdown>
+    </Popover>
   );
 }
 
