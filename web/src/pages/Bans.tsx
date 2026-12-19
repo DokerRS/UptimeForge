@@ -42,7 +42,9 @@ const L = {
     f_sni: 'SNI', f_sni_hint: 'Пусто: без SNI (как ipsni)', f_hello: 'Отпечаток ClientHello', f_path: 'Путь', f_min: 'Прочитать байт', f_min_hint: 'Больше 16384, чтобы поймать заморозку',
     f_stall: 'Застой, мс', f_stall_hint: 'Тишина дольше: «замерло»', f_hostkey: 'Отпечаток ключа хоста', f_hostkey_hint: 'SHA256:…; несовпадение считается ошибкой (подмена)',
     f_send: 'Отправить строку', f_timeout: 'Таймаут попытки', f_probes: 'Точки замера', f_probes_hint: 'Пусто: точки из настроек раздела, а если и там пусто, все серверы',
-    f_control: 'Контрольные точки', f_control_hint: 'Зарубежные: если и они не проходят, лежит сервер, а не бан',
+    f_control: 'Контрольные точки', f_control_hint: 'Необязательно. Зарубежные: если и они не достучались, лежит сервер, а не бан. Без них непрошедший замер — бан. Точка из обоих списков замеряет',
+    f_cmode: 'Что делают контрольные точки', f_cmode_hint: 'Лёгкая проверка не требует открывать им фаервол на замеряемом порту: бан ТСПУ закрывает весь адрес',
+    cm_same: 'то же, что замер', cm_ping: 'ping', cm_tcp: 'TCP на порт', f_cport: 'Порт для контроля', f_cport_hint: 'Ответ RST тоже значит «сервер жив». Пусто — тот же порт',
     f_sched: 'Расписание', sched_every: 'Интервал', sched_at: 'Раз в сутки', f_every: 'Каждые', f_at: 'Во сколько (время хаба)',
     f_attempts: 'Попыток на точку', f_attempts_hint: 'Точка «не проходит», только если не прошли все попытки', f_gap: 'Пауза между попытками',
     f_notify: 'Уведомлять', n_both: 'О бане и разбане', n_unban: 'Только о разбане', n_ban: 'Только о бане', n_none: 'Не уведомлять',
@@ -78,7 +80,9 @@ const L = {
     f_sni: 'SNI', f_sni_hint: 'Empty: no SNI (like ipsni)', f_hello: 'ClientHello fingerprint', f_path: 'Path', f_min: 'Bytes to read', f_min_hint: 'Over 16384 to catch the freeze',
     f_stall: 'Stall, ms', f_stall_hint: 'Silence longer than this is a freeze', f_hostkey: 'Host key fingerprint', f_hostkey_hint: 'SHA256:…; a mismatch is an error (interception)',
     f_send: 'Send a line', f_timeout: 'Attempt timeout', f_probes: 'Measuring points', f_probes_hint: 'Empty: the tab\'s default points, or every server if none are set',
-    f_control: 'Control points', f_control_hint: 'Abroad: if they fail too, the server is down, not banned',
+    f_control: 'Control points', f_control_hint: 'Optional. Abroad: if they fail too, the server is down, not banned. With none, a failed measurement is a ban. A point in both lists measures',
+    f_cmode: 'What control points do', f_cmode_hint: 'A light check needs no firewall opening for them on the measured port: a TSPU ban takes the whole address',
+    cm_same: 'the same as measuring', cm_ping: 'ping', cm_tcp: 'TCP to a port', f_cport: 'Control port', f_cport_hint: 'An RST also means the server is alive. Empty: the same port',
     f_sched: 'Schedule', sched_every: 'Interval', sched_at: 'Once a day', f_every: 'Every', f_at: 'At (hub time)',
     f_attempts: 'Attempts per point', f_attempts_hint: 'A point fails only when every attempt fails', f_gap: 'Pause between attempts',
     f_notify: 'Notify', n_both: 'Ban and unban', n_unban: 'Unban only', n_ban: 'Ban only', n_none: 'Never',
@@ -199,6 +203,20 @@ function TargetForm({ open, initial, onClose, probes }: { open: boolean; initial
         {v.mode === 'banner' && <TextInput label={t('f_send')} value={v.send ?? ''} onChange={(e) => set({ send: e.currentTarget.value })} />}
         <MultiSelect label={t('f_probes')} description={t('f_probes_hint')} data={probes} value={v.probes ?? []} onChange={(x) => set({ probes: x })} searchable clearable />
         <MultiSelect label={t('f_control')} description={t('f_control_hint')} data={probes} value={v.control ?? []} onChange={(x) => set({ control: x })} searchable clearable />
+        {!!v.control?.length && (
+          <Group align="flex-end" grow>
+            <Stack gap={4}>
+              <Text size="sm" fw={500}>{t('f_cmode')}</Text>
+              <Text size="xs" c="dimmed">{t('f_cmode_hint')}</Text>
+              <SegmentedControl value={v.control_mode || 'same'} onChange={(x) => set({ control_mode: x === 'same' ? undefined : x as 'ping' | 'tcp' })}
+                data={(['same', 'ping', 'tcp'] as const).map((m) => ({ value: m, label: t(`cm_${m}` as 'cm_same') }))} />
+            </Stack>
+            {v.control_mode === 'tcp' && (
+              <NumberInput label={t('f_cport')} description={t('f_cport_hint')} min={1} max={65535} placeholder={String(v.port || '')}
+                value={v.control_port ?? ''} onChange={(x) => set({ control_port: typeof x === 'number' && x > 0 ? x : undefined })} />
+            )}
+          </Group>
+        )}
         <Stack gap={4}>
           <Text size="sm" fw={500}>{t('f_sched')}</Text>
           <Group align="flex-end">

@@ -250,14 +250,17 @@ func (a *App) measure(ctx context.Context, set BanSettings, t bans.Target) []ban
 	if len(measure) == 0 {
 		measure = all
 	}
+	// A point in both lists measures: it cannot confirm its own result.
 	isControl := map[string]bool{}
 	var ids []string
 	for _, id := range control {
-		isControl[id] = true
-		ids = append(ids, id)
+		if !slices.Contains(measure, id) && !isControl[id] {
+			isControl[id] = true
+			ids = append(ids, id)
+		}
 	}
 	for _, id := range measure {
-		if !isControl[id] && !slices.Contains(ids, id) {
+		if !slices.Contains(ids, id) {
 			ids = append(ids, id)
 		}
 	}
@@ -269,16 +272,35 @@ func (a *App) measure(ctx context.Context, set BanSettings, t bans.Target) []ban
 	if sleep == nil {
 		sleep = sleepCtx
 	}
-	spec := t.Spec()
+	spec, cspec := t.Spec(), t.ControlSpec()
 	got := map[string]bans.Point{}
 	pending := ids
 	for attempt := 1; attempt <= t.Attempts && len(pending) > 0; attempt++ {
 		if attempt > 1 && !sleep(ctx, t.GapD()) {
 			break
 		}
-		var next []string
-		for _, o := range run(ctx, spec, pending) {
+		var next, ms, cs []string
+		for _, id := range pending {
+			if isControl[id] {
+				cs = append(cs, id)
+			} else {
+				ms = append(ms, id)
+			}
+		}
+		var outs []hub.RunOutcome
+		if len(ms) > 0 {
+			outs = append(outs, run(ctx, spec, ms)...)
+		}
+		if len(cs) > 0 {
+			outs = append(outs, run(ctx, cspec, cs)...)
+		}
+		for _, o := range outs {
 			state, stage := bans.Classify(o.Result, o.Error)
+			// A control point that cannot ping at all (behind a proxy, no
+			// ICMP) knows nothing: it is no vote for a dead server.
+			if isControl[o.Probe] && o.Result != nil && o.Result.Reason == "unavailable" {
+				state = bans.Unknown
+			}
 			p := bans.Point{Probe: o.Probe, Name: names[o.Probe], Control: isControl[o.Probe], State: state, Stage: stage, At: time.Now().UTC(), Attempt: attempt}
 			if p.Name == "" {
 				p.Name = o.Name
