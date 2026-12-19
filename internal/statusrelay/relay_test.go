@@ -739,7 +739,10 @@ func TestConcurrentPushAndGet(t *testing.T) {
 				slug := "p" + strconv.Itoa(i%3)
 				// Some of these lose the race to a later time: 409, fine.
 				at := start.Add(time.Duration(seq.Add(1)) * time.Second)
-				e.push(http.MethodPut, slug, []byte(`{"j":`+strconv.Itoa(j)+`}`), at, nil)
+				// One client each: from one address only perIPInFlight pushes
+				// are let in at once, and a page could get nothing but 429s.
+				ip := func(r *http.Request) { r.RemoteAddr = "192.0.2." + strconv.Itoa(10+i) + ":1234" }
+				e.push(http.MethodPut, slug, []byte(`{"j":`+strconv.Itoa(j)+`}`), at, ip)
 				e.get("/api/public/status/" + slug)
 			}
 		}(i)
