@@ -487,7 +487,7 @@ exit 0`
 // The Docker one-liners allow ping before they start the agent.
 func TestDockerOneLinersAllowPing(t *testing.T) {
 	s := &Server{}
-	in := s.installCommands("https://hub.example.com", "tok")
+	in := s.installCommands("https://hub.example.com", "tok", true)
 	for name, cmd := range map[string]string{"docker": in.Docker, "compose_cmd": in.ComposeCmd} {
 		if !strings.HasPrefix(cmd, pingPrefix) || !strings.Contains(cmd, "99-uptimeforge-ping.conf") {
 			t.Errorf("%s does not allow ping first:\n%s", name, cmd)

@@ -623,7 +623,7 @@ func TestOverviewEmptyListsAreArrays(t *testing.T) {
 // against this hub: it is what people paste on their servers.
 func TestInstallComposeFile(t *testing.T) {
 	s := &Server{}
-	in := s.installFor("https://hub.example.com", "tok-en_123")
+	in := s.installFor("https://hub.example.com", "tok-en_123", true)
 	var f struct {
 		Services map[string]struct {
 			Image       string            `yaml:"image"`
@@ -656,6 +656,16 @@ func TestInstallComposeFile(t *testing.T) {
 	}
 	if !strings.Contains(in.Docker, "--cap-drop ALL --cap-add NET_ADMIN --cap-add DAC_OVERRIDE") || !strings.Contains(in.Docker, "--user 0:0") {
 		t.Fatalf("docker one-liner without the firewall's capability: %s", in.Docker)
+	}
+	// A checker's or a proxy probe's machine never gets a firewall: no privilege.
+	chk := s.installFor("https://hub.example.com", "tok-en_123", false)
+	for name, v := range map[string]string{"compose": chk.Compose, "docker": chk.Docker} {
+		if strings.Contains(v, "NET_ADMIN") || strings.Contains(v, "0:0") || !strings.Contains(v, "cap_drop: [ALL]") && name == "compose" {
+			t.Errorf("checker %s carries the firewall's privilege:\n%s", name, v)
+		}
+	}
+	if !strings.Contains(chk.Script, "UF_FIREWALL=0 ") || strings.Contains(in.Script, "UF_FIREWALL") {
+		t.Errorf("script: server %q, checker %q", in.Script, chk.Script)
 	}
 	// One paste sets it up: the command must carry the same file and start it.
 	if !strings.Contains(in.ComposeCmd, in.Compose) || !strings.Contains(in.ComposeCmd, "docker compose up -d") {
@@ -1079,6 +1089,27 @@ func TestInstallScriptUsesLauncher(t *testing.T) {
 		if out, err := exec.Command(sh, "-n", f).CombinedOutput(); err != nil {
 			t.Fatalf("script does not parse: %v\n%s", err, out)
 		}
+		// NET_ADMIN goes to our servers (a token) only, never to a
+		// volunteer's checker (an invite).
+		_, rest, _ := strings.Cut(script, "  fwcaps=\"\"\n")
+		snippet, _, ok := strings.Cut(rest, "\n  fi\n")
+		if !ok {
+			t.Fatal("no fwcaps block in the script")
+		}
+		for _, c := range []struct {
+			env  []string
+			want bool
+		}{{[]string{"UF_TOKEN=tok"}, true}, {[]string{"UF_JOIN=code"}, false}, {[]string{"UF_TOKEN=tok", "UF_JOIN=code"}, false}, {[]string{"UF_TOKEN=tok", "UF_FIREWALL=0"}, false}} {
+			cmd := exec.Command(sh, "-c", "fwcaps=\"\"\n"+snippet+"\n  fi\nprintf %s \"$fwcaps\"")
+			cmd.Env = append(os.Environ(), c.env...)
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(string(out), "AmbientCapabilities=CAP_NET_ADMIN"); got != c.want {
+				t.Errorf("%v: NET_ADMIN %v, want %v (%q)", c.env, got, c.want, out)
+			}
+		}
 	}
 }
 
@@ -1114,7 +1145,7 @@ func TestComposeHasStateVolume(t *testing.T) {
 			t.Errorf("%s: read_only %v, mem_limit %q, want %q", name, a.ReadOnly, a.MemLimit, mem)
 		}
 	}
-	in := (&Server{}).installFor("https://hub.example.com", "tok-en_123")
+	in := (&Server{}).installFor("https://hub.example.com", "tok-en_123", true)
 	check("install", in.Compose, "512m")
 	if !strings.Contains(in.Docker, "-v uptimeforge-agent-state:/state ") {
 		t.Errorf("docker one-liner keeps no /state: %s", in.Docker)

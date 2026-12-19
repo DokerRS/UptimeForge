@@ -179,8 +179,13 @@ const ReleasesURL = "https://github.com/wh3r3ar3you/uptimeforge/releases/downloa
 // so the agent runs as root with every other one dropped; DAC_OVERRIDE lets
 // it use the /state volume, owned by the image's unprivileged user. The
 // launcher keeps the updates it installs there, the one writable place, so
-// they outlive the container.
-func composeFile(hubURL, token string) string {
+// they outlive the container. fw false (a checker's or a proxy probe's
+// machine, which never gets a firewall): no privilege at all, as before.
+func composeFile(hubURL, token string, fw bool) string {
+	priv := "    cap_drop: [ALL]\n"
+	if fw {
+		priv = composeFwPriv
+	}
 	return fmt.Sprintf(`services:
   uptimeforge-agent:
     image: %s
@@ -189,12 +194,7 @@ func composeFile(hubURL, token string) string {
     network_mode: host
     read_only: true
     tmpfs: [/tmp]
-    # The firewall: nft needs NET_ADMIN, which Docker gives to root only.
-    # Drop these three lines (or set UF_NO_FIREWALL: "1") to refuse it.
-    user: "0:0"
-    cap_drop: [ALL]
-    cap_add: [NET_ADMIN, DAC_OVERRIDE]
-    security_opt: ["no-new-privileges:true"]
+%s    security_opt: ["no-new-privileges:true"]
     mem_limit: 512m
     cpus: 1
     environment:
@@ -205,14 +205,24 @@ func composeFile(hubURL, token string) string {
       - uptimeforge-agent-state:/state
 volumes:
   uptimeforge-agent-state:
-`, agentImageFor(version.Version), strconv.Quote(hubURL), strconv.Quote(token))
+`, agentImageFor(version.Version), priv, strconv.Quote(hubURL), strconv.Quote(token))
 }
 
-func (s *Server) install(r *http.Request, token string) *Install {
+// composeFwPriv is a server's privileges: the firewall's NET_ADMIN.
+const composeFwPriv = `    # The firewall: nft needs NET_ADMIN, which Docker gives to root only.
+    # Drop these three lines (or set UF_NO_FIREWALL: "1") to refuse it.
+    user: "0:0"
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, DAC_OVERRIDE]
+`
+
+// install is the install commands for probe p's new token; only one of our
+// servers is given the firewall's privilege.
+func (s *Server) install(r *http.Request, token string, p hub.ProbeConfig) *Install {
 	if token == "" {
 		return nil
 	}
-	return s.installFor(s.hubURL(r), token)
+	return s.installFor(s.hubURL(r), token, !p.Checker() && !p.Virtual())
 }
 
 // pingPrefix starts the Docker one-liners: an agent on the host network
@@ -226,8 +236,8 @@ const pingPrefix = "{ printf 'net.ipv4.ping_group_range = 0 2147483647\\n' > /et
 const plainHTTPWarning = "WARNING: the hub URL is plain http: the agent token, the agent's reports and the agent download " +
 	"cross the network unencrypted and can be read or swapped on the way. Put the hub behind https and set UF_PUBLIC_URL."
 
-func (s *Server) installFor(hubURL, token string) *Install {
-	in := s.installCommands(hubURL, token)
+func (s *Server) installFor(hubURL, token string, fw bool) *Install {
+	in := s.installCommands(hubURL, token, fw)
 	if strings.HasPrefix(strings.ToLower(hubURL), "http://") {
 		in.Warning = plainHTTPWarning
 		note := "# " + plainHTTPWarning + "\n"
@@ -236,16 +246,20 @@ func (s *Server) installFor(hubURL, token string) *Install {
 	return in
 }
 
-func (s *Server) installCommands(hubURL, token string) *Install {
-	compose := composeFile(hubURL, token)
+func (s *Server) installCommands(hubURL, token string, fw bool) *Install {
+	compose := composeFile(hubURL, token, fw)
+	dockerPriv, scriptEnv := "--user 0:0 --cap-drop ALL --cap-add NET_ADMIN --cap-add DAC_OVERRIDE ", ""
+	if !fw {
+		dockerPriv, scriptEnv = "", "UF_FIREWALL=0 "
+	}
 	return &Install{
 		Token:      token,
 		Compose:    compose,
 		ComposeCmd: pingPrefix + "mkdir -p /opt/uptimeforge-agent && cd /opt/uptimeforge-agent && cat > compose.yml <<'EOF'\n" + compose + "EOF\ndocker compose up -d",
-		Script: fmt.Sprintf("curl -fsSL %s | sudo UF_HUB=%s UF_TOKEN=%s sh",
-			shellWord(hubURL+"/install.sh"), shellWord(hubURL), shellWord(token)),
-		Docker: pingPrefix + fmt.Sprintf("docker run -d --name uptimeforge-agent --restart unless-stopped --network host --user 0:0 --cap-drop ALL --cap-add NET_ADMIN --cap-add DAC_OVERRIDE -v uptimeforge-agent-state:/state -e UF_HUB=%s -e UF_TOKEN=%s %s",
-			shellWord(hubURL), shellWord(token), agentImageFor(version.Version)),
+		Script: fmt.Sprintf("curl -fsSL %s | sudo %sUF_HUB=%s UF_TOKEN=%s sh",
+			shellWord(hubURL+"/install.sh"), scriptEnv, shellWord(hubURL), shellWord(token)),
+		Docker: pingPrefix + fmt.Sprintf("docker run -d --name uptimeforge-agent --restart unless-stopped --network host %s-v uptimeforge-agent-state:/state -e UF_HUB=%s -e UF_TOKEN=%s %s",
+			dockerPriv, shellWord(hubURL), shellWord(token), agentImageFor(version.Version)),
 		Binary: fmt.Sprintf("uptimeforge-agent --hub %s --token %s", shellWord(hubURL), shellWord(token)),
 	}
 }
@@ -261,7 +275,7 @@ func (s *Server) createProbe(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"probe": p, "install": s.install(r, token)})
+	writeJSON(w, http.StatusCreated, map[string]any{"probe": p, "install": s.install(r, token, p)})
 }
 
 func (s *Server) updateProbe(w http.ResponseWriter, r *http.Request) {
@@ -276,7 +290,7 @@ func (s *Server) updateProbe(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"probe": p, "install": s.install(r, token)})
+	writeJSON(w, http.StatusOK, map[string]any{"probe": p, "install": s.install(r, token, p)})
 }
 
 func (s *Server) deleteProbe(w http.ResponseWriter, r *http.Request) {
@@ -288,12 +302,19 @@ func (s *Server) deleteProbe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) rotateToken(w http.ResponseWriter, r *http.Request) {
-	token, err := s.app.RotateToken(r.Context(), r.PathValue("id"))
+	id := r.PathValue("id")
+	token, err := s.app.RotateToken(r.Context(), id)
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"install": s.install(r, token)})
+	var p hub.ProbeConfig
+	for _, it := range s.app.Probes() {
+		if it.ID == id {
+			p = it.ProbeConfig
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"install": s.install(r, token, p)})
 }
 
 func (s *Server) probeMetrics(w http.ResponseWriter, r *http.Request) {
