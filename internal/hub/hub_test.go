@@ -633,7 +633,7 @@ func TestSubscriptionRetriedAfterFailedFetch(t *testing.T) {
 			http.Error(w, "panel restarting", 502)
 			return
 		}
-		io.WriteString(w, "vless://b831381d-6324-4d53-ad4f-8cda48b30811@127.0.0.1:1?type=tcp#node\n")
+		io.WriteString(w, "vless://b831381d-6324-4d53-ad4f-8cda48b30811@192.0.2.1:1?type=tcp#node\n")
 	}))
 	defer sub.Close()
 	h := subscriptionHub(t, sub.URL)
@@ -2235,9 +2235,9 @@ func TestSubscriptionSharedEndpointIDs(t *testing.T) {
 		return out
 	}
 	h.mu.Lock()
-	ab := ids(h.expand(parent, []xray.Entry{e("A", "a"), e("B", "b")}, nil))
-	ba := ids(h.expand(parent, []xray.Entry{e("B", "b"), e("A", "a")}, nil))
-	same := h.expand(parent, []xray.Entry{e("DE", "a"), e("DE", "b"), e("DE", "c"), e("DE", "c")}, nil)
+	ab := ids(h.expand(parent, []xray.Entry{e("A", "a"), e("B", "b")}))
+	ba := ids(h.expand(parent, []xray.Entry{e("B", "b"), e("A", "a")}))
+	same := h.expand(parent, []xray.Entry{e("DE", "a"), e("DE", "b"), e("DE", "c"), e("DE", "c")})
 	h.mu.Unlock()
 	if !maps.Equal(ab, ba) {
 		t.Fatalf("ids depend on the order: %v vs %v", ab, ba)

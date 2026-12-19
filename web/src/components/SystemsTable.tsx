@@ -20,6 +20,7 @@ import { sig, status } from '../theme';
 import { clickableRow, notifyError, notifyOk } from './Misc';
 import { probeBody, ProbeForm, TokenModal } from './ProbeForm';
 import { Dot } from './Status';
+import { ExitBadge } from './Operator';
 
 const L = {
   ru: {
@@ -618,6 +619,7 @@ export function SystemsTable({ probes: all, hubURL, incidents }: { probes: Probe
                           {density !== 'compact' && <Text className="uf-sys-sub" c="dimmed" truncate>{subline(p)}</Text>}
                         </Box>
                       </Tooltip>
+                      {p.exit && <Box style={{ flex: 'none' }}><ExitBadge exit={p.exit} size="xs" /></Box>}
                       {(alerts.get(p.id) ?? []).slice(0, 1).map((a) => a.host && (
                         <Tooltip key={a.id} label={a.name}><Badge size="xs" variant="light" color="orange" leftSection={<IconGauge size={10} />} style={{ flex: 'none' }}>{a.host.metric}</Badge></Tooltip>
                       ))}

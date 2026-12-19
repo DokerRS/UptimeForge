@@ -92,3 +92,70 @@ func TestFetchSubscriptionSendsStableHWID(t *testing.T) {
 		t.Fatalf("no device description: %v", one[0])
 	}
 }
+
+// Every entry knows the config it came from, its tag and its place in it, so
+// the hub can group a balancer's servers and keep only the first of them.
+func TestDecodeXrayJSONEntryMeta(t *testing.T) {
+	js := `[{"remarks":"⚡ Auto","outbounds":[
+	  {"tag":"p-1","protocol":"vless","settings":{"vnext":[{"address":"a.example","port":443}]}},
+	  {"tag":"p-2","protocol":"trojan","settings":{"servers":[{"address":"b.example","port":8443}]}},
+	  {"tag":"direct","protocol":"freedom"}]}]`
+	got, err := DecodeSubscription([]byte(js))
+	if err != nil || len(got) != 2 {
+		t.Fatalf("%d entries, %v", len(got), err)
+	}
+	if got[0].Config != "⚡ Auto" || got[0].Tag != "p-1" || got[0].Member != 0 || got[0].Protocol != "vless" {
+		t.Fatalf("first: %+v", got[0])
+	}
+	if got[1].Tag != "p-2" || got[1].Member != 1 || got[1].Protocol != "trojan" {
+		t.Fatalf("second: %+v", got[1])
+	}
+	links, err := DecodeSubscription([]byte("vless://u@c.example:443?security=none#C\n"))
+	if err != nil || links[0].Config != "C" || links[0].Member != 0 || links[0].Protocol != "vless" {
+		t.Fatalf("link entry: %+v, %v", links, err)
+	}
+}
+
+// The request can look like a given client: its own device id, OS, model and
+// any other header; an empty value drops a default header, "off" sends no
+// device id at all.
+func TestFetchSubscriptionOptions(t *testing.T) {
+	var got http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		_, _ = w.Write([]byte("vless://u@a.example:443?security=none#a\n"))
+	}))
+	defer srv.Close()
+	ctx := context.Background()
+	opts := FetchOptions{
+		UserAgent: "Happ/6.6.0/ios/2612071357505",
+		HWID:      "my-device",
+		Headers:   map[string]string{"X-Device-OS": "iOS", "x-ver-os": "27.2", "X-Device-Model": ""},
+	}
+	if _, err := FetchSubscriptionWith(ctx, srv.Client(), srv.URL, opts); err != nil {
+		t.Fatal(err)
+	}
+	if got.Get("User-Agent") != opts.UserAgent || got.Get("x-hwid") != "my-device" || got.Get("x-device-os") != "iOS" || got.Get("x-ver-os") != "27.2" {
+		t.Fatalf("headers %v", got)
+	}
+	if _, ok := got["X-Device-Model"]; ok {
+		t.Fatalf("an empty value must drop the default header: %v", got)
+	}
+	if _, err := FetchSubscriptionWith(ctx, srv.Client(), srv.URL, FetchOptions{HWID: "off"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got["X-Hwid"]; ok {
+		t.Fatalf("hwid off still sends x-hwid: %v", got)
+	}
+}
+
+func TestStubEndpoint(t *testing.T) {
+	for ep, want := range map[string]bool{
+		"127.0.0.1:443": true, "0.0.0.0:443": true, "[::1]:443": true, "localhost:80": true, "a.example:0": true, "": true, ":443": true,
+		"a.example:443": false, "1.2.3.4:8443": false, "[2a01::1]:443": false,
+	} {
+		if got := StubEndpoint(ep); got != want {
+			t.Errorf("StubEndpoint(%q) = %v, want %v", ep, got, want)
+		}
+	}
+}

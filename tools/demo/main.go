@@ -26,6 +26,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -39,6 +40,7 @@ import (
 	"github.com/wh3r3ar3you/uptimeforge/internal/api"
 	"github.com/wh3r3ar3you/uptimeforge/internal/app"
 	"github.com/wh3r3ar3you/uptimeforge/internal/checks"
+	"github.com/wh3r3ar3you/uptimeforge/internal/fw"
 	"github.com/wh3r3ar3you/uptimeforge/internal/geoip"
 	"github.com/wh3r3ar3you/uptimeforge/internal/hub"
 	"github.com/wh3r3ar3you/uptimeforge/internal/model"
@@ -116,8 +118,13 @@ func main() {
 		{ID: "hub", Name: "Hub · Amsterdam", Local: true, Labels: map[string]string{"country": "nl", "kind": "dc"}},
 		{ID: "ru-home", Name: "Home · Moscow", Via: via, Labels: map[string]string{"country": "ru", "city": "msk", "kind": "home", "isp": "rostelecom"}},
 		{ID: "ru-msk", Name: "DC · Moscow", Via: via, Class: hub.ClassNode, Labels: map[string]string{"country": "ru", "city": "msk", "kind": "dc"}},
-		{ID: "de-hetzner", Name: "Hetzner · DE", Probing: true, Labels: map[string]string{"country": "de", "kind": "dc"}},
-		{ID: "fi-dc", Name: "DC · FI", Probing: true, RemnawaveNode: demoUUID(9), Labels: map[string]string{"country": "fi", "kind": "dc"}},
+		// Mobile proxies: the hub looks up the exit operator (faked below).
+		{ID: "mob-mts", Name: "МТС · мобильный", Via: via, Labels: map[string]string{"country": "ru", "kind": "mobile"},
+			Mobile: &hub.MobileConfig{Operator: "mts", Strict: true, Every: checks.Duration(time.Minute), MinInterval: checks.Duration(time.Minute)}},
+		{ID: "mob-beeline", Name: "Билайн · мобильный", Via: via, Labels: map[string]string{"country": "ru", "kind": "mobile"},
+			Mobile: &hub.MobileConfig{Operator: "beeline", Every: checks.Duration(time.Minute)}},
+		{ID: "de-hetzner", Name: "Hetzner · DE", Probing: true, Firewall: &hub.ProbeFirewall{Enabled: true}, Labels: map[string]string{"country": "de", "kind": "dc"}},
+		{ID: "fi-dc", Name: "DC · FI", Probing: true, Firewall: &hub.ProbeFirewall{Enabled: true, Categories: []string{"abuse"}}, RemnawaveNode: demoUUID(9), Labels: map[string]string{"country": "fi", "kind": "dc"}},
 		{ID: "kz-ps", Name: "PS · Almaty", Probing: true, RemnawaveNode: demoUUID(0), Labels: map[string]string{"country": "kz", "kind": "dc"}},
 		// Checker agents: volunteers' home machines, invited with a one-time code.
 		{ID: "vol-spb", Name: "Volunteer · Saint Petersburg", Role: hub.RoleChecker, Trusted: true, Labels: map[string]string{"country": "ru", "asn": "as8359", "isp": "mts"}},
@@ -151,6 +158,19 @@ func main() {
 		must(a.SaveCheck(ctx, c, true))
 	}
 	seed(ctx, a.Store, probes, list)
+	// The firewall: a blocklist served by the fake target, a count-only gov
+	// category and hand-typed subnets; the agents run a fake nft.
+	must(a.SetFirewallSettings(ctx, app.FirewallSettings{Allow: []string{"198.51.100.10"}, Categories: []fw.Category{
+		{ID: "abuse", Name: "Abuse / DROP", Enabled: true, Action: "drop", Note: "FireHOL level 1 + Spamhaus DROP (served locally in the demo)", URLs: []string{target + "/blocklist"}},
+		on(fw.Defaults()[1]),  // gov: traffic-guard government networks (fetched live)
+		fw.Defaults()[2],      // scanners: antiscanner, Skipa, Censys (fetched live)
+		byID("torrent", true), // outgoing BitTorrent by signatures
+		byID("smtp", false),   // outgoing port 25
+		{ID: "custom", Name: "Custom", Enabled: true, Action: "drop", CIDRs: []string{"203.0.113.0/24", "10.10.0.0/16"}},
+	}}))
+	if _, err := a.UpdateFirewall(ctx, nil, true, false); err != nil {
+		log.Warn("firewall", "err", err)
+	}
 	must(a.Store.Rollup(ctx, time.Now()))
 	for _, inc := range history() {
 		must(a.Store.SaveIncident(ctx, inc))
@@ -166,7 +186,7 @@ func main() {
 	time.Sleep(300 * time.Millisecond)
 	hosts := map[string]string{"de-hetzner": "de2.example.com", "fi-dc": "fi-dc-1", "vol-spb": "home-nas", "vol-kzn": "minipc"}
 	for _, id := range []string{"de-hetzner", "fi-dc", "vol-spb", "vol-kzn"} {
-		go agent.New(ctx, agent.Config{HubURL: hubURL, Token: tokens[id], MetricsInterval: 5 * time.Second, Hostname: hosts[id]}, log.With("agent", id)).Run(ctx)
+		go agent.New(ctx, agent.Config{HubURL: hubURL, Token: tokens[id], MetricsInterval: 5 * time.Second, Hostname: hosts[id], Nft: demoNft()}, log.With("agent", id)).Run(ctx)
 	}
 	// The volunteers connect from loopback here: give them the networks a
 	// real hub would read from their address.
@@ -180,6 +200,19 @@ func main() {
 			a.Hub.SetNetwork(id, n)
 		}
 	}()
+	// The mobile proxies rotate: MTS stays on MTS, the Beeline one now and
+	// then hands out a MegaFon address (a "wrong operator" incident).
+	var turn atomic.Int64
+	a.SetExitLookup(func(_ context.Context, id string) hub.ExitView {
+		n := turn.Add(1)
+		switch {
+		case id == "mob-mts":
+			return hub.ExitView{IP: fmt.Sprintf("85.140.%d.%d", n%200, 10+n%40), Country: "ru", ASN: "as8359", Org: "MTS PJSC", Operator: "mts"}
+		case n%3 == 0:
+			return hub.ExitView{IP: fmt.Sprintf("83.149.%d.7", n%200), Country: "ru", ASN: "as31133", Org: "PJSC MegaFon", Operator: "megafon"}
+		}
+		return hub.ExitView{IP: fmt.Sprintf("95.24.%d.9", n%200), Country: "ru", ASN: "as3216", Org: "PJSC VimpelCom", Operator: "beeline"}
+	})
 	log.Info("demo is running", "url", hubURL, "login", "admin / admin12345")
 	a.Run(ctx)
 }
@@ -222,7 +255,43 @@ func startTarget() string {
 			time.Sleep(5 * time.Millisecond)
 		}
 	})
+	mux.HandleFunc("/blocklist", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintln(w, "# demo blocklist (FireHOL-like)\n10.0.0.0/8\n192.168.0.0/16")
+		for i := range 800 {
+			fmt.Fprintf(w, "%d.%d.%d.0/24\n", 45+i/250%10, i%250, i%7*30)
+		}
+	})
 	return httptest.NewServer(mux).URL
+}
+
+// on is a category switched on.
+func on(c fw.Category) fw.Category { c.Enabled = true; return c }
+
+// byID is a stock category, switched on or off.
+func byID(id string, enabled bool) fw.Category {
+	for _, c := range fw.Defaults() {
+		if c.ID == id {
+			c.Enabled = enabled
+			return c
+		}
+	}
+	panic("no stock category " + id)
+}
+
+// demoNft stands in for nft on the demo agents: it takes every script and
+// reports counters that grow.
+func demoNft() func(ctx context.Context, script string, args ...string) (string, error) {
+	var n atomic.Int64
+	return func(_ context.Context, script string, args ...string) (string, error) {
+		if !strings.HasPrefix(strings.Join(args, " "), "-j list counters") {
+			return "", nil
+		}
+		k := n.Add(1)
+		return fmt.Sprintf(`{"nftables":[{"counter":{"name":"c_abuse_drop","table":"uptimeforge_fw","packets":%d,"bytes":%d}},`+
+			`{"counter":{"name":"c_abuse_log","table":"uptimeforge_fw","packets":%d,"bytes":%d}},`+
+			`{"counter":{"name":"c_gov_log","table":"uptimeforge_fw","packets":%d,"bytes":%d}},`+
+			`{"counter":{"name":"c_torrent_odrop","table":"uptimeforge_fw","packets":%d,"bytes":%d}}]}`, k*137, k*137*60, k*9, k*9*600, k*21, k*21*80, k*43, k*43*300), nil
+	}
 }
 
 func startTCP() string {

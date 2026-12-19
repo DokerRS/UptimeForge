@@ -13,6 +13,7 @@ import { HostCharts } from '../components/HostCharts';
 import { clickableRow, notifyError, notifyOk, PageHeader, QueryError } from '../components/Misc';
 import { netText, ProbeForm, TokenModal, viaText } from '../components/ProbeForm';
 import { OnlineDot, VerdictBadge } from '../components/Status';
+import { ExitBadge, operatorName } from '../components/Operator';
 import { ago, bitrate, bytes, days, flag, ms, pct, since } from '../format';
 import { useCommon, useLang, useT } from '../i18n';
 import { hostPeak, hostText, reasonText } from '../reason';
@@ -29,7 +30,7 @@ const L = {
     no_metrics: 'Метрики хоста собирает агент. У проб через прокси их нет.', no_data: 'Нет данных за этот период',
     up: 'работает', down: 'не работает', pending: 'сбой, перепроверяем', nodata: 'нет данных', not_found: 'Проба не найдена',
     confirm: 'Удалить пробу «{0}»? Проверки с неё прекратятся.', rotate_confirm: 'Текущий агент отключится — его нужно будет запустить с новым токеном.',
-    host_since: 'Выше порога уже {0}', of: 'из {0}', deleted: 'Проба удалена', new_token: 'Новый токен', via: 'Прокси', never: 'Агент ещё ни разу не подключался. Покажем команду установки с новым токеном: прежний токен перестанет работать.',
+    host_since: 'Выше порога уже {0}', of: 'из {0}', deleted: 'Проба удалена', new_token: 'Новый токен', via: 'Прокси', exit: 'Мобильный выход', exit_ip: 'IP выхода', exit_net: 'Сеть выхода', exit_bought: 'Куплен как', exit_strict: 'строго: проверки не учитываются, пока выход не у того оператора', exit_now: 'Проверить сейчас', never: 'Агент ещё ни разу не подключался. Покажем команду установки с новым токеном: прежний токен перестанет работать.',
     never_viewer: 'Агент ещё ни разу не подключался.', show_install: 'Показать команду установки',
     more: 'Ещё действия', vcpu: '{0} vCPU', iowait_steal: 'iowait {0}% · steal {1}%', tcp_n: 'TCP {0}', load_failed: 'Не удалось загрузить серверы',
     network: 'Сеть', n_country: 'Страна', n_isp: 'Оператор', n_asn: 'ASN', n_ip: 'IP-адрес', n_ip_hint: 'Видят только администраторы', n_at: 'Определено {0}',
@@ -51,7 +52,7 @@ const L = {
     no_metrics: 'Host metrics come from the agent. Proxy probes have none.', no_data: 'No data for this period',
     up: 'up', down: 'down', pending: 'failed, rechecking', nodata: 'no data', not_found: 'Probe not found',
     confirm: 'Delete probe “{0}”? Checks from it will stop.', rotate_confirm: 'The running agent will be disconnected and must restart with the new token.',
-    host_since: 'Above the threshold for {0}', of: 'of {0}', deleted: 'Probe deleted', new_token: 'New token', via: 'Proxy', never: 'The agent has never connected. Get the install command with a new token: the previous token stops working.',
+    host_since: 'Above the threshold for {0}', of: 'of {0}', deleted: 'Probe deleted', new_token: 'New token', via: 'Proxy', exit: 'Mobile exit', exit_ip: 'Exit IP', exit_net: 'Exit network', exit_bought: 'Bought as', exit_strict: 'strict: checks do not count while the exit is on another operator', exit_now: 'Look up now', never: 'The agent has never connected. Get the install command with a new token: the previous token stops working.',
     never_viewer: 'The agent has never connected.', show_install: 'Show install command',
     more: 'More actions', vcpu: '{0} vCPU', iowait_steal: 'iowait {0}% · steal {1}%', tcp_n: 'TCP {0}', load_failed: 'Could not load the servers',
     network: 'Network', n_country: 'Country', n_isp: 'Operator', n_asn: 'ASN', n_ip: 'IP address', n_ip_hint: 'Only admins see it', n_at: 'Looked up {0}',
@@ -275,6 +276,22 @@ export default function ProbeDetail() {
       </Card>
 
       {p.network && <NetworkCard n={p.network} admin={isAdmin} />}
+      {p.config.mobile && (
+        <Card padding="lg">
+          <Group justify="space-between" mb="sm">
+            <Text fw={650}>{t('exit')}</Text>
+            {isAdmin && <Button size="xs" variant="light" onClick={async () => {
+              try { await api('POST', `/api/v1/probes/${enc(id)}/exit`); await queryClient.invalidateQueries(); } catch (e) { notifyError(e); }
+            }}>{t('exit_now')}</Button>}
+          </Group>
+          <SimpleGrid cols={{ base: 2, sm: 4 }} spacing="lg">
+            <Info label={t('exit')} value={p.exit ? <ExitBadge exit={p.exit} /> : undefined} />
+            <Info label={t('exit_ip')} value={p.exit?.ip ? <Text span ff="monospace" size="sm">{p.exit.ip} {flag(p.exit.country)}</Text> : undefined} />
+            <Info label={t('exit_net')} value={p.exit?.org ? `${p.exit.asn ? p.exit.asn.toUpperCase() + ' · ' : ''}${p.exit.org}` : undefined} />
+            <Info label={t('exit_bought')} value={p.config.mobile.operator ? `${operatorName(p.config.mobile.operator, lang)}${p.config.mobile.strict ? ' · ' + t('exit_strict') : ''}` : undefined} />
+          </SimpleGrid>
+        </Card>
+      )}
 
       {p.mode !== 'via' && !checker && <HostCharts id={id} cores={si?.cores} online={p.online} sentMetrics={!!(p.metrics_at || p.sysinfo)} />}
       {p.mode === 'via' && <Text c="dimmed" size="sm">{t('no_metrics')}</Text>}

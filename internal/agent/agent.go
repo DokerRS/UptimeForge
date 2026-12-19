@@ -87,6 +87,11 @@ type Config struct {
 	LauncherBuiltin string
 	// UpdateKeys verify updates; nil means update.ReleaseKeys. A test hook.
 	UpdateKeys []ed25519.PublicKey
+	// NoFirewall refuses the firewall the hub may send (UF_NO_FIREWALL=1):
+	// the machine's owner keeps the last word on its packet filter.
+	NoFirewall bool
+	// Nft runs nft; nil runs the system's. A test hook.
+	Nft func(ctx context.Context, script string, args ...string) (string, error)
 }
 
 // ErrRestart is returned by Run after an update was installed: the process
@@ -133,6 +138,9 @@ type Agent struct {
 	marked      atomic.Bool   // connected marker written
 	restart     chan struct{} // closed once an update is installed
 	restartOnce sync.Once
+
+	ctx context.Context // the agent's whole life, for work that outlives a connection
+	fw  *firewall
 }
 
 type sample struct {
@@ -147,6 +155,13 @@ func New(ctx context.Context, cfg Config, log *slog.Logger) *Agent {
 	a := &Agent{cfg: cfg, log: log, notify: make(chan struct{}, 1), liveSet: make(chan struct{}, 1), out: make(chan []byte, 16), runs: make(chan struct{}, maxRuns), restart: make(chan struct{}),
 		localRetry: publicIPRetry}
 	a.runner = runner.New(ctx, log, a.enqueue)
+	a.ctx = ctx
+	nft := nftRun(execNft)
+	if cfg.Nft != nil {
+		nft = cfg.Nft
+	}
+	a.fw = &firewall{nft: nft, refuse: cfg.NoFirewall, confirm: hubReachable(cfg.HubURL, a.hubClient), hubIPs: hubAddrs(cfg.HubURL),
+		send: a.sendFirewall}
 	a.runner.Deny(cfg.DenyTypes)
 	if cfg.MetricsInterval > 0 {
 		a.sys = sysmon.New(cfg.NICs)
@@ -334,6 +349,18 @@ func (a *Agent) Run(ctx context.Context) error {
 	if a.sys != nil {
 		go a.collect(ctx)
 	}
+	go func() {
+		t := time.NewTicker(time.Minute)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				a.fw.tick(ctx)
+			}
+		}
+	}()
 	backoff := time.Second
 	for {
 		start := time.Now()
@@ -395,7 +422,7 @@ func (a *Agent) session(ctx context.Context) error {
 	hello, _ := proto.Encode(proto.TypeHello, proto.Hello{
 		Proto: proto.Version, Version: version.Version, Hostname: host, OS: runtime.GOOS, Arch: runtime.GOARCH,
 		Launcher: a.cfg.Launcher, PublicIP: pub, PublicIPs: pubs,
-		Caps: []string{proto.CapPublicDial},
+		Caps: []string{proto.CapPublicDial, proto.CapFirewall},
 	})
 	if err := conn.Write(ctx, websocket.MessageText, hello); err != nil {
 		return err
@@ -478,6 +505,14 @@ func (a *Agent) readLoop(ctx context.Context, conn *websocket.Conn, client *http
 				a.chaseLocal(ctx, client) // the hello went out without a domestic answer
 			}
 			a.log.Info("assignment received", "probe", as.Probe, "checks", len(as.Checks))
+		case proto.TypeFirewall:
+			var fw proto.Firewall
+			if err := json.Unmarshal(env.Data, &fw); err != nil {
+				continue
+			}
+			// The agent's own context: a reconnect while the new table waits
+			// for its confirmation must not undo it.
+			go a.fw.apply(a.ctx, fw)
 		case proto.TypeLive:
 			var l proto.Live
 			if json.Unmarshal(env.Data, &l) == nil {
@@ -700,6 +735,25 @@ func (a *Agent) publicDeny(fromHub []string) []netip.Prefix {
 		}
 	}
 	return out
+}
+
+// sendFirewall queues a firewall status for the hub; one that cannot be
+// queued within a few seconds is dropped (the next minute sends another).
+func (a *Agent) sendFirewall(st proto.FirewallStatus) {
+	msg, err := proto.Encode(proto.TypeFirewallStatus, st)
+	if err != nil {
+		return
+	}
+	if st.Error != "" || st.Reverted != "" {
+		a.log.Warn("firewall", "error", st.Error, "reverted", st.Reverted)
+	} else if st.Applied {
+		a.log.Debug("firewall in force", "version", st.Version)
+	}
+	select {
+	case a.out <- msg:
+	case <-time.After(5 * time.Second):
+	case <-a.ctx.Done():
+	}
 }
 
 func (a *Agent) reply(ctx context.Context, id string, res checks.Result) {

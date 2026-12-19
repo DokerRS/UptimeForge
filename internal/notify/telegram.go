@@ -55,7 +55,7 @@ const (
 )
 
 // Events lists every routable event.
-var Events = []string{EventDown, EventBlocked, EventPartial, EventProbeOffline, EventProbeNoNet, EventSubscription, EventHost, EventUsersDrop, EventAbuse, EventTrial, EventResolved, EventRemind, EventReport}
+var Events = []string{EventDown, EventBlocked, EventPartial, EventProbeOffline, EventProbeNoNet, EventSubscription, EventHost, EventUsersDrop, EventAbuse, EventTrial, EventBans, EventFirewall, EventResolved, EventRemind, EventReport}
 
 // Route says where one kind of event goes. Zero values mean the main chat, no
 // topic, on, with sound.
@@ -449,6 +449,9 @@ func eventOf(inc *model.Incident, k model.Kind) string {
 	if k == model.KindNodeDown { // a server gone, the same as an agent gone
 		return EventProbeOffline
 	}
+	if k == model.KindExitMismatch { // the probe's network is wrong, as with no internet
+		return EventProbeNoNet
+	}
 	return string(k)
 }
 
@@ -689,6 +692,16 @@ func (t *Telegram) SendTest(ctx context.Context, event string) error {
 		return fmt.Errorf("unknown event %q", event)
 	}
 	to := t.route(event, nil)
+	if event == EventFirewall {
+		n := SampleFirewall()
+		_, err := t.sendCard(ctx, to, t.f.RichFirewall(n), t.f.Firewall(n), false, nil)
+		return err
+	}
+	if event == EventBans {
+		n := SampleBan()
+		_, err := t.sendCard(ctx, to, t.f.RichBan(n), t.f.Ban(n), false, nil)
+		return err
+	}
 	if event == EventTrial {
 		n := SampleTrial()
 		_, err := t.sendCard(ctx, to, t.f.RichTrial(n), t.f.Trial(n), false, nil)

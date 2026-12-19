@@ -73,6 +73,10 @@ type Hub struct {
 	net      hubNet
 	netWake  chan struct{}
 
+	// The central firewall (firewall.go).
+	fwPolicy *FirewallPolicy
+	fwHook   func(id, name string, st proto.FirewallStatus)
+
 	pmu     sync.Mutex
 	pending map[string]chan checks.Result // run-once requests waiting for agents
 
@@ -122,6 +126,16 @@ type probe struct {
 	// home is a trusted checker's verified home network (SetSplitNetwork):
 	// its labels stick to it while reports cannot say otherwise.
 	home *geoip.Network
+	// exit is where a mobile proxy probe's traffic leaves (SetExit);
+	// wrongExit: it left on another operator than bought, under Strict.
+	exit      *ExitView
+	wrongExit bool
+	// Firewall (firewall.go): the version sent on this connection, the
+	// agent's last report, and whether it was ever sent one enabled.
+	fwSent   string
+	fwStatus *proto.FirewallStatus
+	fwAt     time.Time
+	fwEver   bool
 
 	// Live metrics (live.go).
 	watchers  map[chan proto.Metrics]struct{}
@@ -282,6 +296,7 @@ func (h *Hub) Apply(cfg *Config) error {
 			h.closeWatchers(p) // turned checker or via: nothing of ours to watch any more
 		}
 		keepNetworkLabels(p)
+		keepExitLabel(p)
 		if pc.Virtual() {
 			if p.conn != nil {
 				p.conn.cancel()
@@ -306,7 +321,9 @@ func (h *Hub) Apply(cfg *Config) error {
 		h.closeWatchers(p)
 		delete(h.probes, id)
 	}
+	h.settleExits(now)
 	h.rebuild()
+	h.pushFirewalls()
 	h.syncSubscriptions()
 	return nil
 }

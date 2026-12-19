@@ -184,6 +184,11 @@ func redactSpec(s checks.Spec) checks.Spec {
 		if c.Outbound != nil {
 			c.Outbound = redactTree(c.Outbound).(map[string]any)
 		}
+		// A device id and request headers may stand for a login; "off" is a setting.
+		if c.HWID != "" && c.HWID != "off" {
+			c.HWID = hidden
+		}
+		c.Headers = redactHeaders(c.Headers)
 		s.Xray = &c
 	}
 	if m := s.MTProto; m != nil {
@@ -297,6 +302,11 @@ func redactProbeStatus(ps []hub.ProbeStatus) {
 				}
 			}
 			ps[i].Network = &c
+		}
+		if e := ps[i].Exit; e != nil {
+			c := *e
+			c.IP, c.Error = "", "" // the error may name the proxy's host
+			ps[i].Exit = &c
 		}
 	}
 }

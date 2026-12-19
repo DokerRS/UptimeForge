@@ -82,6 +82,27 @@ probes:
   #   name: Mobile proxy · RU
   #   via: socks5://${UF_PROXY_USER}:${UF_PROXY_PASS}@1.2.3.4:1080
   #   labels: {country: ru, kind: mobile, isp: mobile-isp}
+  #   # Watch it as a mobile exit: the hub looks up the exit address every
+  #   # `every`, labels the probe operator=<id> and, with strict, keeps it out
+  #   # of verdicts while the pool hands out another operator.
+  #   mobile:
+  #     operator: mts          # mts beeline megafon t2 yota rostelecom motiv win kcell beeline-kz tele2-kz a1-by mts-by life-by other
+  #     every: 10m
+  #     strict: true
+  #     # light: false         # default on: no real-browser checks through it
+  #     # min_interval: 2m     # stretch checks through it to at least this
+
+  # The central firewall (Firewall page) is opt-in per server agent; the lists
+  # themselves are set in the UI. The agent keeps them in its own nftables
+  # table (inet uptimeforge_fw); UF_NO_FIREWALL=1 on the server refuses it.
+  # - id: de-dc
+  #   firewall:
+  #     enabled: true
+  #     categories: [abuse, scanners]   # empty: every enabled one
+  #     log_only_ports: [443]           # count hits, never cut (default [443])
+  #     allow: [203.0.113.5]            # never dropped on this server
+  # Direction (in/out/both), ports and BitTorrent signatures are set per
+  # category on the Firewall page.
 
 checks:
   # Every config of a canary user, exactly as clients get it. Re-fetched every
@@ -94,8 +115,21 @@ checks:
     refresh: 10m
     xray:
       subscription: ${UF_CANARY_SUB_URL}
-      user_agent: "v2rayN/7.0"     # panels choose the format by User-Agent
-      # filter: "Germany|Netherlands" # regex on config names
+      # Panels choose the format and host list by User-Agent: Happ and INCY get
+      # Xray JSON with balancers, v2rayN a list of links.
+      user_agent: "Happ/6.6.0/ios/2612071357505"
+      headers:                      # sent after the defaults; an empty value drops one
+        x-device-os: iOS
+        x-device-model: iPhone18,2
+      # hwid: my-canary             # empty: a stable id from the URL; off: none
+      # filter: "Germany|Netherlands" # keep only configs whose name matches (regex)
+      # exclude: "HY2|Test"         # then drop those whose name matches
+      # protocols: [vless, trojan]  # only these protocols
+      # balancers: first            # all (default): every server of a balancer; first: only the main one
+      # keep_stubs: true            # also check hosts on 127.0.0.1 / 0.0.0.0 / port 0 (notice lines)
+      # group_by: country           # subscription (default), config, country (flag), protocol, host
+      # name_template: "{country} {config} · {protocol}"  # {name} {config} {tag} {protocol} {host} {port} {endpoint} {country} {n}
+      # max_configs: 50             # cap on configs that become checks
       heavy_every: 5                # every 5th run downloads 128 KB: catches the ~16 KB DPI freeze
       download_bytes: 131072
 

@@ -36,6 +36,8 @@ func Samples(now time.Time) map[string]*model.Incident {
 			Host: &model.HostValue{Metric: "cpu", Value: 96, Peak: 99, Above: 90, For: 300}, Started: start},
 		"probe_offline": {Key: "probe:p", Name: "Дом · Москва", Type: "probe", Kind: model.KindProbeOffline, Worst: model.KindProbeOffline, Severity: model.Warning,
 			Lines: []model.ProbeLine{{Probe: "p", Name: "Дом · Москва", Region: "ru", Reason: "offline"}}, Started: start, Note: start.Format(time.RFC3339)},
+		"exit_mismatch": {Key: "exit:mts-1", Name: "МТС · мобильный 1", Type: "probe", Kind: model.KindExitMismatch, Worst: model.KindExitMismatch, Severity: model.Warning,
+			Lines: []model.ProbeLine{{Probe: "mts-1", Name: "МТС · мобильный 1", Region: "ru", Reason: "exit_operator", Error: "beeline ≠ mts"}}, Started: start},
 		"subscription": {Key: "sub:canary", Name: "Подписка", Type: "subscription", Kind: model.KindDown, Worst: model.KindDown, Severity: model.Critical,
 			Lines: []model.ProbeLine{{Name: "hub", Error: "HTTP 502"}}, Started: start},
 		"agent_update": {Key: "update:agents", Name: "uptimeforge-agent 0.2.0", Type: "update", Kind: model.KindAgentUpdate, Worst: model.KindAgentUpdate,
@@ -45,7 +47,7 @@ func Samples(now time.Time) map[string]*model.Incident {
 
 // templateKinds are the kinds a card template can be set for on its own.
 var templateKinds = []model.Kind{model.KindDown, model.KindBlocked, model.KindPartial, model.KindProbeOffline,
-	model.KindProbeNoNet, model.KindHost, model.KindUsersDrop, model.KindNodeDown, model.KindAgentUpdate}
+	model.KindProbeNoNet, model.KindExitMismatch, model.KindHost, model.KindUsersDrop, model.KindNodeDown, model.KindAgentUpdate}
 
 // SplitTemplateKey reads "card.down" as the base key and the kind.
 func SplitTemplateKey(k TemplateKey) (TemplateKey, model.Kind, error) {

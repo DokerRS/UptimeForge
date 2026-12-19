@@ -125,6 +125,9 @@ type XrayParams struct {
 	Subscription string `json:"subscription,omitempty" yaml:"subscription,omitempty"`
 	UserAgent    string `json:"user_agent,omitempty" yaml:"user_agent,omitempty"`
 	Filter       string `json:"filter,omitempty" yaml:"filter,omitempty"`
+	// How a subscription is fetched and laid out; the hub reads these and
+	// clears them from the per-config specs agents get.
+	SubscriptionOptions `yaml:",inline"`
 
 	URL           string   `json:"url,omitempty" yaml:"url,omitempty"`
 	DownloadURL   string   `json:"download_url,omitempty" yaml:"download_url,omitempty"`
@@ -133,6 +136,34 @@ type XrayParams struct {
 	StallTimeout  Duration `json:"stall_timeout,omitempty" yaml:"stall_timeout,omitempty"`
 	Egress        *bool    `json:"egress,omitempty" yaml:"egress,omitempty"`
 	ExpectEgress  []string `json:"expect_egress,omitempty" yaml:"expect_egress,omitempty"`
+}
+
+// SubscriptionOptions tune a subscription check.
+type SubscriptionOptions struct {
+	// HWID is the device id sent as x-hwid: empty derives a stable one from
+	// the URL, "off" sends none.
+	HWID string `json:"hwid,omitempty" yaml:"hwid,omitempty"`
+	// Headers are extra request headers (x-device-os, x-ver-os…); an empty
+	// value drops a default one.
+	Headers map[string]string `json:"headers,omitempty" yaml:"headers,omitempty"`
+	// Exclude drops configs whose name matches (regex), after Filter.
+	Exclude string `json:"exclude,omitempty" yaml:"exclude,omitempty"`
+	// Protocols keeps only these (vless, trojan, vmess, shadowsocks, hysteria…).
+	Protocols []string `json:"protocols,omitempty" yaml:"protocols,omitempty"`
+	// Balancers: "all" (default) checks every server of a balancer config,
+	// "first" only its first one.
+	Balancers string `json:"balancers,omitempty" yaml:"balancers,omitempty"`
+	// KeepStubs also checks hosts that point nowhere (127.0.0.1, 0.0.0.0,
+	// port 0): panels use them for notice lines.
+	KeepStubs bool `json:"keep_stubs,omitempty" yaml:"keep_stubs,omitempty"`
+	// GroupBy sets each config's group: "" (the subscription's group),
+	// "config", "country" (the flag in its name), "protocol" or "host".
+	GroupBy string `json:"group_by,omitempty" yaml:"group_by,omitempty"`
+	// NameTemplate names each config: {name}, {config}, {tag}, {protocol},
+	// {host}, {port}, {endpoint}, {country}, {n}. Default "{name}".
+	NameTemplate string `json:"name_template,omitempty" yaml:"name_template,omitempty"`
+	// MaxConfigs caps how many configs become checks (0: no cap).
+	MaxConfigs int `json:"max_configs,omitempty" yaml:"max_configs,omitempty"`
 }
 
 type MTProtoParams struct {

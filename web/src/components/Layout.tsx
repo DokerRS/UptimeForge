@@ -4,7 +4,7 @@ import {
 import { useDisclosure } from '@mantine/hooks';
 import {
   IconActivityHeartbeat, IconAlertTriangle, IconBell, IconTemplate, IconLayoutDashboard, IconPalette,
-  IconApi, IconSettings, IconShieldCheck, IconShieldLock, IconUsers, IconWorldWww, IconFlask2, IconAffiliate, IconWorldSearch, IconRoute,
+  IconApi, IconSettings, IconShieldCheck, IconShieldLock, IconUsers, IconWorldWww, IconFlask2, IconAffiliate, IconWorldSearch, IconRoute, IconShieldOff, IconWall,
 } from '@tabler/icons-react';
 import { useEffect, useId, type ComponentType, type ReactNode } from 'react';
 import { NavLink as RouterLink, useLocation } from 'react-router';
@@ -17,14 +17,14 @@ import { ThemePicker } from './ThemePicker';
 const L = {
   ru: {
     overview: 'Обзор', home: 'Главная', monitoring: 'Мониторинг', checks: 'Проверки', probes: 'Серверы и пробы', checkers: 'Агенты проверок', incidents: 'Инциденты',
-    tools: 'Инструменты', checker: 'Проверка конфигов', remnawave: 'Remnawave', bridges: 'Карта мостов', abuse: 'Антифрод',
+    tools: 'Инструменты', checker: 'Проверка конфигов', remnawave: 'Remnawave', bridges: 'Карта мостов', abuse: 'Антифрод', bans: 'ТСПУ / баны IP', firewall: 'Фаервол',
     settings: 'Настройки', status_pages: 'Статус-страницы', users: 'Пользователи', api: 'API', general: 'Общие',
     theme: 'Внешний вид', alerts: 'Уведомления', rules: 'Правила', templates: 'Шаблоны',
     open_menu: 'Открыть меню', close_menu: 'Закрыть меню',
   },
   en: {
     overview: 'Overview', home: 'Dashboard', monitoring: 'Monitoring', checks: 'Checks', probes: 'Servers & probes', checkers: 'Checker agents', incidents: 'Incidents',
-    tools: 'Tools', checker: 'Config checker', remnawave: 'Remnawave', bridges: 'Bridge map', abuse: 'Antifraud',
+    tools: 'Tools', checker: 'Config checker', remnawave: 'Remnawave', bridges: 'Bridge map', abuse: 'Antifraud', bans: 'TSPU / IP bans', firewall: 'Firewall',
     settings: 'Settings', status_pages: 'Status pages', users: 'Users', api: 'API', general: 'General',
     theme: 'Appearance', alerts: 'Notifications', rules: 'Rules', templates: 'Templates',
     open_menu: 'Open the menu', close_menu: 'Close the menu',
@@ -119,6 +119,8 @@ export function Layout({ children }: { children: ReactNode }) {
           <Item to="/checks" icon={IconShieldCheck} label={t('checks')} onClick={close} />
           <Item to="/checkers" icon={IconWorldSearch} label={t('checkers')} onClick={close} />
           <Item to="/telegram-proxy" icon={TelegramLogo} label="Telegram Proxy" onClick={close} />
+          <Item to="/bans" icon={IconShieldOff} label={t('bans')} onClick={close} />
+          <Item to="/firewall" icon={IconWall} label={t('firewall')} onClick={close} />
           <Item
             to="/incidents"
             icon={IconAlertTriangle}

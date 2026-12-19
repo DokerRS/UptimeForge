@@ -66,6 +66,9 @@ type App struct {
 	rw          remnawaveState
 	abuse       abuseRun
 	trials      trialsRun
+	bans        banRun
+	mobile      mobileLookups
+	fw          fwRun
 	nodes       nodeSnapshot
 	addrs       nodeAddrs // what the nodes' host names resolve to
 	geo         geoDB
@@ -343,9 +346,10 @@ func (a *App) Run(ctx context.Context) error {
 	a.ctx = ctx
 	a.syncNotifiers(a.Hub.Config())
 	a.mu.Unlock()
+	a.Hub.OnFirewallProblem(a.firewallProblem)
 
 	var wg sync.WaitGroup
-	wg.Add(8)
+	wg.Add(11)
 	go func() { defer wg.Done(); a.rec.run(ctx, a.Store, a.Log) }()
 	go func() { defer wg.Done(); a.keepGeo(ctx, sleepCtx) }()
 	go func() { defer wg.Done(); a.pollRemnawave(ctx) }()
@@ -354,6 +358,9 @@ func (a *App) Run(ctx context.Context) error {
 	go func() { defer wg.Done(); a.reportLoop(ctx) }()
 	go func() { defer wg.Done(); a.pollStatusRelay(ctx) }()
 	go func() { defer wg.Done(); a.pollBridges(ctx) }()
+	go func() { defer wg.Done(); a.pollBans(ctx) }()
+	go func() { defer wg.Done(); a.pollMobile(ctx) }()
+	go func() { defer wg.Done(); a.pollFirewall(ctx) }()
 	err := a.Hub.Run(ctx)
 	wg.Wait()
 	a.Store.Close()

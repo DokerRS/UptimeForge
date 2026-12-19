@@ -14,6 +14,7 @@ import { checkText } from './checkText';
 import { CopyBlock, notifyOk } from './Misc';
 import { carriesSecrets, ProbePicker } from './ProbePicker';
 import { catalogKey, CheckFields, clean, ownSettings, withType } from './checks/CheckFields';
+import { SubscriptionFields } from './checks/SubscriptionFields';
 
 const L = {
   ru: {
@@ -24,8 +25,6 @@ const L = {
     tags: 'Метки', tags_hint: 'de, vless, critical: для фильтров и правил уведомлений. Enter добавляет метку',
     source: 'Источник', src_link: 'Ссылка', src_sub: 'Подписка', src_json: 'Outbound JSON',
     link: 'Ссылка на конфиг', link_ph: 'vless://… vmess://… trojan://… ss://… hy2://…',
-    sub: 'URL подписки', sub_hint: 'Каждый конфиг подписки станет отдельной проверкой. Берите подписку тестового пользователя.',
-    ua: 'User-Agent', ua_hint: 'Панели отдают разный формат в зависимости от клиента', filter: 'Фильтр по имени (regex)', refresh: 'Обновлять подписку каждые',
     outbound: 'Xray outbound (JSON)', advanced: 'Тонкая настройка', probe_url: 'URL лёгкой проверки', dl_url: 'URL для загрузки',
     dl_bytes: 'Сколько качать, байт', heavy: 'Загрузка каждые N прогонов', heavy_hint: 'Ловит обрыв соединения на ~16 КБ (ТСПУ). 0 значит по умолчанию (5), -1 значит никогда',
     stall: 'Обрыв, если нет данных дольше', egress: 'Ожидаемый IP выхода', egress_hint: 'IP или подсеть, Enter после каждого',
@@ -47,8 +46,6 @@ const L = {
     tags: 'Tags', tags_hint: 'de, vless, critical: for filters and alert rules. Enter adds a tag',
     source: 'Source', src_link: 'Link', src_sub: 'Subscription', src_json: 'Outbound JSON',
     link: 'Config link', link_ph: 'vless://… vmess://… trojan://… ss://… hy2://…',
-    sub: 'Subscription URL', sub_hint: 'Every config in it becomes its own check. Use a canary user’s subscription.',
-    ua: 'User-Agent', ua_hint: 'Panels serve different formats per client', filter: 'Name filter (regex)', refresh: 'Refresh the subscription every',
     outbound: 'Xray outbound (JSON)', advanced: 'Fine tuning', probe_url: 'Light probe URL', dl_url: 'Download URL',
     dl_bytes: 'Bytes to download', heavy: 'Download every N runs', heavy_hint: 'Catches the ~16 KB DPI freeze. 0 = default (5), -1 = never',
     stall: 'Stalled if no data for', egress: 'Expected exit IP', egress_hint: 'IP or CIDR, press Enter after each',
@@ -77,7 +74,8 @@ function durationOptions(presets: string[], current?: string) {
   const all = cur && !presets.includes(cur) ? [...presets, cur].sort((a, b) => parseGoDuration(a) - parseGoDuration(b)) : presets;
   return all.map((x) => ({ value: x, label: x }));
 }
-const uaPresets = ['v2rayN/7.0', 'Happ/2.0', 'Streisand/1.0', 'clash-verge/2.0', 'sing-box/1.11'];
+/** The settings only a subscription has; a link or JSON check drops them. */
+const subKeys = ['subscription', 'user_agent', 'filter', 'hwid', 'headers', 'exclude', 'protocols', 'balancers', 'keep_stubs', 'group_by', 'name_template', 'max_configs'] as const;
 
 function slugify(s: string) {
   const map: Record<string, string> = { а: 'a', б: 'b', в: 'v', г: 'g', д: 'd', е: 'e', ё: 'e', ж: 'zh', з: 'z', и: 'i', й: 'y', к: 'k', л: 'l', м: 'm', н: 'n', о: 'o', п: 'p', р: 'r', с: 's', т: 't', у: 'u', ф: 'f', х: 'h', ц: 'c', ч: 'ch', ш: 'sh', щ: 'sch', ы: 'y', э: 'e', ю: 'yu', я: 'ya' };
@@ -164,7 +162,7 @@ export function CheckForm({ initial, opened, onClose }: { initial?: CheckConfig;
     if (d.type === 'xray') {
       const x = { ...(d.xray ?? {}) };
       if (src !== 'link') delete x.link;
-      if (src !== 'sub') { delete x.subscription; delete x.user_agent; delete x.filter; }
+      if (src !== 'sub') for (const k of subKeys) delete x[k];
       if (src === 'json') {
         try {
           x.outbound = JSON.parse(json);
@@ -179,6 +177,8 @@ export function CheckForm({ initial, opened, onClose }: { initial?: CheckConfig;
     setBusy(true);
     try {
       const payload = clean(body);
+      // An empty header value drops a default one: clean() must not take it away.
+      if (payload.xray && body.xray?.headers) payload.xray.headers = body.xray.headers;
       if (editing) await api('PUT', `/api/v1/checks/${encodeURIComponent(d.id)}`, payload);
       else await api('POST', '/api/v1/checks', payload);
       await queryClient.invalidateQueries();
@@ -241,14 +241,8 @@ export function CheckForm({ initial, opened, onClose }: { initial?: CheckConfig;
                 value={d.xray?.link ?? ''} onChange={(e) => set({ xray: { ...d.xray, link: e.currentTarget.value.trim() } })} required />
             )}
             {src === 'sub' && (
-              <>
-                <TextInput label={t('sub')} description={t('sub_hint')} value={d.xray?.subscription ?? ''} onChange={(e) => set({ xray: { ...d.xray, subscription: e.currentTarget.value.trim() } })} required />
-                <Group grow align="flex-start">
-                  <Autocomplete label={t('ua')} description={t('ua_hint')} data={uaPresets} value={d.xray?.user_agent ?? ''} onChange={(v) => set({ xray: { ...d.xray, user_agent: v } })} />
-                  <TextInput label={t('filter')} value={d.xray?.filter ?? ''} onChange={(e) => set({ xray: { ...d.xray, filter: e.currentTarget.value } })} />
-                </Group>
-                <Select label={t('refresh')} data={durationOptions(refreshes, d.refresh)} value={compactDuration(d.refresh) || '10m'} onChange={(v) => set({ refresh: v ?? '' })} />
-              </>
+              <SubscriptionFields check={d} x={d.xray ?? {}} setX={(x) => set({ xray: x })}
+                refresh={compactDuration(d.refresh) || '10m'} setRefresh={(v) => set({ refresh: v })} refreshOptions={durationOptions(refreshes, d.refresh)} />
             )}
             {src === 'json' && <JsonInput label={t('outbound')} autosize minRows={8} maxRows={18} formatOnBlur value={json} onChange={setJson} />}
             <Accordion variant="contained" radius="md">

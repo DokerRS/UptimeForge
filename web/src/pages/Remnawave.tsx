@@ -88,7 +88,7 @@ function delta(b: BaseStat, caption: string) {
   return { value: `${negative ? '−' : '+'}${size(abs)}`, negative, caption };
 }
 
-const rank: Record<string, number> = { down: 5, blocked: 4, partial: 3, probe_offline: 2, probe_no_net: 2, host: 2, users_drop: 4, node_down: 4, ok: 1, unknown: 0, paused: 0 };
+const rank: Record<string, number> = { down: 5, blocked: 4, partial: 3, probe_offline: 2, probe_no_net: 2, exit_mismatch: 2, host: 2, users_drop: 4, node_down: 4, ok: 1, unknown: 0, paused: 0 };
 
 function escapeRe(s: string) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

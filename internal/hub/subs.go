@@ -1,17 +1,21 @@
 package hub
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/wh3r3ar3you/uptimeforge/internal/checks"
 	"github.com/wh3r3ar3you/uptimeforge/internal/model"
 	"github.com/wh3r3ar3you/uptimeforge/internal/xray"
 )
@@ -59,13 +63,9 @@ func (h *Hub) watchSubscription(ctx context.Context, parent CheckConfig) {
 	if refresh <= 0 {
 		refresh = 10 * time.Minute
 	}
-	var filter *regexp.Regexp
-	if parent.Xray.Filter != "" {
-		filter = regexp.MustCompile(parent.Xray.Filter) // validated in normalize
-	}
 	failures := 0
 	for {
-		failures = h.refreshSubscription(ctx, parent, filter, failures)
+		failures = h.refreshSubscription(ctx, parent, failures)
 		// A failed fetch is retried soon (5s, 10s, 20s…): a panel restart must
 		// not leave the configs unmonitored for a whole refresh period.
 		wait := refresh
@@ -84,7 +84,7 @@ func (h *Hub) watchSubscription(ctx context.Context, parent CheckConfig) {
 // count of consecutive failures. Until the first successful fetch the last
 // good copy from disk is monitored, so a restart during a panel outage still
 // checks every config.
-func (h *Hub) refreshSubscription(ctx context.Context, parent CheckConfig, filter *regexp.Regexp, failures int) (n int) {
+func (h *Hub) refreshSubscription(ctx context.Context, parent CheckConfig, failures int) (n int) {
 	defer func() {
 		if r := recover(); r != nil {
 			h.log.Error("subscription refresh crashed", "check", parent.ID, "panic", r)
@@ -92,7 +92,7 @@ func (h *Hub) refreshSubscription(ctx context.Context, parent CheckConfig, filte
 		}
 	}()
 	fctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	entries, err := xray.FetchSubscription(fctx, h.httpc, parent.Xray.Subscription, parent.Xray.UserAgent)
+	entries, err := xray.FetchSubscriptionWith(fctx, h.httpc, parent.Xray.Subscription, fetchOptions(parent.Xray))
 	cancel()
 	if ctx.Err() != nil {
 		return failures
@@ -114,7 +114,7 @@ func (h *Hub) refreshSubscription(ctx context.Context, parent CheckConfig, filte
 		h.log.Warn("subscription fetch failed", "check", parent.ID, "attempt", failures, "err", err)
 		if _, ok := h.subs[parent.ID]; !ok {
 			if cached := loadSubCache(cache, parent.Xray.Subscription); len(cached) > 0 {
-				h.subs[parent.ID] = h.expand(parent, cached, filter)
+				h.subs[parent.ID] = h.expand(parent, cached)
 				h.rebuild()
 				h.log.Info("subscription restored from cache", "check", parent.ID, "configs", len(h.subs[parent.ID]))
 			}
@@ -126,7 +126,7 @@ func (h *Hub) refreshSubscription(ctx context.Context, parent CheckConfig, filte
 		}
 		return failures
 	}
-	h.subs[parent.ID] = h.expand(parent, entries, filter)
+	h.subs[parent.ID] = h.expand(parent, entries)
 	h.transition("sub:"+parent.ID, model.KindOK, "", nil, m, now)
 	h.rebuild()
 	h.log.Info("subscription refreshed", "check", parent.ID, "configs", len(h.subs[parent.ID]))
@@ -182,49 +182,173 @@ func saveSubCache(path, url string, entries []xray.Entry) error {
 	return os.Rename(tmp, path)
 }
 
-// expand turns subscription entries into one check per config. IDs derive
-// from the endpoint so they survive reordering and renaming in the panel.
-// Configs sharing an endpoint (one CDN front, many SNIs) each get a suffix
-// from their whole outbound, so none of them depends on the order either;
-// exact duplicates are numbered. IDs are unique.
-func (h *Hub) expand(parent CheckConfig, entries []xray.Entry, filter *regexp.Regexp) []CheckConfig {
+// fetchOptions shapes the subscription request from the check's settings.
+func fetchOptions(x *checks.XrayParams) xray.FetchOptions {
+	return xray.FetchOptions{UserAgent: x.UserAgent, HWID: x.HWID, Headers: x.Headers}
+}
+
+// SubPlanRow is one config of a subscription and what becomes of it: a
+// check (Skip empty) or left out, and why: filter, exclude, protocol, stub,
+// balancer, limit.
+type SubPlanRow struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Group    string `json:"group,omitempty"`
+	Config   string `json:"config,omitempty"`
+	Tag      string `json:"tag,omitempty"`
+	Protocol string `json:"protocol"`
+	Endpoint string `json:"endpoint"`
+	Skip     string `json:"skip,omitempty"`
+
+	entry xray.Entry
+}
+
+// planSubscription decides, for every entry, whether it becomes a check and
+// under which id, name and group. IDs derive from the endpoint so they
+// survive reordering and renaming in the panel, and renaming by the name
+// template: configs sharing an endpoint (one CDN front, many SNIs) each get
+// a suffix from their whole outbound, so none of them depends on the order
+// either; exact duplicates are numbered. IDs are unique.
+func (h *Hub) planSubscription(parent CheckConfig, entries []xray.Entry) []SubPlanRow {
+	x := parent.Xray
 	group := parent.Group
 	if group == "" {
 		group = parent.Name
 	}
-	var kept []xray.Entry
+	var filter, exclude *regexp.Regexp
+	if x.Filter != "" {
+		filter = regexp.MustCompile(x.Filter) // validated in normalize
+	}
+	if x.Exclude != "" {
+		exclude = regexp.MustCompile(x.Exclude)
+	}
+	rows := make([]SubPlanRow, len(entries))
 	shared := map[string]int{}
-	for _, e := range entries {
-		if filter != nil && !filter.MatchString(e.Name) {
-			continue
+	kept := 0
+	for i, e := range entries {
+		proto := e.Protocol
+		if proto == "" {
+			proto, _ = e.Outbound["protocol"].(string)
+			proto = strings.ToLower(proto)
 		}
-		kept = append(kept, e)
-		shared[slug(e.Endpoint)]++
+		r := SubPlanRow{Name: e.Name, Config: cmp.Or(e.Config, e.Name), Tag: e.Tag, Protocol: proto, Endpoint: e.Endpoint, entry: e}
+		switch {
+		case filter != nil && !filter.MatchString(e.Name):
+			r.Skip = "filter"
+		case exclude != nil && exclude.MatchString(e.Name):
+			r.Skip = "exclude"
+		case len(x.Protocols) > 0 && !slices.ContainsFunc(x.Protocols, func(p string) bool { return strings.EqualFold(p, proto) }):
+			r.Skip = "protocol"
+		case !x.KeepStubs && xray.StubEndpoint(e.Endpoint):
+			r.Skip = "stub"
+		case x.Balancers == "first" && e.Member > 0:
+			r.Skip = "balancer"
+		case x.MaxConfigs > 0 && kept >= x.MaxConfigs:
+			r.Skip = "limit"
+		default:
+			kept++
+			shared[slug(e.Endpoint)]++
+		}
+		rows[i] = r
 	}
 	seen := map[string]bool{}
-	var out []CheckConfig
-	for _, e := range kept {
+	n := 0
+	for i := range rows {
+		r := &rows[i]
+		if r.Skip != "" {
+			continue
+		}
+		n++
+		e := r.entry
 		id := parent.ID + "/" + slug(e.Endpoint)
 		if shared[slug(e.Endpoint)] > 1 {
 			b, _ := json.Marshal(e.Outbound) // map keys are sorted: stable
 			sum := sha256.Sum256(b)
 			id += "-" + hex.EncodeToString(sum[:3])
 		}
-		for n, base := 2, id; seen[id]; n++ {
-			id = fmt.Sprintf("%s-%d", base, n)
+		for k, base := 2, id; seen[id]; k++ {
+			id = fmt.Sprintf("%s-%d", base, k)
 		}
 		seen[id] = true
+		r.ID = id
+		r.Name = subName(x.NameTemplate, e, r.Config, r.Protocol, n)
+		r.Group = subGroup(x.GroupBy, e, r.Config, r.Protocol, group)
+	}
+	return rows
+}
+
+// expand turns subscription entries into one check per kept config.
+func (h *Hub) expand(parent CheckConfig, entries []xray.Entry) []CheckConfig {
+	var out []CheckConfig
+	for _, r := range h.planSubscription(parent, entries) {
+		if r.Skip != "" {
+			continue
+		}
 		c := parent
 		x := *parent.Xray
-		x.Subscription, x.Link, x.Outbound = "", "", e.Outbound
+		x.Subscription, x.UserAgent, x.Filter, x.Link, x.Outbound = "", "", "", "", r.entry.Outbound
+		x.SubscriptionOptions = checks.SubscriptionOptions{}
 		c.Xray = &x
-		c.ID, c.Name, c.Group, c.parent = id, e.Name, group, parent.ID
+		c.ID, c.Name, c.Group, c.parent = r.ID, r.Name, r.Group, parent.ID
 		c = h.cfg.withDefaults(c)
-		proto, _ := e.Outbound["protocol"].(string)
-		c.target = strings.ToUpper(proto) + " · " + e.Endpoint
+		c.target = strings.ToUpper(r.Protocol) + " · " + r.Endpoint
 		out = append(out, c)
 	}
 	return out
+}
+
+// countryFlag finds the first flag emoji (a pair of regional indicators).
+func countryFlag(s string) string {
+	rs := []rune(s)
+	for i := 0; i+1 < len(rs); i++ {
+		if isRegional(rs[i]) && isRegional(rs[i+1]) {
+			return string(rs[i : i+2])
+		}
+	}
+	return ""
+}
+
+func isRegional(r rune) bool { return r >= 0x1F1E6 && r <= 0x1F1FF }
+
+func splitEndpoint(ep string) (host, port string) {
+	host, port, err := net.SplitHostPort(ep)
+	if err != nil {
+		return ep, ""
+	}
+	return host, port
+}
+
+var spaces = regexp.MustCompile(`\s{2,}`)
+
+// subName fills the name template; an empty template keeps the config's name.
+func subName(tpl string, e xray.Entry, config, proto string, n int) string {
+	if tpl == "" {
+		return e.Name
+	}
+	host, port := splitEndpoint(e.Endpoint)
+	out := strings.NewReplacer(
+		"{name}", e.Name, "{config}", config, "{tag}", e.Tag, "{protocol}", strings.ToUpper(proto),
+		"{host}", host, "{port}", port, "{endpoint}", e.Endpoint,
+		"{country}", countryFlag(cmp.Or(e.Name, config)), "{n}", fmt.Sprint(n),
+	).Replace(tpl)
+	out = strings.TrimSpace(spaces.ReplaceAllString(out, " "))
+	return cmp.Or(out, e.Name)
+}
+
+// subGroup picks the group a config shows under.
+func subGroup(by string, e xray.Entry, config, proto, fallback string) string {
+	var g string
+	switch by {
+	case "config":
+		g = config
+	case "country":
+		g = countryFlag(cmp.Or(e.Name, config))
+	case "protocol":
+		g = strings.ToUpper(proto)
+	case "host":
+		g, _ = splitEndpoint(e.Endpoint)
+	}
+	return cmp.Or(g, fallback)
 }
 
 var nonSlug = regexp.MustCompile(`[^a-z0-9]+`)
@@ -241,4 +365,28 @@ func redactURL(u string) string {
 		}
 	}
 	return u
+}
+
+// PreviewSubscription fetches a subscription the way its check would and
+// tells what becomes of every config, without saving or monitoring anything.
+func (h *Hub) PreviewSubscription(ctx context.Context, parent CheckConfig) ([]SubPlanRow, error) {
+	if parent.Xray == nil || strings.TrimSpace(parent.Xray.Subscription) == "" {
+		return nil, fmt.Errorf("subscription URL is empty")
+	}
+	x := *parent.Xray
+	x.Subscription = strings.TrimSpace(x.Subscription)
+	if err := normalizeSubscription(&x); err != nil {
+		return nil, err
+	}
+	parent.Xray = &x
+	if parent.ID == "" {
+		parent.ID = "sub"
+	}
+	fctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	entries, err := xray.FetchSubscriptionWith(fctx, h.httpc, x.Subscription, fetchOptions(&x))
+	if err != nil {
+		return nil, err
+	}
+	return h.planSubscription(parent, entries), nil
 }

@@ -24,6 +24,8 @@ type runRequest struct {
 	Probes    []string `json:"probes"`
 	Mode      string   `json:"mode"` // "auto" or "subscription"
 	UserAgent string   `json:"user_agent"`
+	// Headers go with the subscription request (a client's device headers).
+	Headers map[string]string `json:"headers"`
 	// Check is a check typed in the form's own fields (a port, a ping, a DNS
 	// name…); it takes the place of Target.
 	Check *checks.Spec `json:"check"`
@@ -204,8 +206,15 @@ func (s *Server) runTool(w http.ResponseWriter, r *http.Request) {
 // "outcomes": [...]} per config in order, then {"done": true}. Closing the
 // request stops the run.
 func (s *Server) runSubscription(w http.ResponseWriter, r *http.Request, req runRequest) {
+	opts := xray.FetchOptions{UserAgent: req.UserAgent, Headers: req.Headers}
+	for k, v := range opts.Headers {
+		if strings.ContainsAny(k+v, "\r\n") {
+			writeError(w, http.StatusBadRequest, fmt.Errorf("header %q: must be one line", k))
+			return
+		}
+	}
 	fctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-	entries, err := xray.FetchSubscription(fctx, &http.Client{}, strings.TrimSpace(req.Target), req.UserAgent)
+	entries, err := xray.FetchSubscriptionWith(fctx, &http.Client{}, strings.TrimSpace(req.Target), opts)
 	cancel()
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -245,4 +254,26 @@ func (s *Server) runSubscription(w http.ResponseWriter, r *http.Request, req run
 		}
 	}
 	send(map[string]any{"done": true})
+}
+
+// previewSubscription shows what a subscription check would monitor: every
+// config with its id, name and group, or the reason it is left out.
+func (s *Server) previewSubscription(w http.ResponseWriter, r *http.Request) {
+	var c hub.CheckConfig
+	if err := decode(r, &c); err != nil {
+		s.fail(w, err)
+		return
+	}
+	rows, err := s.app.Hub.PreviewSubscription(r.Context(), c)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	kept := 0
+	for _, row := range rows {
+		if row.Skip == "" {
+			kept++
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"rows": rows, "total": len(rows), "kept": kept})
 }
