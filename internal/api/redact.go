@@ -235,6 +235,7 @@ func redactProbe(p hub.ProbeConfig) hub.ProbeConfig {
 		}
 		p.Baseline = b
 	}
+	p.Firewall = redactFwConfig(p.Firewall)
 	return p
 }
 
@@ -308,5 +309,6 @@ func redactProbeStatus(ps []hub.ProbeStatus) {
 			c.IP, c.Error = "", "" // the error may name the proxy's host
 			ps[i].Exit = &c
 		}
+		ps[i].Firewall = redactFwState(ps[i].Firewall)
 	}
 }

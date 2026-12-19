@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/wh3r3ar3you/uptimeforge/internal/app"
+	"github.com/wh3r3ar3you/uptimeforge/internal/hub"
 )
 
 func (s *Server) getFirewall(w http.ResponseWriter, r *http.Request) {
@@ -19,21 +20,34 @@ func (s *Server) getFirewall(w http.ResponseWriter, r *http.Request) {
 		// Allow lists name the admins' own addresses; agent errors may too.
 		v.Settings.Allow = nil
 		for i := range v.Servers {
-			if c := v.Servers[i].Config; c != nil {
-				cc := *c
-				cc.Allow = nil
-				v.Servers[i].Config = &cc
-			}
-			if st := v.Servers[i].State; st != nil && st.Status != nil {
-				cs := *st
-				ss := *st.Status
-				ss.Error, ss.Reverted = redactNote(ss.Error), redactNote(ss.Reverted)
-				cs.Status = &ss
-				v.Servers[i].State = &cs
-			}
+			v.Servers[i].Config = redactFwConfig(v.Servers[i].Config)
+			v.Servers[i].State = redactFwState(v.Servers[i].State)
 		}
 	}
 	writeJSON(w, http.StatusOK, v)
+}
+
+// redactFwConfig drops a server's allow list (the admins' own addresses)
+// for viewers; every endpoint that shows a probe's config uses it.
+func redactFwConfig(c *hub.ProbeFirewall) *hub.ProbeFirewall {
+	if c == nil {
+		return nil
+	}
+	cc := *c
+	cc.Allow = nil
+	return &cc
+}
+
+// redactFwState hides the agent's error and revert texts, which may name
+// addresses, keeping that there was one.
+func redactFwState(st *hub.FirewallView) *hub.FirewallView {
+	if st == nil || st.Status == nil {
+		return st
+	}
+	cs, ss := *st, *st.Status
+	ss.Error, ss.Reverted = redactNote(ss.Error), redactNote(ss.Reverted)
+	cs.Status = &ss
+	return &cs
 }
 
 // redactNote keeps that there was a problem, not its text.
