@@ -38,8 +38,9 @@ UptimeForge runs real checks **from many networks at once** — your home ISP, d
 
 ### 🔍 Checks that see what users see
 - **Real Xray checks** — VLESS (Reality, XHTTP, gRPC, WS), VMess, Trojan, Shadowsocks, Hysteria2 through an embedded xray-core, with a real request through the tunnel. A 128 KB download catches the "freezes after ~16 KB" DPI that a ping never sees. The exit IP can be verified.
-- **Subscriptions as checks** — point it at a canary user's subscription (Remnawave, Marzban, 3x-ui…); every config becomes a check.
+- **Subscriptions as checks** — point it at a canary user's subscription (Remnawave, Marzban, 3x-ui…); every location becomes a check, every server of a balancer too. Fetch it as a current Happ, INCY or v2rayN (User-Agent with build, device headers, HWID), filter by name and protocol, group by config, country flag, protocol or server, name by a template, and see what will be monitored before saving.
 - **MTProto proxies end to end** — connects through the proxy as a Telegram client does: `resPQ` from the DC, an auth key made with it (Diffie–Hellman with Telegram's RSA key), then a pong to an encrypted ping in an MTProto 2.0 session. The key is kept for 6 hours, as clients keep theirs.
+- **Telegram WEB proxies** — `tg://webproxy` links (MTProto over a WebSocket behind a real site) are checked as Telegram Web uses them: TLS with a browser fingerprint, the site's page, then an MTProto exchange through the proxy. It says when the secret was refused and when a probe can tell the proxy from a plain site.
 - **Every Uptime Kuma check type** — HTTP(S), TCP, ping, DNS, TLS, databases, brokers, push, Docker, systemd and more.
 - **Config checker** — paste a link and run it from any probes right now.
 
@@ -50,6 +51,7 @@ UptimeForge runs real checks **from many networks at once** — your home ISP, d
 - **Many probes, one verdict** — probes without internet are excluded automatically, so a dead home router never paints everything red.
 - **Dependencies** — when a node is down, its configs join the node's alert as "affected" instead of alerting one by one. Found by address, or set by hand.
 - **Restart-safe** — after a restart the hub waits for its probes before calling anything down.
+- **Mobile proxies** — the hub looks up a proxy probe's exit, tells the operator (MTS, Beeline, MegaFon, T2, Yota, Rostelecom, Kcell, A1…) with its icon, labels the probe `operator=…`, keeps browser checks off it to save traffic and, when strict, keeps it out of verdicts while the pool hands out another operator.
 - **Probes anywhere** — agents dial out (no open ports) on Linux, Keenetic/OpenWrt routers, Windows, macOS; or the hub checks **through a proxy** to see an ISP's network without installing anything.
 
 </td>
@@ -72,6 +74,8 @@ UptimeForge runs real checks **from many networks at once** — your home ISP, d
 - **Users-gone alert** — a node that drops from a thousand users to two is alive but unreachable: that's how a DPI ban looks.
 - **Node lost by the panel** — its own alert, folded with the node's agent.
 - **Nodes and infrastructure apart** — a bar above the servers list shows all servers, the VPN nodes or the rest; the panel tells which is which, and you can set it by hand.
+- **TSPU / IP bans** — addresses checked on a schedule from chosen points with the whole exchange (SSH key exchange, TLS with a browser hello and data past 16 KB), so a ban that `nc -z` misses shows up; control points abroad tell a ban from a dead server. Telegram on ban and unban, a daily digest.
+- **Central firewall** — ready blocklist categories fetched every day: abuse (FireHOL level 1, Spamhaus DROP), Russian government networks (traffic-guard-lists plus C24Be/AS_Network_List, without its VK networks), scanners (traffic-guard antiscanner, CyberOK Skipa, Censys by AS), world scanners (OpenFilters: Shodan, BinaryEdge and 70 more), plus your own lists, exception lists, ASes and subnets. Each category acts incoming (by source), outgoing (by destination: what the server and Xray send for clients) or both; outgoing templates block VK/MAX, BitTorrent by payload signatures (handshake, uTP, DHT, trackers), SMTP 25 and the PacketSDK/IPIDEA pool. Lists are cleaned of private and own addresses and held back on a ±50% jump; GitHub lists fall back to jsDelivr. Opt-in per server: the agent keeps them in its own nftables table and counts hits. On 443 only scanners and government networks are dropped, the rest is counted. The agent removes the table by itself if it loses the hub after a change.
 - **Bridge map** — a world map of your bridges, drawn from the panel's config profiles: lines from Moscow to the exits abroad, as thick and as fast as the traffic on them right now; balancer standbys dashed. Opt-in.
 - **Server metrics** — CPU with steal and iowait, memory, disks, I/O, traffic, TCP; Zabbix-style thresholds that don't flap.
 - **Public status pages** — by check groups or by **VPN locations**: a flag, your name for it and a status, nothing internal.

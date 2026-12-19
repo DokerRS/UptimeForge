@@ -217,6 +217,11 @@ func (h *Hub) handleAgent(w http.ResponseWriter, r *http.Request) {
 			if json.Unmarshal(env.Data, &pa) == nil {
 				h.publicAddrs(id, ac, pa.IPs)
 			}
+		case proto.TypeFirewallStatus:
+			var st proto.FirewallStatus
+			if json.Unmarshal(env.Data, &st) == nil {
+				h.firewallStatus(id, st)
+			}
 		}
 	}
 }
@@ -245,9 +250,10 @@ func (h *Hub) attach(p *probe, ac *agentConn, hello proto.Hello, tokenHash strin
 		}
 	}
 	h.seen[p.cfg.ID] = true
-	p.lastAssign = nil
+	p.lastAssign, p.fwSent = nil, ""
 	h.transition("probe:"+p.cfg.ID, model.KindOK, "", nil, meta{}, now)
 	h.pushAssignments()
+	h.pushFirewall(p)
 	if len(p.watchers) > 0 {
 		h.renewLive(p) // someone is already watching: no need to wait for the next renewal
 	}
@@ -299,6 +305,13 @@ type ProbeStatus struct {
 	Network *NetworkView `json:"network,omitempty"`
 	// RemnawaveNode is the panel node the server is linked to by hand.
 	RemnawaveNode string `json:"remnawave_node,omitempty"`
+	// Exit is where a mobile proxy probe's traffic leaves (nil until looked up).
+	Exit *ExitView `json:"exit,omitempty"`
+	// WrongExit: a strict mobile probe left on another operator, its rows
+	// are out of verdicts.
+	WrongExit bool `json:"wrong_exit,omitempty"`
+	// Firewall: what the server should enforce and what its agent says.
+	Firewall *FirewallView `json:"firewall,omitempty"`
 }
 
 type CheckStatus struct {
@@ -349,6 +362,19 @@ func (h *Hub) Snapshot() Status {
 		if p.network != nil {
 			n := *p.network
 			ps.Network = &n
+		}
+		if p.exit != nil {
+			e := *p.exit
+			ps.Exit, ps.WrongExit = &e, p.wrongExit
+		}
+		if p.cfg.Firewall != nil || p.fwStatus != nil {
+			fv := &FirewallView{Enabled: p.cfg.Firewall != nil && p.cfg.Firewall.Enabled, Want: p.fwSent, At: p.fwAt,
+				Unsupported: p.conn != nil && !slices.Contains(p.hello.Caps, proto.CapFirewall)}
+			if p.fwStatus != nil {
+				st := *p.fwStatus
+				fv.Status = &st
+			}
+			ps.Firewall = fv
 		}
 		for _, cid := range h.checkOrder {
 			ch := h.checks[cid]

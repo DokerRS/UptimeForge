@@ -33,11 +33,11 @@ type dict map[string]string
 var texts = map[string]dict{
 	"ru": {
 		"down": "Не работает", "blocked": "Блок в %s", "partial": "Частично",
-		"probe_offline": "Сервер офлайн", "probe_no_net": "Нет интернета", "subscription": "Подписка недоступна",
+		"probe_offline": "Сервер офлайн", "probe_no_net": "Нет интернета", "exit_mismatch": "Не тот оператор", "subscription": "Подписка недоступна",
 		"resolved": "Восстановлено", "host": "Порог метрики", "closed": "Закрыто вручную",
 		"closed_by": "☑️ Закрыл %s · пока не восстановится, тревог по нему не будет", "reply_closed": "☑️ Закрыто вручную: <b>%s</b> · %s",
 		"rich_probe": "Проба", "rich_state": "Состояние",
-		"btn_resolve": "☑️ Решено", "cb_resolved": "Закрыто. Пока не восстановится, тревог не будет", "users_drop": "Ушли пользователи", "abuse": "Антифрод", "trial": "Повторный триал", "node_down": "Нода не на связи с панелью",
+		"btn_resolve": "☑️ Решено", "cb_resolved": "Закрыто. Пока не восстановится, тревог не будет", "users_drop": "Ушли пользователи", "abuse": "Антифрод", "trial": "Повторный триал", "bans": "Баны ТСПУ", "firewall": "Фаервол", "node_down": "Нода не на связи с панелью",
 		"users_line": "Было <b>%s</b> → сейчас <b>%s</b>", "users_low": "минимум %s из %s",
 		"why_users_drop":  "Нода на связи с панелью, а клиенты до неё не доходят: похоже на блокировку ТСПУ.",
 		"why_users_gone":  "Нода потеряла связь с панелью, клиенты отвалились вместе с ней.",
@@ -87,6 +87,7 @@ var texts = map[string]dict{
 		"why_offline":      "Агент не на связи с хабом.",
 		"why_never":        "Агент ещё ни разу не подключался.",
 		"why_no_net":       "У пробы пропал интернет, её проверки не учитываются.",
+		"why_exit":         "Мобильный прокси вышел в интернет не через купленного оператора.",
 		"why_subscription": "Хаб не может скачать подписку.",
 
 		"since": "с %s · %s", "was": "Было: %s · %s", "span": "%s → %s · %s", "test": "🔔 Тест: так придёт «%s»",
@@ -107,7 +108,8 @@ var texts = map[string]dict{
 		"r_offline": "нет связи", "r_baseline": "нет интернета",
 		"r_http_status": "ответ %s", "r_dns_mismatch": "подмена DNS", "r_egress": "не тот IP выхода",
 		"r_cert_expiring": "сертификат скоро истечёт", "r_config": "ошибка конфигурации", "r_error": "ошибка",
-		"r_faketls":     "неверный секрет, не MTProxy или сбиты часы пробы",
+		"r_faketls":       "неверный секрет, не MTProxy или сбиты часы пробы",
+		"r_exit_operator": "выход не через того оператора", "r_secret": "прокси не принял секрет (или неверный хост/путь)", "r_decoy": "прокси отличим от обычного сайта", "r_overloaded": "прокси перегружен",
 		"r_unavailable": "недоступно на этой пробе", "r_auth": "неверные учётные данные", "r_query": "ошибка запроса", "r_bad_response": "неожиданный ответ", "r_not_found": "не найдено", "r_redirects": "слишком много редиректов", "r_value_mismatch": "значение не совпало", "r_grpc_status": "ошибка gRPC", "r_sip_status": "ответ SIP не 2xx", "r_ntp_offset": "часы расходятся", "r_unhealthy": "сервис сообщает о проблеме", "r_not_running": "не запущено", "r_no_message": "нет сообщений в топике", "r_host_key": "ключ сервера не совпал", "r_rate_limited": "исчерпан лимит API", "r_remote_failed": "ошибка на удалённой пробе", "r_push_down": "задача сообщила об ошибке", "r_no_heartbeat": "нет сигнала", "r_manual_down": "отключено вручную",
 		"r_via": "сломан upstream-прокси пробы", "r_egress_unknown": "не удалось определить IP выхода", "r_panic": "проверка аварийно завершилась", "r_subscription": "подписка недоступна",
 
@@ -118,11 +120,11 @@ var texts = map[string]dict{
 	},
 	"en": {
 		"down": "Down", "blocked": "Blocked in %s", "partial": "Partial",
-		"probe_offline": "Server offline", "probe_no_net": "No internet", "subscription": "Subscription unavailable",
+		"probe_offline": "Server offline", "probe_no_net": "No internet", "exit_mismatch": "Wrong operator", "subscription": "Subscription unavailable",
 		"resolved": "Recovered", "host": "Metric threshold", "closed": "Closed by hand",
 		"closed_by": "☑️ Closed by %s · no alerts for it until it recovers", "reply_closed": "☑️ Closed by hand: <b>%s</b> · %s",
 		"rich_probe": "Probe", "rich_state": "State",
-		"btn_resolve": "☑️ Resolved", "cb_resolved": "Closed. No alerts for it until it recovers", "users_drop": "Users gone", "abuse": "Antifraud", "trial": "Repeat trial", "node_down": "Node lost by the panel",
+		"btn_resolve": "☑️ Resolved", "cb_resolved": "Closed. No alerts for it until it recovers", "users_drop": "Users gone", "abuse": "Antifraud", "trial": "Repeat trial", "bans": "TSPU bans", "firewall": "Firewall", "node_down": "Node lost by the panel",
 		"users_line": "Was <b>%s</b> → now <b>%s</b>", "users_low": "low of %s from %s",
 		"why_users_drop":  "The node is connected to the panel, but clients no longer reach it: looks like a DPI ban.",
 		"why_users_gone":  "The node lost the panel, and its clients went with it.",
@@ -172,6 +174,7 @@ var texts = map[string]dict{
 		"why_offline":      "The agent lost its connection to the hub.",
 		"why_never":        "The agent has never connected.",
 		"why_no_net":       "The probe lost internet, its checks do not count.",
+		"why_exit":         "The mobile proxy exits through another operator than bought.",
 		"why_subscription": "The hub can't download the subscription.",
 
 		"since": "since %s · %s", "was": "Was: %s · %s", "span": "%s → %s · %s", "test": "🔔 Test: this is how \"%s\" arrives",
@@ -192,7 +195,8 @@ var texts = map[string]dict{
 		"r_offline": "no connection", "r_baseline": "no internet",
 		"r_http_status": "answered %s", "r_dns_mismatch": "DNS spoofing", "r_egress": "wrong exit IP",
 		"r_cert_expiring": "certificate expires soon", "r_config": "config error", "r_error": "error",
-		"r_faketls":     "wrong secret, not an MTProxy, or the probe's clock is off",
+		"r_faketls":       "wrong secret, not an MTProxy, or the probe's clock is off",
+		"r_exit_operator": "exits through another operator", "r_secret": "the proxy refused the secret (or wrong host/path)", "r_decoy": "the proxy can be told from a plain site", "r_overloaded": "the proxy is overloaded",
 		"r_unavailable": "not available on this probe", "r_auth": "wrong credentials", "r_query": "query failed", "r_bad_response": "unexpected response", "r_not_found": "not found", "r_redirects": "too many redirects", "r_value_mismatch": "value mismatch", "r_grpc_status": "gRPC error", "r_sip_status": "SIP answer is not 2xx", "r_ntp_offset": "clock offset too large", "r_unhealthy": "service reports a problem", "r_not_running": "not running", "r_no_message": "no message on the topic", "r_host_key": "server key mismatch", "r_rate_limited": "API limit reached", "r_remote_failed": "failed on the remote probe", "r_push_down": "the job reported a failure", "r_no_heartbeat": "no heartbeat", "r_manual_down": "set to down by hand",
 		"r_via": "probe's upstream proxy is broken", "r_egress_unknown": "exit IP could not be determined", "r_panic": "the check crashed", "r_subscription": "subscription unavailable",
 
@@ -247,6 +251,8 @@ func kindEmoji(inc *model.Incident, k model.Kind) string {
 		return "🔌"
 	case model.KindProbeNoNet:
 		return "🛰"
+	case model.KindExitMismatch:
+		return "📶"
 	}
 	return "🟢"
 }
@@ -386,6 +392,8 @@ func (f *Formatter) why(inc *model.Incident) string {
 		return f.t("why_offline")
 	case inc.Kind == model.KindProbeNoNet:
 		return f.t("why_no_net")
+	case inc.Kind == model.KindExitMismatch:
+		return f.t("why_exit")
 	case inc.Kind == model.KindAgentUpdate:
 		return f.t("why_agent_update")
 	case inc.Kind == model.KindNodeDown:
@@ -491,7 +499,7 @@ func (f *Formatter) Incident(inc *model.Incident, now time.Time) string {
 		}
 	} else if lines := f.probeLines(inc); len(lines) > 0 && inc.Type != "probe" {
 		b.WriteString("\n" + quote(lines))
-	} else if (inc.Type == "subscription" || inc.Kind == model.KindProbeNoNet) && len(inc.Lines) > 0 && inc.Lines[0].Error != "" {
+	} else if (inc.Type == "subscription" || inc.Kind == model.KindProbeNoNet || inc.Kind == model.KindExitMismatch) && len(inc.Lines) > 0 && inc.Lines[0].Error != "" {
 		b.WriteString("\n\n<code>" + esc(short(inc.Lines[0].Error, 120)) + "</code>")
 	}
 	if a := f.affected(inc); a != "" {
@@ -616,7 +624,7 @@ func (f *Formatter) Link(inc *model.Incident) string {
 	}
 	base := strings.TrimRight(f.PublicURL, "/")
 	switch {
-	case strings.HasPrefix(inc.Key, "probe:"), strings.HasPrefix(inc.Key, "probe-net:"), strings.HasPrefix(inc.Key, "host:"):
+	case strings.HasPrefix(inc.Key, "probe:"), strings.HasPrefix(inc.Key, "probe-net:"), strings.HasPrefix(inc.Key, "exit:"), strings.HasPrefix(inc.Key, "host:"):
 		_, id, _ := strings.Cut(inc.Key, ":")
 		id, _, _ = strings.Cut(id, ":")
 		return base + "/probes/" + url.PathEscape(id)

@@ -20,6 +20,7 @@ import (
 
 	"github.com/wh3r3ar3you/uptimeforge/internal/abuse"
 	"github.com/wh3r3ar3you/uptimeforge/internal/checks"
+	"github.com/wh3r3ar3you/uptimeforge/internal/mobile"
 	"github.com/wh3r3ar3you/uptimeforge/internal/trials"
 	"github.com/wh3r3ar3you/uptimeforge/internal/xray"
 )
@@ -292,7 +293,60 @@ type ProbeConfig struct {
 	// Class sorts a server in the servers list: ClassNode or ClassInfra.
 	// Empty: a node when the panel has it, else infrastructure.
 	Class string `yaml:"class" json:"class,omitempty"`
+
+	// Mobile marks a proxy probe (Via) as a mobile or residential exit: the
+	// hub looks up which operator its exit address belongs to, labels the
+	// probe by it (operator=mts) and keeps the traffic through it low.
+	Mobile *MobileConfig `yaml:"mobile" json:"mobile,omitempty"`
+
+	// Firewall opts a server's agent into the hub's blocklists: it keeps
+	// them in its own nftables table (inet uptimeforge_fw) and nothing else.
+	Firewall *ProbeFirewall `yaml:"firewall" json:"firewall,omitempty"`
 }
+
+// ProbeFirewall is one server's part in the central firewall.
+type ProbeFirewall struct {
+	Enabled bool `yaml:"enabled" json:"enabled"`
+	// Categories it takes (empty: every enabled one).
+	Categories []string `yaml:"categories" json:"categories,omitempty"`
+	// LogOnlyPorts replaces the default ports where hits are only counted
+	// (nil: the default; empty list: none).
+	LogOnlyPorts *[]int `yaml:"log_only_ports" json:"log_only_ports,omitempty"`
+	// Allow: addresses this server never drops, on top of the global ones.
+	Allow []string `yaml:"allow" json:"allow,omitempty"`
+}
+
+// MobileConfig is how a mobile proxy probe is watched.
+type MobileConfig struct {
+	// Operator is the operator the proxy is bought as (mobile.Operators);
+	// an exit on another network is reported. Empty: whatever it is.
+	Operator string `yaml:"operator" json:"operator,omitempty"`
+	// Every is how often the exit address is looked up (default 10m, at
+	// least 1m); a rotating proxy changes it between checks.
+	Every checks.Duration `yaml:"every" json:"every,omitempty"`
+	// Light (default on) keeps paid traffic down: no speed downloads through
+	// xray checks and no real-browser checks on this probe.
+	Light *bool `yaml:"light" json:"light,omitempty"`
+	// MinInterval: no check runs on this probe more often than this.
+	MinInterval checks.Duration `yaml:"min_interval" json:"min_interval,omitempty"`
+	// Strict: an exit on another operator than Operator takes the probe
+	// out of verdicts until it is back, so a wrong exit raises no alerts.
+	Strict bool `yaml:"strict" json:"strict,omitempty"`
+}
+
+// DefaultMobileEvery is how often a mobile probe's exit is looked up.
+const DefaultMobileEvery = 10 * time.Minute
+
+// EveryD is the lookup interval.
+func (m *MobileConfig) EveryD() time.Duration {
+	if m == nil || m.Every.D() <= 0 {
+		return DefaultMobileEvery
+	}
+	return m.Every.D()
+}
+
+// IsLight reports whether heavy checks are held back.
+func (m *MobileConfig) IsLight() bool { return m != nil && (m.Light == nil || *m.Light) }
 
 const (
 	RoleServer  = "server"
@@ -645,6 +699,37 @@ func (c *Config) normalize() error {
 				return fmt.Errorf("probe %s: via: %w", p.ID, err)
 			}
 		}
+		if f := p.Firewall; f != nil {
+			if p.Virtual() || p.Checker() {
+				return fmt.Errorf("probe %s: firewall is only for our servers' agents", p.ID)
+			}
+			for _, a := range f.Allow {
+				if _, err := parseAddrOrPrefix(a); err != nil {
+					return fmt.Errorf("probe %s: firewall allow %q is no address", p.ID, a)
+				}
+			}
+			if f.LogOnlyPorts != nil {
+				for _, port := range *f.LogOnlyPorts {
+					if port < 1 || port > 65535 {
+						return fmt.Errorf("probe %s: firewall log-only port %d", p.ID, port)
+					}
+				}
+			}
+		}
+		if m := p.Mobile; m != nil {
+			switch {
+			case p.Via == "":
+				return fmt.Errorf("probe %s: mobile is only for proxy probes (via)", p.ID)
+			case m.Operator != "" && !mobile.Known(m.Operator):
+				return fmt.Errorf("probe %s: mobile operator %q is unknown (one of %s)", p.ID, m.Operator, strings.Join(mobile.Operators, ", "))
+			case m.Every.D() != 0 && (m.Every.D() < time.Minute || m.Every.D() > 24*time.Hour):
+				return fmt.Errorf("probe %s: mobile every must be 1m..24h", p.ID)
+			case m.MinInterval.D() < 0 || m.MinInterval.D() > 24*time.Hour:
+				return fmt.Errorf("probe %s: mobile min_interval must be 0..24h", p.ID)
+			case m.Strict && m.Operator == "":
+				return fmt.Errorf("probe %s: mobile strict needs an operator", p.ID)
+			}
+		}
 		if p.Labels == nil {
 			p.Labels = map[string]string{}
 		}
@@ -676,9 +761,9 @@ func (c *Config) normalize() error {
 		if err := ch.Spec.Validate(); err != nil {
 			return err
 		}
-		if ch.Xray != nil && ch.Xray.Filter != "" {
-			if _, err := regexp.Compile(ch.Xray.Filter); err != nil {
-				return fmt.Errorf("check %s: filter: %w", ch.ID, err)
+		if ch.Xray != nil {
+			if err := normalizeSubscription(ch.Xray); err != nil {
+				return fmt.Errorf("check %s: %w", ch.ID, err)
 			}
 		}
 		tags, err := normalizeTags(ch.Tags)
@@ -810,6 +895,9 @@ func (ch *CheckConfig) names(p *ProbeConfig) bool {
 func (ch *CheckConfig) runsOn(p *ProbeConfig) bool {
 	if info, ok := checks.TypeOf(ch.Type); ok && info.HubOnly {
 		return p.Local
+	}
+	if p.Mobile.IsLight() && heavyTypes[ch.Type] {
+		return false // a whole browser page load on metered traffic
 	}
 	if p.Checker() && ch.carriesSecrets && !p.Trusted {
 		return false // a stranger's machine must not see VPN links or passwords
@@ -952,3 +1040,47 @@ func normalizeTags(in []string) ([]string, error) {
 
 // NormalizeTags is normalizeTags for callers outside the hub (bulk edits).
 func NormalizeTags(in []string) ([]string, error) { return normalizeTags(in) }
+
+// headerName is an HTTP header field name (RFC 9110 token).
+var headerName = regexp.MustCompile(`^[!#$%&'*+.^_|~0-9A-Za-z-]+$`)
+
+// normalizeSubscription validates a subscription check's settings and puts
+// protocol names in lower case.
+func normalizeSubscription(x *checks.XrayParams) error {
+	for name, re := range map[string]string{"filter": x.Filter, "exclude": x.Exclude} {
+		if re == "" {
+			continue
+		}
+		if _, err := regexp.Compile(re); err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+	}
+	switch x.Balancers {
+	case "", "all", "first":
+	default:
+		return fmt.Errorf("balancers must be all or first")
+	}
+	switch x.GroupBy {
+	case "", "subscription", "config", "country", "protocol", "host":
+	default:
+		return fmt.Errorf("group_by must be subscription, config, country, protocol or host")
+	}
+	if x.MaxConfigs < 0 {
+		return fmt.Errorf("max_configs must not be negative")
+	}
+	if strings.ContainsAny(x.HWID, "\r\n") {
+		return fmt.Errorf("hwid must be one line")
+	}
+	for k, v := range x.Headers {
+		if !headerName.MatchString(k) {
+			return fmt.Errorf("header %q: not a valid name", k)
+		}
+		if strings.ContainsAny(v, "\r\n") {
+			return fmt.Errorf("header %s: value must be one line", k)
+		}
+	}
+	for i, p := range x.Protocols {
+		x.Protocols[i] = strings.ToLower(strings.TrimSpace(p))
+	}
+	return nil
+}

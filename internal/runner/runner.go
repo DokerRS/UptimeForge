@@ -228,6 +228,14 @@ func (r *Runner) RunOnce(ctx context.Context, s checks.Spec, public bool) checks
 	return r.run(ctx, &s, &checks.Env{Dial: dial, Via: via, ViaErr: viaErr, Public: public}, deny)
 }
 
+// Dial connects through this probe's dialer (its proxy, for a via probe).
+func (r *Runner) Dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	r.mu.Lock()
+	dial := r.dial
+	r.mu.Unlock()
+	return dial(ctx, network, addr)
+}
+
 // RunPublic is RunOnce for a public run that also must not reach deny (the
 // probe's public addresses, the operator's deny list; see checks.Env.Deny).
 func (r *Runner) RunPublic(ctx context.Context, s checks.Spec, deny []netip.Prefix) checks.Result {

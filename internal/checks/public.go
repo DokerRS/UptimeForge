@@ -162,8 +162,15 @@ var publicHosts = map[string]func(*Spec) ([]string, error){
 }
 
 func init() {
+	publicHosts["tgweb"] = func(s *Spec) ([]string, error) {
+		wp, err := parseWebProxy(paramsOf(s)["link"])
+		if err != nil {
+			return nil, err
+		}
+		return []string{wp.host}, nil
+	}
 	for _, t := range []string{"gamedig", "grpc-keyword", "mongodb", "mqtt", "mysql", "ntp", "oracledb", "ping",
-		"postgres", "radius", "redis", "sftp", "sip-options", "smtp", "snmp", "sqlserver", "steam"} {
+		"postgres", "radius", "reach", "redis", "sftp", "sip-options", "smtp", "snmp", "sqlserver", "steam"} {
 		publicHosts[t] = func(s *Spec) ([]string, error) { return bareHost(paramsOf(s)["host"]) }
 	}
 }

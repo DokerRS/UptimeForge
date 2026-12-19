@@ -15,6 +15,7 @@ const (
 
 	KindProbeOffline Kind = "probe_offline" // agent lost connection to the hub
 	KindProbeNoNet   Kind = "probe_no_net"  // agent is connected but its baseline checks fail
+	KindExitMismatch Kind = "exit_mismatch" // a mobile proxy probe exits on another operator than bought
 	KindHost         Kind = "host"          // a server metric stayed past its threshold
 	KindUsersDrop    Kind = "users_drop"    // users online on a VPN node collapsed
 	KindNodeDown     Kind = "node_down"     // the Remnawave panel lost a node
@@ -30,7 +31,7 @@ func (k Kind) Rank() int {
 		return 3
 	case KindPartial:
 		return 2
-	case KindProbeOffline, KindProbeNoNet, KindHost, KindAgentUpdate:
+	case KindProbeOffline, KindProbeNoNet, KindExitMismatch, KindHost, KindAgentUpdate:
 		return 1
 	}
 	return 0
@@ -58,7 +59,7 @@ type ProbeLine struct {
 
 type Incident struct {
 	ID    string   `json:"id"`
-	Key   string   `json:"key"` // check id, or probe:<id> / probe-net:<id> / sub:<id> / host:<probe>:<metric> / rw:<node uuid>
+	Key   string   `json:"key"` // check id, or probe:<id> / probe-net:<id> / exit:<id> / sub:<id> / host:<probe>:<metric> / rw:<node uuid>
 	Name  string   `json:"name"`
 	Group string   `json:"group,omitempty"`
 	Tags  []string `json:"tags,omitempty"`

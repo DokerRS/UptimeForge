@@ -24,7 +24,78 @@ const (
 	TypeUpdate       = "update"        // hub -> agent
 	TypeUpdateResult = "update_result" // agent -> hub, only when an update failed
 	TypePublicAddrs  = "public_addrs"  // agent -> hub, PublicAddrs once the hub asked for the domestic ones
+	// TypeFirewall is the whole firewall the agent keeps in its own nftables
+	// table (replaces the previous one; Enabled false removes the table).
+	TypeFirewall       = "firewall"        // hub -> agent
+	TypeFirewallStatus = "firewall_status" // agent -> hub, after each apply and every minute while on
 )
+
+// Firewall is what an agent enforces in its own nftables table
+// (inet uptimeforge_fw): nothing outside that table is ever touched.
+type Firewall struct {
+	Version string        `json:"version"` // a hash of the rest: the agent skips one it has applied
+	Enabled bool          `json:"enabled"`
+	Sets    []FirewallSet `json:"sets,omitempty"`
+	// LogOnlyPorts: traffic to these TCP/UDP ports from a listed address is
+	// only counted, never dropped (Reality inbounds answer scanners as the
+	// site they pose as; a drop there is itself a tell).
+	LogOnlyPorts []int `json:"log_only_ports,omitempty"`
+	// Allow are addresses never dropped, whatever the sets say; the agent
+	// adds the hub's own addresses.
+	Allow []string `json:"allow,omitempty"`
+	// ConfirmSeconds: after applying, the agent must reach the hub again
+	// within this long, or it removes the table (auto-revert). 0 = 60.
+	ConfirmSeconds int `json:"confirm_seconds,omitempty"`
+}
+
+// FirewallSet is one category's addresses.
+type FirewallSet struct {
+	Name   string   `json:"name"`   // category id, [a-z0-9_]
+	Action string   `json:"action"` // "drop" or "log"
+	V4     []string `json:"v4,omitempty"`
+	V6     []string `json:"v6,omitempty"`
+	// AllPorts: the set acts on the log-only ports too (its rules come
+	// before theirs), as scanner and government lists should.
+	AllPorts bool `json:"all_ports,omitempty"`
+	// Dir: "in" (default: what comes to the server, by source), "out"
+	// (what the server and its containers send, by destination) or "both".
+	Dir string `json:"dir,omitempty"`
+	// Ports narrows the set to these destination ports (tcp and udp).
+	Ports []int `json:"ports,omitempty"`
+	// AnyAddr: no address list, every address matches (with Ports, out
+	// only: a port closed outright).
+	AnyAddr bool `json:"any_addr,omitempty"`
+	// Match names built-in payload signatures ("bittorrent") matched on
+	// every address instead of the set's lists.
+	Match string `json:"match,omitempty"`
+}
+
+// In and Out say which directions the set acts on.
+func (s FirewallSet) In() bool  { return s.Dir == "" || s.Dir == "in" || s.Dir == "both" }
+func (s FirewallSet) Out() bool { return s.Dir == "out" || s.Dir == "both" }
+
+// FirewallStatus is what the agent has in force.
+type FirewallStatus struct {
+	Version  string            `json:"version"`
+	Applied  bool              `json:"applied"`            // the table is in place
+	Error    string            `json:"error,omitempty"`    // the last apply failed (the previous table stays)
+	Reverted string            `json:"reverted,omitempty"` // why the agent removed the table on its own
+	Counters []FirewallCounter `json:"counters,omitempty"`
+}
+
+// FirewallCounter is how much one set caught since the table was applied.
+type FirewallCounter struct {
+	Set        string `json:"set"`
+	Packets    uint64 `json:"packets"`
+	Bytes      uint64 `json:"bytes"`
+	LogPackets uint64 `json:"log_packets,omitempty"` // counted only (log action or a log-only port)
+	LogBytes   uint64 `json:"log_bytes,omitempty"`
+	// Out*: the same on outgoing traffic.
+	OutPackets    uint64 `json:"out_packets,omitempty"`
+	OutBytes      uint64 `json:"out_bytes,omitempty"`
+	OutLogPackets uint64 `json:"out_log_packets,omitempty"`
+	OutLogBytes   uint64 `json:"out_log_bytes,omitempty"`
+}
 
 // Update names the release the agent should install.
 type Update struct {
@@ -107,6 +178,10 @@ type PublicAddrs struct {
 // CapPublicDial: the agent confines a Run with Public set to public
 // addresses at dial time. The hub sends public runs to such agents only.
 const CapPublicDial = "public-dial"
+
+// CapFirewall: the agent keeps the hub's firewall (TypeFirewall) in its own
+// nftables table and reports it (TypeFirewallStatus).
+const CapFirewall = "firewall"
 
 type Assign struct {
 	Probe       string          `json:"probe"`

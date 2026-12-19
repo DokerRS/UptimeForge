@@ -112,6 +112,23 @@ func (s *Server) testRemnawave(w http.ResponseWriter, r *http.Request) {
 }
 
 // locateProxy says which country a proxy server is in, for the "add server" form.
+// probeExit looks up a mobile proxy probe's exit now (the hub does it on
+// its own every few minutes) and records it.
+func (s *Server) probeExit(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	found := false
+	for _, mp := range s.app.Hub.MobileProbes() {
+		found = found || mp.ID == id
+	}
+	if !found {
+		writeError(w, http.StatusNotFound, errors.New("no running mobile proxy probe "+id))
+		return
+	}
+	e := s.app.ExitNow(r.Context(), id)
+	s.app.Hub.SetExit(id, e)
+	writeJSON(w, http.StatusOK, e)
+}
+
 func (s *Server) locateProxy(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Link string `json:"link"`

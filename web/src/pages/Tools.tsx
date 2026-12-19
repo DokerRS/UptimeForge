@@ -1,5 +1,5 @@
 import {
-  Alert, Badge, Box, Button, Card, Code, Group, Loader, Progress, SegmentedControl, Select, SimpleGrid, Stack, Text, TextInput, Textarea,
+  Alert, Autocomplete, Badge, Box, Button, Card, Code, Group, Loader, Progress, SegmentedControl, Select, SimpleGrid, Stack, Text, TextInput, Textarea,
   Tooltip,
 } from '@mantine/core';
 import {
@@ -10,6 +10,10 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router';
 import { api, ApiError, apiStream, isChecker, useMeta, useProbes, type CheckConfig, type ProbeRow, type RunOutcome, type RunRow } from '../api';
 import { catalogKey, CheckFields, clean, ownSettings, withType } from '../components/checks/CheckFields';
+import { presetFor, uaPresets } from '../userAgents';
+
+/** The client presets as Autocomplete groups: the value is the User-Agent itself. */
+const uaGroups = (['happ', 'incy', 'other'] as const).map((g) => ({ group: g === 'happ' ? 'Happ' : g === 'incy' ? 'INCY' : '…', items: uaPresets.filter((p) => p.group === g).map((p) => p.ua) }));
 import { checkText } from '../components/checkText';
 import { Section } from '../components/Cards';
 import { PageHeader } from '../components/Misc';
@@ -445,7 +449,7 @@ export default function Tools() {
         abort.current = ac;
         setSub(null);
         try {
-          await apiStream('/api/v1/tools/run', { target: target.trim(), probes: selected, mode, user_agent: ua.trim() }, (line) => {
+          await apiStream('/api/v1/tools/run', { target: target.trim(), probes: selected, mode, user_agent: ua.trim(), headers: presetFor(ua.trim())?.headers }, (line) => {
             const m = line as { rows?: RunRow[]; row?: number; outcomes?: RunOutcome[]; done?: boolean };
             if (m.rows) setSub({ rows: m.rows, checked: 0, done: false });
             else if (typeof m.row === 'number') {
@@ -526,12 +530,13 @@ export default function Tools() {
                   styles={{ input: { fontFamily: 'var(--mantine-font-family-monospace)', fontSize: 13 } }}
                   spellCheck={false}
                 />
-                <TextInput
+                <Autocomplete
                   label={t('ua')}
                   description={t('ua_hint')}
-                  placeholder="v2rayNG/1.9.30"
+                  placeholder="Happ/6.6.0/ios/…"
+                  data={uaGroups}
                   value={ua}
-                  onChange={(e) => setUa(e.currentTarget.value)}
+                  onChange={setUa}
                   styles={{ input: { fontFamily: 'var(--mantine-font-family-monospace)', fontSize: 13 } }}
                   spellCheck={false}
                 />

@@ -633,7 +633,7 @@ func TestSubscriptionRetriedAfterFailedFetch(t *testing.T) {
 			http.Error(w, "panel restarting", 502)
 			return
 		}
-		io.WriteString(w, "vless://b831381d-6324-4d53-ad4f-8cda48b30811@127.0.0.1:1?type=tcp#node\n")
+		io.WriteString(w, "vless://b831381d-6324-4d53-ad4f-8cda48b30811@192.0.2.1:1?type=tcp#node\n")
 	}))
 	defer sub.Close()
 	h := subscriptionHub(t, sub.URL)
@@ -2235,9 +2235,9 @@ func TestSubscriptionSharedEndpointIDs(t *testing.T) {
 		return out
 	}
 	h.mu.Lock()
-	ab := ids(h.expand(parent, []xray.Entry{e("A", "a"), e("B", "b")}, nil))
-	ba := ids(h.expand(parent, []xray.Entry{e("B", "b"), e("A", "a")}, nil))
-	same := h.expand(parent, []xray.Entry{e("DE", "a"), e("DE", "b"), e("DE", "c"), e("DE", "c")}, nil)
+	ab := ids(h.expand(parent, []xray.Entry{e("A", "a"), e("B", "b")}))
+	ba := ids(h.expand(parent, []xray.Entry{e("B", "b"), e("A", "a")}))
+	same := h.expand(parent, []xray.Entry{e("DE", "a"), e("DE", "b"), e("DE", "c"), e("DE", "c")})
 	h.mu.Unlock()
 	if !maps.Equal(ab, ba) {
 		t.Fatalf("ids depend on the order: %v vs %v", ab, ba)
@@ -6266,5 +6266,36 @@ func TestRemnawaveBridgesValidation(t *testing.T) {
 		if err := base(&BridgeMap{MetricsURL: bad}).normalize(); err == nil || !strings.Contains(err.Error(), "remnawave.bridges.metrics_url") {
 			t.Errorf("%q: %v", bad, err)
 		}
+	}
+}
+
+// A heartbeat URL set after the hub started is pinged at once, not after
+// the interval the loop was sleeping on when it had none (a minute).
+func TestHeartbeatSetLater(t *testing.T) {
+	var pings atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { pings.Add(1) }))
+	defer srv.Close()
+	h, _ := testHub(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	alive := func() { h.mu.Lock(); h.lastTick = time.Now(); h.mu.Unlock() }
+	alive()
+	go h.heartbeat(ctx)
+	time.Sleep(300 * time.Millisecond) // the loop has seen no URL
+	h.mu.Lock()
+	h.cfg.Heartbeat = Heartbeat{URL: srv.URL, Interval: checks.Duration(time.Hour)}
+	h.mu.Unlock()
+	deadline := time.Now().Add(5 * time.Second)
+	for pings.Load() == 0 && time.Now().Before(deadline) {
+		alive()
+		time.Sleep(50 * time.Millisecond)
+	}
+	if pings.Load() == 0 {
+		t.Fatal("a heartbeat URL set later was not pinged within 5 s")
+	}
+	// The interval still holds between pings.
+	time.Sleep(2500 * time.Millisecond)
+	if n := pings.Load(); n != 1 {
+		t.Fatalf("%d pings inside an hour's interval", n)
 	}
 }

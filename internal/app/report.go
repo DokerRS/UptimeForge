@@ -174,7 +174,7 @@ func (a *App) BuildReport(ctx context.Context, to time.Time) (notify.Report, err
 			add(nodes, inc.Name, d)
 		case kind == model.KindUsersDrop:
 			add(bans, inc.Name, d)
-		case strings.HasPrefix(inc.Key, "host:"), strings.HasPrefix(inc.Key, "probe-net:"), kind == model.KindPartial:
+		case strings.HasPrefix(inc.Key, "host:"), strings.HasPrefix(inc.Key, "probe-net:"), strings.HasPrefix(inc.Key, "exit:"), kind == model.KindPartial:
 		default:
 			add(worst, inc.Name, d)
 		}

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	neturl "net/url"
 	"strings"
@@ -20,6 +21,37 @@ type Entry struct {
 	Name     string
 	Endpoint string
 	Outbound Outbound
+	// Config is the name of the config the entry came from (an Xray JSON
+	// config's remarks, a link's name); Tag its outbound tag; Member its place
+	// among the config's proxy outbounds (0 for the first, the main server).
+	Config   string `json:",omitempty"`
+	Tag      string `json:",omitempty"`
+	Member   int    `json:",omitempty"`
+	Protocol string `json:",omitempty"`
+}
+
+// FetchOptions shape the subscription request like a given client's.
+type FetchOptions struct {
+	UserAgent string
+	// HWID is the device id sent as x-hwid: empty derives one from the URL,
+	// "off" sends none.
+	HWID string
+	// Headers are set after the defaults; an empty value drops a default one.
+	Headers map[string]string
+}
+
+// StubEndpoint tells a host that points nowhere: loopback, 0.0.0.0, no host
+// or port 0. Panels serve those as notice lines ("update the app"), not as
+// servers.
+func StubEndpoint(ep string) bool {
+	host, port, err := net.SplitHostPort(ep)
+	if err != nil || host == "" || port == "0" || strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback() || ip.IsUnspecified()
+	}
+	return false
 }
 
 // withoutURL strips the URL Go puts into its errors: a subscription URL and a
@@ -36,18 +68,36 @@ func withoutURL(err error) error {
 // Panels (Remnawave, Marzban, 3x-ui) pick the response format by User-Agent,
 // so it is configurable.
 func FetchSubscription(ctx context.Context, client *http.Client, url, userAgent string) ([]Entry, error) {
+	return FetchSubscriptionWith(ctx, client, url, FetchOptions{UserAgent: userAgent})
+}
+
+// FetchSubscriptionWith is FetchSubscription with the request shaped by opts.
+func FetchSubscriptionWith(ctx context.Context, client *http.Client, url string, opts FetchOptions) ([]Entry, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, withoutURL(err)
 	}
-	if userAgent != "" {
-		req.Header.Set("User-Agent", userAgent)
+	if opts.UserAgent != "" {
+		req.Header.Set("User-Agent", opts.UserAgent)
 	}
 	// A panel with a device limit (Remnawave HWID) answers a request without
 	// a device id with a single stub host instead of the subscription.
-	req.Header.Set("x-hwid", subscriptionHWID(url))
+	switch opts.HWID {
+	case "":
+		req.Header.Set("x-hwid", subscriptionHWID(url))
+	case "off":
+	default:
+		req.Header.Set("x-hwid", opts.HWID)
+	}
 	req.Header.Set("x-device-os", "Linux")
 	req.Header.Set("x-device-model", "UptimeForge")
+	for k, v := range opts.Headers {
+		if v == "" {
+			req.Header.Del(k)
+		} else {
+			req.Header.Set(k, v)
+		}
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, withoutURL(err)
@@ -102,7 +152,7 @@ func DecodeSubscription(body []byte) ([]Entry, error) {
 			errs = append(errs, withoutURL(err).Error())
 			continue
 		}
-		out = append(out, Entry{Name: l.Name, Endpoint: l.Endpoint(), Outbound: l.Outbound})
+		out = append(out, Entry{Name: l.Name, Endpoint: l.Endpoint(), Outbound: l.Outbound, Config: l.Name, Protocol: strings.ToLower(l.Protocol)})
 	}
 	if len(out) == 0 {
 		return nil, fmt.Errorf("subscription has no usable configs: %s", strings.Join(errs, "; "))
@@ -142,9 +192,10 @@ func decodeXrayJSON(body []byte) ([]Entry, error) {
 				proxies = append(proxies, ob)
 			}
 		}
-		for _, ob := range proxies {
+		for member, ob := range proxies {
 			name := remarks
 			tag, _ := ob["tag"].(string)
+			proto, _ := ob["protocol"].(string)
 			delete(ob, "tag")
 			delete(ob, "mux")
 			key, _ := json.Marshal(ob) // map keys are sorted: equal outbounds, equal keys
@@ -156,7 +207,7 @@ func decodeXrayJSON(body []byte) ([]Entry, error) {
 			if len(proxies) > 1 {
 				name += " · " + cmp.Or(tag, end)
 			}
-			out = append(out, Entry{Name: name, Endpoint: end, Outbound: Outbound(ob)})
+			out = append(out, Entry{Name: name, Endpoint: end, Outbound: Outbound(ob), Config: remarks, Tag: tag, Member: member, Protocol: strings.ToLower(proto)})
 		}
 	}
 	if len(out) == 0 {

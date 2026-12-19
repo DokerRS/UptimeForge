@@ -5,7 +5,7 @@ const R: Record<Lang, Record<string, string>> = {
   ru: {
     timeout: 'таймаут', refused: 'соединение отклонено', reset: 'сброс соединения', tls: 'ошибка TLS', handshake: 'обрыв на рукопожатии',
     stalled: 'обрыв после {0}', dns: 'ошибка DNS', dns_mismatch: 'подмена DNS', unreachable: 'сеть недоступна', keyword: 'нет ключевого слова',
-    http_status: 'ответ {0}', egress: 'не тот IP выхода', cert_expiring: 'сертификат скоро истечёт', faketls: 'неверный секрет, не MTProxy или сбиты часы пробы',
+    http_status: 'ответ {0}', egress: 'не тот IP выхода', cert_expiring: 'сертификат скоро истечёт', faketls: 'неверный секрет, не MTProxy или сбиты часы пробы', exit_operator: 'выход не через того оператора', secret: 'прокси не принял секрет (или неверный хост/путь)', decoy: 'прокси отличим от обычного сайта', overloaded: 'прокси перегружен',
     config: 'ошибка конфигурации', offline: 'нет связи', baseline: 'нет интернета', error: 'ошибка',
     unavailable: "недоступно на этой пробе", auth: "неверные учётные данные", query: "ошибка запроса", bad_response: "неожиданный ответ", not_found: "не найдено", redirects: "слишком много редиректов", value_mismatch: "значение не совпало", grpc_status: "ошибка gRPC", sip_status: "ответ SIP не 2xx", ntp_offset: "часы расходятся", unhealthy: "сервис сообщает о проблеме", not_running: "не запущено", no_message: "нет сообщений в топике", host_key: "ключ сервера не совпал", rate_limited: "исчерпан лимит API", remote_failed: "ошибка на удалённой пробе", push_down: "задача сообщила об ошибке", no_heartbeat: "нет сигнала", manual_down: "отключено вручную",
     users_drop: 'онлайн резко упал', node_down: 'нода не на связи с панелью',
@@ -18,7 +18,7 @@ const R: Record<Lang, Record<string, string>> = {
   en: {
     timeout: 'timeout', refused: 'connection refused', reset: 'connection reset', tls: 'TLS error', handshake: 'handshake failed',
     stalled: 'stalled after {0}', dns: 'DNS error', dns_mismatch: 'DNS spoofing', unreachable: 'network unreachable', keyword: 'keyword missing',
-    http_status: 'answered {0}', egress: 'wrong exit IP', cert_expiring: 'certificate expires soon', faketls: "wrong secret, not an MTProxy, or the probe's clock is off",
+    http_status: 'answered {0}', egress: 'wrong exit IP', cert_expiring: 'certificate expires soon', faketls: "wrong secret, not an MTProxy, or the probe's clock is off", exit_operator: 'exits through another operator', secret: 'the proxy refused the secret (or wrong host/path)', decoy: 'the proxy can be told from a plain site', overloaded: 'the proxy is overloaded',
     config: 'config error', offline: 'no connection', baseline: 'no internet', error: 'error',
     unavailable: "not available on this probe", auth: "wrong credentials", query: "query failed", bad_response: "unexpected response", not_found: "not found", redirects: "too many redirects", value_mismatch: "value mismatch", grpc_status: "gRPC error", sip_status: "SIP answer is not 2xx", ntp_offset: "clock offset too large", unhealthy: "service reports a problem", not_running: "not running", no_message: "no message on the topic", host_key: "server key mismatch", rate_limited: "API limit reached", remote_failed: "failed on the remote probe", push_down: "the job reported a failure", no_heartbeat: "no heartbeat", manual_down: "set to down by hand",
     users_drop: 'users online collapsed', node_down: 'node lost by the panel',

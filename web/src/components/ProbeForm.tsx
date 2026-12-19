@@ -1,10 +1,11 @@
-import { Alert, Autocomplete, Button, Group, Modal, NumberInput, SegmentedControl, Select, Stack, Switch, Tabs, Text, TextInput, Textarea } from '@mantine/core';
+import { Alert, Autocomplete, Button, Card, Group, Modal, NumberInput, SegmentedControl, Select, Stack, Switch, Tabs, Text, TextInput, Textarea } from '@mantine/core';
 import { IconAlertCircle, IconAlertTriangle, IconBrandDocker, IconBinary, IconTerminal2 } from '@tabler/icons-react';
 import { useEffect, useRef, useState } from 'react';
-import { api, ApiError, queryClient, useRemnawave, type Install, type NetworkView, type ProbeConfig, type ServerClass } from '../api';
+import { api, ApiError, queryClient, useRemnawave, type ExitView, type Install, type NetworkView, type ProbeConfig, type ServerClass } from '../api';
 import { countryMatches, countryOptions, flag } from '../format';
 import { useCommon, useLang, useT } from '../i18n';
-import { CopyBlock, notifyOk } from './Misc';
+import { CopyBlock, notifyError, notifyOk } from './Misc';
+import { ExitBadge, OPERATORS, OperatorIcon } from './Operator';
 
 const L = {
   ru: {
@@ -30,6 +31,11 @@ const L = {
     r_checker_hint: 'Чужая машина (доброволец): получает только проверки, выбранные явно, метрики хоста не шлёт, её офлайн не тревога.',
     trusted: 'Доверенный', trusted_hint: 'Получит проверки с секретами: VPN-ссылки, подписки, пароли. Включайте только для машин, владельцу которых доверяете.',
     cls: 'Тип сервера', cls_auto: 'Авто', cls_node: 'Нода', cls_infra: 'Инфраструктура', cls_hint: 'Для вкладок в списке серверов. Авто: нода, если сервер есть в панели Remnawave, иначе инфраструктура.',
+    mobile: 'Мобильный / резидентный прокси', mobile_hint: 'Хаб раз в несколько минут смотрит IP выхода через прокси, определяет оператора по сети (МТС, Билайн, МегаФон, Т2, Yota…), вешает метку operator=… и бережёт трафик.',
+    m_operator: 'Оператор, как куплен', m_operator_hint: 'Выход через другого оператора станет инцидентом «Не тот оператор». Пусто: любой, только показывать.', m_any: 'любой',
+    m_every: 'Проверять выход', m_light: 'Экономить трафик', m_light_hint: 'Без замеров скорости в xray-проверках и без real-browser на этой пробе.',
+    m_min: 'Проверки не чаще', m_min_none: 'как в проверке', m_strict: 'Строго', m_strict_hint: 'Пока выход не у того оператора, проверки с этой пробы не учитываются (нет ложных тревог из чужой сети).',
+    m_now: 'Проверить выход сейчас', m_now_hint: 'Сохраните пробу, чтобы проверить выход.',
     asn: 'ASN', from_net: 'Определено по сети агента. Измените — и значение закрепится; очистите — снова будет браться из сети.', locked: 'Задано вручную. Очистите поле, чтобы снова брать из сети.',
   },
   en: {
@@ -55,6 +61,11 @@ const L = {
     r_checker_hint: 'Someone else’s machine (a volunteer): it runs only the checks aimed at it, sends no host metrics, and going offline is not an alert.',
     trusted: 'Trusted', trusted_hint: 'Gets checks with secrets: VPN links, subscriptions, passwords. Only for machines whose owner you trust.',
     cls: 'Server type', cls_auto: 'Auto', cls_node: 'Node', cls_infra: 'Infrastructure', cls_hint: 'For the tabs of the servers list. Auto: a node when the Remnawave panel has the server, infrastructure otherwise.',
+    mobile: 'Mobile / residential proxy', mobile_hint: 'Every few minutes the hub looks up the exit address through the proxy, tells the operator by its network (MTS, Beeline, MegaFon, T2, Yota…), sets the label operator=… and keeps traffic low.',
+    m_operator: 'Operator, as bought', m_operator_hint: 'An exit through another operator becomes a “Wrong operator” incident. Empty: any, shown only.', m_any: 'any',
+    m_every: 'Look up the exit', m_light: 'Save traffic', m_light_hint: 'No speed downloads in xray checks and no real-browser checks on this probe.',
+    m_min: 'Checks at most every', m_min_none: 'as the check says', m_strict: 'Strict', m_strict_hint: 'While the exit is on another operator, this probe’s checks do not count (no false alarms from a foreign network).',
+    m_now: 'Look up the exit now', m_now_hint: 'Save the probe to look up its exit.',
     asn: 'ASN', from_net: 'Found from the agent’s network. Change it and the value sticks; clear it and it follows the network again.', locked: 'Set by hand. Clear the field to follow the network again.',
   },
 };
@@ -153,6 +164,8 @@ export function networkLabels(n?: NetworkView): Record<string, string> {
 export function probeBody(next: ProbeConfig, shown: Record<string, string>): ProbeConfig {
   const body: ProbeConfig = { ...next, labels: Object.fromEntries(Object.entries(next.labels ?? {}).filter(([k, v]) => v && k !== 'id' && k !== 'role')) };
   if (body.via || body.local) delete body.role;
+  // The firewall is for our servers' agents only (the hub refuses it elsewhere).
+  if (body.via || body.local || body.role === 'checker') delete body.firewall;
   if (body.role !== 'checker') {
     delete body.trusted;
     delete body.labels_locked;
@@ -229,7 +242,7 @@ export function ProbeForm({ initial, network, opened, onClose, hubURL }: {
   const submit = async () => {
     setErr('');
     setBusy(true);
-    const body = probeBody({ ...p, via: mode === 'via' ? p.via : undefined, local: mode === 'local', probing: mode === 'agent' && !checker && !!p.probing }, shown);
+    const body = probeBody({ ...p, via: mode === 'via' ? p.via : undefined, mobile: mode === 'via' ? p.mobile : undefined, local: mode === 'local', probing: mode === 'agent' && !checker && !!p.probing }, shown);
     try {
       const res = editing
         ? await api<{ install?: Install }>('PUT', `/api/v1/probes/${encodeURIComponent(p.id)}`, body)
@@ -307,6 +320,7 @@ export function ProbeForm({ initial, network, opened, onClose, hubURL }: {
             <Textarea label={t('via')} placeholder={t('via_ph')} autosize minRows={1} styles={{ input: { fontFamily: 'var(--mantine-font-family-monospace)', fontSize: 12 } }}
               value={p.via ?? ''} onChange={(e) => { const via = e.currentTarget.value.trim(); setP((x) => ({ ...x, via })); }} required />
           )}
+          {mode === 'via' && <MobileFields p={p} setP={setP} editing={editing && !!initial?.mobile} t={t} lang={lang} />}
           <Group grow align="flex-start">
             <Select label={t('country')} description={netHint('country') ?? t('country_hint')} searchable
               data={countryOptions(lang)} clearable nothingFoundMessage={t('nothing')}
@@ -336,5 +350,67 @@ export function ProbeForm({ initial, network, opened, onClose, hubURL }: {
         </Stack>
       )}
     </Modal>
+  );
+}
+
+const EVERY = ['1m', '5m', '10m', '30m', '1h'];
+/** shortDur reads Go's "1m0s" / "1h0m0s" as the options' "1m" / "1h". */
+const shortDur = (d?: string) => (d ? d.replace(/([hm])0s$/, '$1').replace(/h0m$/, 'h') : d);
+const MIN_INTERVAL = ['', '1m', '2m', '5m', '10m', '30m'];
+
+/** MobileFields is how a proxy probe is watched as a mobile exit. */
+function MobileFields({ p, setP, editing, t, lang }: {
+  p: ProbeConfig; setP: (f: (x: ProbeConfig) => ProbeConfig) => void; editing: boolean;
+  t: (k: keyof typeof L.ru, ...a: (string | number)[]) => string; lang: 'ru' | 'en';
+}) {
+  const m = p.mobile;
+  const set = (patch: Partial<NonNullable<ProbeConfig['mobile']>>) => setP((x) => ({ ...x, mobile: { ...x.mobile, ...patch } }));
+  const [exit, setExit] = useState<ExitView | null>(null);
+  const [busy, setBusy] = useState(false);
+  const lookup = async () => {
+    setBusy(true);
+    try {
+      setExit(await api<ExitView>('POST', `/api/v1/probes/${encodeURIComponent(p.id)}/exit`));
+    } catch (e) {
+      notifyError(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const ops = OPERATORS.filter((o) => o.id !== 'other').map((o) => ({ value: o.id, label: o[lang] }));
+  return (
+    <Card withBorder padding="sm" radius="md">
+      <Stack gap="sm">
+        <Switch checked={!!m} label={t('mobile')} description={t('mobile_hint')}
+          onChange={(e) => {
+            const on = e.currentTarget.checked;
+            setP((x) => ({ ...x, mobile: on ? {} : undefined, labels: on && !x.labels?.kind ? { ...x.labels, kind: 'mobile' } : x.labels }));
+          }} />
+        {m && (
+          <>
+            <Group grow align="flex-start">
+              <Select label={t('m_operator')} description={t('m_operator_hint')} data={ops} clearable placeholder={t('m_any')}
+                value={m.operator ?? null} onChange={(v) => set({ operator: v || undefined, strict: v ? m.strict : undefined })}
+                leftSection={m.operator ? <OperatorIcon id={m.operator} size={16} /> : undefined}
+                renderOption={({ option }) => <Group gap={8} wrap="nowrap"><OperatorIcon id={option.value} size={18} /><Text size="sm">{option.label}</Text></Group>} />
+              <Select label={t('m_every')} data={[...new Set([...EVERY, shortDur(m.every) ?? '10m'])]} value={shortDur(m.every) ?? '10m'} onChange={(v) => set({ every: v && v !== '10m' ? v : undefined })} allowDeselect={false} />
+            </Group>
+            <Group grow align="flex-start">
+              <Switch checked={m.light !== false} label={t('m_light')} description={t('m_light_hint')} onChange={(e) => set({ light: e.currentTarget.checked ? undefined : false })} />
+              <Select label={t('m_min')} data={[...new Set([...MIN_INTERVAL, shortDur(m.min_interval) ?? ''])].map((v) => ({ value: v, label: v || t('m_min_none') }))} value={shortDur(m.min_interval) ?? ''}
+                onChange={(v) => set({ min_interval: v || undefined })} allowDeselect={false} />
+            </Group>
+            <Switch checked={!!m.strict} disabled={!m.operator} color="orange" label={t('m_strict')} description={t('m_strict_hint')}
+              onChange={(e) => set({ strict: e.currentTarget.checked || undefined })} />
+            <Group gap="sm">
+              <Button size="xs" variant="light" onClick={lookup} loading={busy} disabled={!editing}>{t('m_now')}</Button>
+              {!editing && <Text size="xs" c="dimmed">{t('m_now_hint')}</Text>}
+              {exit && <ExitBadge exit={{ ...exit, expected: m.operator, mismatch: !!m.operator && !!exit.operator && exit.operator !== m.operator }} />}
+              {exit?.ip && <Text size="xs" ff="monospace">{exit.ip}</Text>}
+            </Group>
+          </>
+        )}
+      </Stack>
+    </Card>
   );
 }

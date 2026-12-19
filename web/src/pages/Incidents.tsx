@@ -66,7 +66,7 @@ const L = {
 
 /** incidentLink: probe incidents open the probe, everything else the check. */
 function incidentLink(key: string) {
-  if (key.startsWith('probe:') || key.startsWith('probe-net:')) return `/probes/${enc(key.slice(key.indexOf(':') + 1))}`;
+  if (key.startsWith('probe:') || key.startsWith('probe-net:') || key.startsWith('exit:')) return `/probes/${enc(key.slice(key.indexOf(':') + 1))}`;
   if (key.startsWith('host:')) return `/probes/${enc(key.split(':')[1])}`;
   if (key.startsWith('rw:')) return '/remnawave';
   if (key.startsWith('update:')) return '/incidents';
@@ -102,7 +102,7 @@ function OpenCard({ inc, names }: { inc: Incident; names: Map<string, string> })
   // The cause is an incident key (a check id, probe:<id>, rw:<uuid>…): name it
   // as its own incident does, else as the dependency labels do.
   const causeName = (key: string) =>
-    names.get(key) ?? label(key.startsWith('probe-net:') ? `probe:${key.slice(10)}` : key.startsWith('sub:') ? key.slice(4) : key);
+    names.get(key) ?? label(key.startsWith('probe-net:') ? `probe:${key.slice(10)}` : key.startsWith('exit:') ? `probe:${key.slice(5)}` : key.startsWith('sub:') ? key.slice(4) : key);
   const mute = useApiMutation<{ id: string; minutes: number }>('POST', (b) => `/api/v1/incidents/${enc(b.id)}/mute`, (b) => ({ minutes: b.minutes }));
   const muted = inc.muted_until && dayjs(inc.muted_until).isAfter(dayjs());
   const isProbe = inc.type === 'probe' || inc.type === 'subscription';

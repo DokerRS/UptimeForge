@@ -106,7 +106,7 @@ func (f *Formatter) cardDetails(inc *model.Incident) string {
 			return "<p>" + f.t("host_now", f.hostValue(hv.Metric, hv.Value), f.hostValue(hv.Metric, hv.Above), esc(f.Duration(time.Duration(hv.For)*time.Second))) + "</p>"
 		}
 		return "<p>" + f.t("host_now0", f.hostValue(hv.Metric, hv.Value), f.hostValue(hv.Metric, hv.Above)) + "</p>"
-	case inc.Type == "subscription" || inc.Kind == model.KindProbeNoNet:
+	case inc.Type == "subscription" || inc.Kind == model.KindProbeNoNet || inc.Kind == model.KindExitMismatch:
 		if len(inc.Lines) > 0 && inc.Lines[0].Error != "" {
 			return "<pre>" + esc(short(inc.Lines[0].Error, 200)) + "</pre>"
 		}

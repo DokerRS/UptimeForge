@@ -88,6 +88,10 @@ func main() {
 	if *nics != "" {
 		cfg.NICs = strings.Split(*nics, ",")
 	}
+	cfg.NoFirewall = os.Getenv("UF_NO_FIREWALL") == "1"
+	if cfg.NoFirewall {
+		log.Info("the hub's firewall is refused on this machine (UF_NO_FIREWALL=1)")
+	}
 	if *deny != "" {
 		cfg.DenyTypes = strings.Split(*deny, ",")
 		log.Info("check types disabled on this probe", "types", *deny)

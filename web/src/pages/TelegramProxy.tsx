@@ -1,5 +1,5 @@
 import {
-  ActionIcon, Alert, Anchor, Box, Button, Card, Checkbox, Group, Modal, SimpleGrid, Skeleton, Stack, Table, Text, TextInput, Tooltip,
+  ActionIcon, Alert, Anchor, Badge, Box, Button, Card, Checkbox, Group, Modal, SimpleGrid, Skeleton, Stack, Table, Text, TextInput, Tooltip,
 } from '@mantine/core';
 import { IconAlertCircle, IconPencil, IconPlayerPause, IconPlayerPlay, IconPlus } from '@tabler/icons-react';
 import { useState } from 'react';
@@ -15,32 +15,38 @@ import { ProbeDots, uptimeColor } from './Checks';
 
 const L = {
   ru: {
-    title: 'Telegram Proxy', subtitle: 'MTProxy и telemt: проверка обмена с Telegram через прокси', add: 'Добавить прокси', edit: 'Настроить',
+    title: 'Telegram Proxy', subtitle: 'MTProxy, telemt и WEB-прокси: проверка обмена с Telegram через прокси', add: 'Добавить прокси', edit: 'Настроить',
     pause: 'Пауза', resume: 'Возобновить', state: 'Состояние', proxy: 'Прокси', nodes: 'Ноды', dcs: 'DC', latency: 'Задержка', uptime: 'Аптайм 24ч',
     no_nodes: 'ноды не выбраны', dc_ok: 'Ответили DC: {0} из {1}',
-    empty: 'Прокси пока нет', empty_hint: 'Вставьте ссылку tg://proxy или t.me/proxy и выберите ноды, с которых её проверять',
+    empty: 'Прокси пока нет', empty_hint: 'Вставьте ссылку tg://proxy, tg://webproxy или t.me/… и выберите ноды, с которых её проверять',
     f_add: 'Новый прокси', f_edit: 'Настройка прокси', link: 'Ссылка на прокси', name: 'Название', pick: 'С каких нод проверять',
     pick_hint: 'На выбранных нодах запустится только эта проверка, остальные проверки на них не появятся', pick_none: 'Выберите хотя бы одну ноду',
-    bad_link: 'Нужна ссылка tg://proxy?… или https://t.me/proxy?…', hub: 'хаб', offline: 'офлайн', saved: 'Сохранено', created: 'Прокси добавлен',
+    bad_link: 'Нужна ссылка tg://proxy?…, tg://webproxy?… или https://t.me/proxy?…', web: 'WEB', web_hint: 'WEB-прокси: MTProto поверх HTTPS под видом сайта', hub: 'хаб', offline: 'офлайн', saved: 'Сохранено', created: 'Прокси добавлен',
   },
   en: {
-    title: 'Telegram Proxy', subtitle: 'MTProxy and telemt: a real exchange with Telegram through the proxy', add: 'Add proxy', edit: 'Configure',
+    title: 'Telegram Proxy', subtitle: 'MTProxy, telemt and WEB proxies: a real exchange with Telegram through the proxy', add: 'Add proxy', edit: 'Configure',
     pause: 'Pause', resume: 'Resume', state: 'State', proxy: 'Proxy', nodes: 'Nodes', dcs: 'DCs', latency: 'Latency', uptime: 'Uptime 24h',
     no_nodes: 'no nodes selected', dc_ok: 'DCs answered: {0} of {1}',
-    empty: 'No proxies yet', empty_hint: 'Paste a tg://proxy or t.me/proxy link and pick the nodes to check it from',
+    empty: 'No proxies yet', empty_hint: 'Paste a tg://proxy, tg://webproxy or t.me/… link and pick the nodes to check it from',
     f_add: 'New proxy', f_edit: 'Proxy settings', link: 'Proxy link', name: 'Name', pick: 'Check from these nodes',
     pick_hint: 'Selected nodes run only this check; other checks do not appear on them', pick_none: 'Pick at least one node',
-    bad_link: 'Expected a tg://proxy?… or https://t.me/proxy?… link', hub: 'hub', offline: 'offline', saved: 'Saved', created: 'Proxy added',
+    bad_link: 'Expected a tg://proxy?…, tg://webproxy?… or https://t.me/proxy?… link', web: 'WEB', web_hint: 'WEB proxy: MTProto over HTTPS posing as a site', hub: 'hub', offline: 'offline', saved: 'Saved', created: 'Proxy added',
   },
 };
 
-/** proxyEndpoint reads the server and port of an MTProxy link, never its secret. */
+/** proxyEndpoint reads the server and port of an MTProxy or WEB proxy link,
+ * never its secret (nor the WEB proxy's base path, which is secret too). */
 function proxyEndpoint(link: string) {
-  const m = link.trim().match(/^(?:tg:\/\/proxy|https?:\/\/(?:t|telegram)\.me\/proxy)\/?\?(.*)$/i);
+  const m = link.trim().match(/^(?:tg:\/\/(web)?proxy|https?:\/\/(?:t|telegram)\.me\/(web)?proxy)\/?\?(.*)$/i);
   if (!m) return null;
-  const q = new URLSearchParams(m[1].replaceAll('+', '%2B'));
+  const web = !!(m[1] || m[2]);
+  const q = new URLSearchParams(m[3].replaceAll('+', '%2B'));
+  if (web) {
+    const host = (q.get('server') ?? '').split('/')[0];
+    return host && q.get('secret') ? { server: host, port: '443', web } : null;
+  }
   const server = q.get('server'), port = q.get('port');
-  return server && port ? { server, port } : null;
+  return server && port ? { server, port, web } : null;
 }
 
 const NODE_PREFIX = 'id=';
@@ -49,14 +55,14 @@ function ProxyForm({ initial, onClose }: { initial?: CheckConfig; onClose: () =>
   const t = useT(L);
   const c = useCommon();
   const probes = useProbes({ live: false });
-  const [link, setLink] = useState(initial?.mtproto?.link ?? '');
+  const [link, setLink] = useState(initial?.mtproto?.link ?? initial?.params?.link ?? '');
   const [name, setName] = useState(initial?.name ?? '');
   const [nodes, setNodes] = useState<string[]>((initial?.probes ?? []).filter((s) => s.startsWith(NODE_PREFIX)).map((s) => s.slice(NODE_PREFIX.length)));
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
   const [pristine] = useState(() => JSON.stringify([link, name, nodes]));
   const guard = useGuardedClose(JSON.stringify([link, name, nodes]) !== pristine, onClose);
-  const pinned = !!initial && !initial.mtproto?.link; // address + secret, set in the full check form
+  const pinned = !!initial && initial.type === 'mtproto' && !initial.mtproto?.link; // address + secret, set in the full check form
   // MTProxy links carry their secret: an untrusted checker agent never gets one.
   const list = [...(probes.data?.probes ?? [])].filter((p) => !isChecker(p) || p.config.trusted || nodes.includes(p.id)).sort((a, b) => a.name.localeCompare(b.name));
 
@@ -65,13 +71,15 @@ function ProxyForm({ initial, onClose }: { initial?: CheckConfig; onClose: () =>
     const ep = proxyEndpoint(link);
     if (!pinned && !ep) return setErr(t('bad_link'));
     if (!nodes.length) return setErr(t('pick_none'));
-    const endpoint = ep ? `${ep.server}:${ep.port}` : '';
-    const body: CheckConfig = {
-      ...(initial ?? { id: `tg-${endpoint.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`, type: 'mtproto', group: 'Telegram' }),
-      name: name.trim() || endpoint,
-      mtproto: pinned ? initial!.mtproto : { ...initial?.mtproto, link: link.trim() },
-      probes: nodes.map((id) => NODE_PREFIX + id),
-    };
+    const endpoint = ep ? (ep.web ? ep.server : `${ep.server}:${ep.port}`) : '';
+    const slug = endpoint.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    const web = ep?.web ?? initial?.type === 'tgweb';
+    const fresh: CheckConfig = web ? { id: `tgw-${slug}`, type: 'tgweb', group: 'Telegram' } as CheckConfig : { id: `tg-${slug}`, type: 'mtproto', group: 'Telegram' } as CheckConfig;
+    // Switching an existing check between kinds keeps its id but not the other kind's fields.
+    const base: CheckConfig = initial && (initial.type === 'tgweb') === web ? initial : { ...fresh, ...(initial ? { id: initial.id } : {}) };
+    const body: CheckConfig = web
+      ? { ...base, type: 'tgweb', mtproto: undefined, name: name.trim() || endpoint, params: { ...base.params, link: link.trim() }, probes: nodes.map((id) => NODE_PREFIX + id) }
+      : { ...base, type: 'mtproto', params: undefined, name: name.trim() || endpoint, mtproto: pinned ? initial!.mtproto : { ...base.mtproto, link: link.trim() }, probes: nodes.map((id) => NODE_PREFIX + id) };
     setBusy(true);
     try {
       if (initial) await api('PUT', `/api/v1/checks/${enc(initial.id)}`, body);
@@ -91,9 +99,9 @@ function ProxyForm({ initial, onClose }: { initial?: CheckConfig; onClose: () =>
       <Stack gap="md">
         {err && <Alert color="red" icon={<IconAlertCircle size={16} />}>{err}</Alert>}
         {!pinned && (
-          <TextInput label={t('link')} placeholder="https://t.me/proxy?server=…&port=443&secret=ee…" value={link} onChange={(e) => setLink(e.currentTarget.value)} required styles={{ input: { fontFamily: 'var(--mantine-font-family-monospace)', fontSize: 12 } }} />
+          <TextInput label={t('link')} placeholder="tg://proxy?server=…&port=443&secret=ee…  ·  tg://webproxy?server=…&secret=…" value={link} onChange={(e) => setLink(e.currentTarget.value)} required styles={{ input: { fontFamily: 'var(--mantine-font-family-monospace)', fontSize: 12 } }} />
         )}
-        <TextInput label={t('name')} placeholder={proxyEndpoint(link) ? `${proxyEndpoint(link)!.server}:${proxyEndpoint(link)!.port}` : ''} value={name} onChange={(e) => setName(e.currentTarget.value)} />
+        <TextInput label={t('name')} placeholder={proxyEndpoint(link) ? (proxyEndpoint(link)!.web ? proxyEndpoint(link)!.server : `${proxyEndpoint(link)!.server}:${proxyEndpoint(link)!.port}`) : ''} value={name} onChange={(e) => setName(e.currentTarget.value)} />
         <Checkbox.Group label={t('pick')} description={t('pick_hint')} value={nodes} onChange={setNodes} required>
           <SimpleGrid cols={{ base: 1, sm: 2 }} spacing={6} mt="xs">
             {list.map((p) => (
@@ -139,7 +147,7 @@ export default function TelegramProxy() {
   const isAdmin = meta.data?.user.role === 'admin';
   const [form, setForm] = useState<{ initial?: CheckConfig } | null>(null);
 
-  const rows = (data?.checks ?? []).filter((r) => r.type === 'mtproto');
+  const rows = (data?.checks ?? []).filter((r) => r.type === 'mtproto' || r.type === 'tgweb');
 
   const edit = async (id: string) => {
     try {
@@ -196,7 +204,10 @@ export default function TelegramProxy() {
                     <Table.Tr key={r.id} {...clickableRow(() => nav(`/checks/${enc(r.id)}`))}>
                       <Table.Td><VerdictBadge kind={r.verdict} region={r.region} size="sm" /></Table.Td>
                       <Table.Td>
-                        <Anchor component={Link} to={`/checks/${enc(r.id)}`} size="sm" fw={600} c="var(--mantine-color-text)" onClick={(e) => e.stopPropagation()}>{r.name}</Anchor>
+                        <Group gap={6} wrap="nowrap">
+                          <Anchor component={Link} to={`/checks/${enc(r.id)}`} size="sm" fw={600} c="var(--mantine-color-text)" onClick={(e) => e.stopPropagation()}>{r.name}</Anchor>
+                          {r.type === 'tgweb' && <Tooltip label={t('web_hint')}><Badge size="xs" variant="light" color="blue">{t('web')}</Badge></Tooltip>}
+                        </Group>
                         {r.target !== r.name && <Text size="xs" c="dimmed" ff="monospace">{r.target}</Text>}
                       </Table.Td>
                       <Table.Td>

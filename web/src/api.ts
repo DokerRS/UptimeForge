@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 
 // ---- Types mirroring the hub's JSON ----
 
-export type Kind = 'ok' | 'unknown' | 'partial' | 'blocked' | 'down' | 'probe_offline' | 'probe_no_net' | 'host' | 'users_drop' | 'node_down' | 'agent_update' | 'paused';
+export type Kind = 'ok' | 'unknown' | 'partial' | 'blocked' | 'down' | 'probe_offline' | 'probe_no_net' | 'exit_mismatch' | 'host' | 'users_drop' | 'node_down' | 'agent_update' | 'paused';
 export type Severity = 'critical' | 'warning' | 'info';
 
 export interface ProbeLine {
@@ -61,6 +61,23 @@ export interface ProbeStatus {
   sysinfo?: SysInfo; metrics?: Metrics; metrics_at?: string; checks: number; failing: number;
   /** Where an agent connects from; the address only for admins. */
   network?: NetworkView;
+  /** Where a mobile proxy probe's traffic leaves; the address only for admins. */
+  exit?: ExitView;
+  /** A strict mobile probe left on another operator: its rows are out of verdicts. */
+  wrong_exit?: boolean;
+  firewall?: FirewallState;
+}
+
+export interface ExitView {
+  ip?: string; country?: string; asn?: string; org?: string;
+  /** Mobile operator id (OPERATORS), 'other', or empty when unknown. */
+  operator?: string; expected?: string; mismatch?: boolean;
+  /** The last lookup failed; the rest is the one before. */
+  error?: string; at: string; since?: string; changes?: number;
+}
+
+export interface MobileConfig {
+  operator?: string; every?: string; light?: boolean; min_interval?: string; strict?: boolean;
 }
 
 export interface NetworkView {
@@ -83,6 +100,8 @@ export interface Spec {
     link?: string; outbound?: Record<string, unknown>; subscription?: string; user_agent?: string; filter?: string;
     url?: string; download_url?: string; download_bytes?: number; heavy_every?: number; stall_timeout?: string;
     egress?: boolean; expect_egress?: string[];
+    hwid?: string; headers?: Record<string, string>; exclude?: string; protocols?: string[]; balancers?: 'all' | 'first';
+    keep_stubs?: boolean; group_by?: string; name_template?: string; max_configs?: number;
   };
   mtproto?: { link?: string; address?: string; secret?: string; dc?: number };
   params?: Record<string, string>; keyword?: string; keyword_invert?: boolean;
@@ -119,6 +138,9 @@ export interface ProbeConfig {
   remnawave_node?: string;
   /** Set by hand in the servers list; empty: a node when the panel has it, else infra. */
   class?: ServerClass;
+  /** A proxy probe that is a mobile or residential exit. */
+  mobile?: MobileConfig;
+  firewall?: ProbeFirewall;
 }
 
 export type ServerClass = 'node' | 'infra';
@@ -677,3 +699,56 @@ export const useTrials = () => useQuery({ queryKey: ['trials'], queryFn: () => a
 export const useTrialHwid = (hash: string | null) =>
   // One read walks every device page of the panel: keep it a minute, not per focus.
   useQuery({ enabled: !!hash, queryKey: ['trials', 'hwid', hash], queryFn: () => api<TrialHwidView>('GET', `/api/v1/trials/hwid/${hash}`), staleTime: 60_000, refetchOnWindowFocus: false });
+
+/** The TSPU tab: watched addresses reached the whole way from chosen probes. */
+export type BanMode = 'ssh' | 'tls' | 'http' | 'banner' | 'connect';
+export type BanState = 'open' | 'blackhole' | 'refused' | 'dpi' | 'freeze' | 'error' | 'unsupported' | 'unknown';
+export type BanVerdict = 'open' | 'banned' | 'partial' | 'down' | 'unknown';
+export interface BanTarget {
+  id?: number; address: string; port?: number; label?: string; note?: string; tags?: string[]; enabled: boolean;
+  mode: BanMode; sni?: string; hello?: string; path?: string; min_bytes?: number; stall_ms?: number; host_key?: string; send?: string; timeout?: string;
+  probes?: string[]; control?: string[]; every?: string; at?: string; attempts?: number; gap?: string;
+  notify?: 'both' | 'unban' | 'ban' | 'none'; created_at?: string;
+}
+export interface BanPoint {
+  probe: string; name?: string; control?: boolean; state: BanState; stage?: string; reason?: string; error?: string;
+  ms?: number; bytes?: number; info?: string; at: string; since: string; attempt?: number;
+}
+export interface BanRow extends BanTarget { verdict: BanVerdict; since?: string; last_run?: string; next?: string; running?: boolean; points: BanPoint[] }
+export interface BanSettings {
+  paused?: boolean; concurrency?: number; keep_days?: number; probes?: string[]; control?: string[];
+  confirm?: boolean; confirm_after?: string; digest?: string;
+}
+export interface BanEvent { at: string; from: BanVerdict; to: BanVerdict; changes: { Probe: string; Name: string; From: BanState; To: BanState }[] | null }
+export interface BanResult { at: string; probe: string; state: BanState; stage?: string; ms?: number; bytes?: number }
+export const useBans = () => useQuery({ queryKey: ['bans'], queryFn: () => api<{ settings: BanSettings; targets: BanRow[] }>('GET', '/api/v1/bans'), refetchInterval: 10_000 });
+export const useBanHistory = (id: number | null, days = 30) =>
+  useQuery({ enabled: id != null, queryKey: ['bans', 'history', id, days], queryFn: () => api<{ events: BanEvent[]; results: BanResult[] }>('GET', `/api/v1/bans/${id}/history?days=${days}`) });
+
+// Central firewall (Firewall page).
+export interface ProbeFirewall { enabled: boolean; categories?: string[]; log_only_ports?: number[]; allow?: string[] }
+export interface FirewallCounter {
+  set: string; packets: number; bytes: number; log_packets: number; log_bytes: number;
+  out_packets?: number; out_bytes?: number; out_log_packets?: number; out_log_bytes?: number;
+}
+export interface FirewallAgentStatus { version?: string; applied: boolean; error?: string; reverted?: string; counters?: FirewallCounter[] }
+export interface FirewallState { enabled: boolean; want?: string; status?: FirewallAgentStatus; at?: string; unsupported?: boolean }
+export interface FwCategory { id: string; name: string; note?: string; enabled: boolean; action: 'drop' | 'log'; all_ports?: boolean; urls?: string[]; asns?: string[]; cidrs?: string[]; except?: string[];
+  dir?: 'in' | 'out' | 'both'; ports?: number[]; match?: string;
+}
+export interface FirewallSettings {
+  paused?: boolean; categories: FwCategory[]; every?: string; max_change?: number; allow?: string[];
+  log_only_ports?: number[]; confirm_seconds?: number;
+}
+export interface FwSource { source: string; count: number; error?: string; except?: boolean; dropped?: number }
+export interface FwList {
+  v4: number; v6: number; updated?: string; tried?: string; next?: string; sources?: FwSource[];
+  dropped: { reserved?: number; own?: number; allowed?: number; too_wide?: number; excepted?: number }; error?: string;
+}
+export interface FwServer { id: string; name: string; region?: string; online: boolean; managed?: boolean; config?: ProbeFirewall; state?: FirewallState }
+export interface FirewallView {
+  settings: FirewallSettings; lists: Record<string, FwList>; servers: FwServer[] | null; own_count: number;
+  defaults: FwCategory[]; log_only_default: number[];
+}
+export interface FwUpdate { category: string; taken: boolean; count: number; error?: string }
+export const useFirewall = () => useQuery({ queryKey: ['firewall'], queryFn: () => api<FirewallView>('GET', '/api/v1/firewall'), refetchInterval: 15_000 });
